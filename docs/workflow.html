@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LEO Routing · 动态文件调用流程</title>
+<style>
+/* 页面完全自包含，可直接双击打开；不加载网络字体、脚本或真实业务数据。 */
+:root{color-scheme:dark;--bg:#0c1321;--panel:#121e30;--line:#293951;--text:#edf3fc;--muted:#a7b8cf;--active:#66dfc2;--soft:#163c3a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1520px;margin:auto;padding:32px}h1{font-size:29px;margin:6px 0}h2{font-size:19px;margin:0 0 12px}.eyebrow{color:var(--active);letter-spacing:3px;font-size:12px}p{margin:8px 0;color:var(--muted)}button,select,input{font:inherit}button,select{color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:8px 15px;cursor:pointer}button:hover{border-color:var(--active)}button:focus-visible,a:focus-visible{outline:2px solid var(--active);outline-offset:3px}button:disabled{opacity:.35;cursor:default}.tabs{display:flex;gap:8px;margin:23px 0 14px}.tabs button[aria-selected=true],#play{background:var(--active);color:#08251e;border-color:var(--active)}.command{background:#080f1c;padding:13px 17px;border-radius:10px;overflow:auto;font:13px/1.7 Consolas,monospace}.controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:17px 0}#progress{flex:1;min-width:130px;accent-color:var(--active)}#counter{min-width:75px;font-variant-numeric:tabular-nums}.workspace{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:18px}.canvas,.detail,.trace{background:var(--panel);border:1px solid var(--line);border-radius:14px}.canvas{position:relative;isolation:isolate;padding:24px;overflow:hidden;min-height:640px}.columns{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:22px;position:relative;z-index:2;pointer-events:none}.column{display:flex;flex-direction:column;gap:25px}.column h3{font-size:12px;font-weight:500;color:var(--muted);letter-spacing:2px;margin:0 0 5px}.file{pointer-events:auto;text-align:left;min-height:88px;padding:12px 10px;background:#16253b;border:1px solid var(--line);border-radius:10px;transition:background .25s,border-color .25s,opacity .25s;overflow-wrap:anywhere}.file strong{display:block;font:13px/1.5 Consolas,monospace}.file span{display:block;font-size:12px;color:var(--muted);margin-top:7px}.file.dim{opacity:.38}.file.active{border-color:var(--active);background:var(--soft);box-shadow:0 0 0 3px #66dfc214}.file.selected{outline:1px dashed var(--muted);outline-offset:4px}#wires{position:absolute;inset:0;width:100%;height:100%;z-index:1;pointer-events:none}.wire{fill:none;stroke:var(--active);stroke-width:2;stroke-linecap:round}.legend{position:absolute;bottom:17px;left:24px;right:24px;color:var(--muted);font-size:12px}.legend b{color:var(--active)}.sidebar{display:flex;flex-direction:column;gap:14px}.detail{padding:20px;min-height:235px}.tag{font:12px Consolas,monospace;color:var(--active)}#detailBody{color:var(--muted);margin:10px 0;font-size:14px}#source{color:var(--active);font-size:13px;overflow-wrap:anywhere}.trace{padding:18px;max-height:390px;overflow:auto}.trace button{display:flex;width:100%;text-align:left;border:0;background:transparent;padding:9px 4px;gap:10px;border-radius:5px;font-size:13px}.trace button.current{background:var(--soft);color:var(--active)}.trace button span{opacity:.65;font-variant-numeric:tabular-nums}.current-step{padding:18px 22px;border-left:3px solid var(--active);background:#122b2c;margin:18px 0;border-radius:0 10px 10px 0}.current-step p{margin-bottom:0;color:#c6ddd9}.foot{font-size:12px;margin-top:18px}a{color:var(--active)}@media(max-width:1150px){.workspace{grid-template-columns:1fr}.sidebar{display:grid;grid-template-columns:1fr 1fr}.trace{max-height:270px}.canvas{min-height:610px}}@media(max-width:650px){main{padding:18px}.canvas{overflow:auto;padding:18px}.columns{min-width:690px}.canvas{min-height:640px}.sidebar{display:block}.trace{margin-top:14px}h1{font-size:23px}.legend{position:static;margin-top:24px;min-width:650px}}
+@media(prefers-reduced-motion:reduce){.file{transition:none}#packet{display:none}}
+</style>
+</head>
+<body>
+<main>
+<div class="eyebrow">LEO OPTICAL NETWORK · CODE WALKTHROUGH</div>
+<h1>从入口到一次路由决策</h1>
+<p>按实际源码组织的调用示意。切换运行模式、逐步播放，或点击文件查看职责。此页面不执行 Python，也不读取实时训练日志。</p>
+<div class="tabs" role="tablist" aria-label="工作模式">
+<button role="tab" data-mode="simulate" aria-selected="true">01 基线仿真</button>
+<button role="tab" data-mode="train" aria-selected="false">02 图策略训练</button>
+<button role="tab" data-mode="evaluate" aria-selected="false">03 加载评估</button>
+</div>
+<div class="command" id="command"></div>
+<div class="controls">
+<button id="play">播放流程</button><button id="prev" aria-label="上一步">← 上一步</button><button id="next">下一步 →</button>
+<input id="progress" type="range" min="0" value="0" aria-label="流程进度"><span id="counter"></span>
+<label>间隔 <select id="speed"><option value="2400">慢</option><option value="1500" selected>中</option><option value="750">快</option></select></label>
+</div>
+<section class="workspace">
+<div class="canvas" id="canvas">
+<svg id="wires" aria-label="当前调用方向"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#66dfc2"/></marker></defs><path id="route" class="wire" marker-end="url(#arrow)"/><circle id="packet" r="4" fill="#66dfc2"><animateMotion id="motion" dur="1.5s" repeatCount="indefinite"/></circle></svg>
+<div class="columns" id="columns"></div>
+<div class="legend"><b>亮色连线 →</b> 当前步骤的调用、返回或写入方向（类型见下方说明）。虚线框表示手动查看的文件。重复调用在步骤表中分别呈现。</div>
+</div>
+<aside class="sidebar">
+<div class="detail"><div class="tag" id="detailTag"></div><h2 id="detailTitle"></h2><div id="detailBody"></div><a id="source" target="_blank" rel="noopener">查看对应文件 ↗</a></div>
+<div class="trace"><h2>执行步骤</h2><div id="trace"></div></div>
+</aside>
+</section>
+<div class="current-step" aria-live="polite"><strong id="stepTitle"></strong><p id="stepBody"></p></div>
+<p class="foot">默认场景为72星＋20个城市节点，端到端路径含GSL和ISL；可见性按1秒网格采样保持。训练中 T 只是轨迹片段长度，片段末保留 bootstrap，下一片段沿用物理状态。当前图策略使用共享全网观测。</p>
+</main>
+<script>
+/* 文件目录与讲解文字均为本地静态数据。连线表示当前所选步骤，而不是
+   自动探测的调用栈；因此业务对象传递与真实函数调用须在文字中明确区分。 */
+const files={
+entry:['__main__.py','Python 包入口','src/leo_routing/__main__.py','执行 python -m leo_routing 时进入此文件，调用 cli.main()。根目录无需单独的 main.py。'],
+cli:['cli.py','命令解析与流程调度','src/leo_routing/cli.py','main() 区分 simulate / train / evaluate；读取配置、构造环境并保存结果。基线与评估的逐步循环在此文件。'],
+config:['config.py','物理参数与成本权重','src/leo_routing/core/config.py','EnvConfig / CostWeights 校验决策间隔、PAT、切换协议与七项成本权重。可选 configs/small_constellation.json 由 cli._read_config() 读取。'],
+scenario:['scenario.py','组装星座与城市业务','src/leo_routing/scenario/scenario.py','make_small_constellation() 读取20个城市和十对业务，构造72星的地面接入几何与Poisson业务。城市端点不变，接入卫星可变。'],
+constellation:['constellation.py','72星圆轨道位置','src/leo_routing/scenario/constellation.py','CircularConstellation.position_eci_m() 给出理想圆轨道位置；GroundAccessGeometry 将其转到 ECEF。不是旧STK历元复现。'],
+geometry:['ground_access.py','GSL / ISL 几何','src/leo_routing/scenario/ground_access.py','GroundAccessGeometry 检查GSL仰角/斜距、ISL距离/地球遮挡；每秒采样保持可见性，距离连续计算。每星4个ISL端口加1个GSL端口；城市仅作为源宿，不当中继。'],
+traffic:['traffic.py','随机到达与任务属性','src/leo_routing/scenario/traffic.py','PoissonTraffic 产生连续时刻的齐次 Poisson 到达；ScriptedTraffic 用于手算测试。剩余数据的演化由环境负责。'],
+env:['environment.py','物理执行与成本核心','src/leo_routing/core/environment.py','RoutingEnv.step() 仲裁原始请求，处理 PAT、几何失效、交付完成和资源释放。observe() 返回独立 Snapshot；summary() 输出有限观测窗统计。'],
+routing:['shortest_path.py','最短路与物理候选','src/leo_routing/core/shortest_path.py','shortest_distance_path() 按完整当前可见图求距离最短路；distance_paths() 生成带明确终端绑定的候选，禁止其他城市当中继。'],
+models:['models.py','共享数据结构','src/leo_routing/core/models.py','定义 Edge / LinkState / Flow / Action / Snapshot。是各模块共用的数据契约，不是循环调度器。服务路径与未完成目标路径分别记录。'],
+baseline:['baselines.py','六种非学习基线','src/leo_routing/baseline/baselines.py','make_policy() 选择 shortest、persistent_shortest、delay_bounded、pat_aware、geometry_aware、centralized_greedy。前者按距离求路，PAT/几何策略通过baseline_search.py做混合max–sum求路；集中贪心显式虚拟预留资源。compare入口在experiments.py按配对种子批量调用，暂不开展MAPPO实验。'],
+trainer:['learning/trainer.py','连续采样与 PPO 更新','src/leo_routing/learning/trainer.py','train() 创建模型与优化器，重复 collect_rollout() 和 _update()；load_policy() 恢复策略。rollout 边界不 reset 环境。'],
+graph:['learning/graph.py','构建关系图','src/leo_routing/learning/graph.py','build_graph(snapshot) 编码流、候选动作、链路、终端及全局相位。图特征含距离、PAT 与未来几何寿命；不读取未来实际到达。'],
+model:['learning/model.py','Actor / Critic 前向计算','src/leo_routing/learning/model.py','GraphActorCritic.act() 逐流采样并累加联合 log 概率；value() 估计差分价值；evaluate() 重算原始动作概率以更新策略。'],
+rollout:['learning/rollout.py','轨迹存储与优势计算','src/leo_routing/learning/rollout.py','Rollout 存储采样请求、旧 log 概率、奖励与价值。average_reward_gae() 使用 R−ĝ+H(next)−H(now)，joint_probability_ratio() 计算联合比率。'],
+output:['outputs/','配置、日志与权重','outputs/','simulate / evaluate 输出 config.json、steps.jsonl、summary.json；train 额外输出 training.jsonl 与 checkpoint.pt。检查点不包含完整物理环境和随机状态。']
+};
+// 四列按照入口/调度、输入/策略、物理内核、学习模块组织；位置稳定，切换模式不会跳动。
+const groups=[['入口与调度',['entry','cli','config','models']],['场景与几何',['scenario','constellation','geometry','traffic']],['物理内核与结果',['env','routing','baseline','output']],['图策略与训练',['trainer','graph','model','rollout']]];
+const S=(from,to,title,body,type='调用')=>({from,to,title,body,type});
+const init=[S('cli','scenario','组装城市端到端场景','cli._make_environment() 默认调用 make_small_constellation(seed)，保留十对城市端点。'),S('scenario','geometry','创建地面接入几何','构造GSL/ISL物理终端对，检查仰角、距离与地球遮挡。可见性每秒采样保持，几何可见并不占用终端。'),S('geometry','constellation','创建轨道位置模型','GroundAccessGeometry 创建 CircularConstellation，后续查询ECI位置并转到ECEF。'),S('scenario','traffic','创建十对城市业务','创建 PoissonTraffic；十对业务在同一个网络到达，任务源宿为城市节点。'),S('cli','config','校验环境配置','合并默认值与可选 JSON，构造 CostWeights 和 EnvConfig。'),S('cli','env','创建 RoutingEnv','初始化链路和流，GSL/ISL均使用OFF/PAT/ACTIVE三态。reset() 只在开始独立实验时使用。'),S('env','routing','生成首份观测','启用候选预建时，observe() 调用 distance_paths() 生成城市—卫星—城市候选；基线配置可关闭此项，各策略仍在完整图上求路。')];
+const physics=[S('env','env','仲裁联合请求','step() 先处理当前事件，再调用 _execute()；按任务 ID 升序检查几何、连通性和终端并集。失败请求不部分执行。','内部处理'),S('env','traffic','读取本区间到达','arrivals(start,end) 返回 [start,end) 内任务；按真实到达时刻开始计算等待。'),S('env','geometry','定位几何事件','结合 next_event()、PAT 完成和剩余数据完成时刻，选择最近事件。'),S('env','env','推进 PAT 与数据交付','_integrate() 按实际时长积分等待、中断、传播成本；_settle() 处理完成、几何失效、PAT 转 ACTIVE 和无人引用资源释放。事件循环持续到决策边界。','事件循环'),S('env','routing','生成下一份 Snapshot','observe() 返回当前快照（按配置预建候选），返回分项成本与 reward=-cost；terminated/truncated 始终为 False。')];
+const modes={
+simulate:[S('entry','cli','进入 main()','python -m leo_routing 先执行 __main__.py，再进入 cli.main() 解析 simulate。'),...init,S('cli','baseline','基线选择动作','policy.select(snapshot) 为各流生成原始请求；尚未执行终端分配。'),S('cli','env','提交同步联合动作','cli 将 policy.select() 的结果传入 env.step(actions)。'),...physics,S('env','cli','返回本步结果','StepResult.snapshot 成为下一步的观测；cli 重复“选动作 → step”直到 --steps。','返回 / 循环'),S('cli','output','保存仿真结果','每步写 steps.jsonl，最后调用 env.summary() 写 summary.json；配置写 config.json。','写入')],
+train:[S('entry','cli','进入训练分支','python -m leo_routing train 进入 cli.main()。'),...init,S('cli','trainer','启动 train()','传入同一个 env、TrainConfig 和输出目录；创建模型与 Adam 优化器。'),S('trainer','env','采集当前观测','collect_rollout() 调用 env.observe()；不会在训练片段之间重置环境。'),S('trainer','graph','把 Snapshot 编成图','build_graph() 生成变长节点、关系边与每条流的动作索引。'),S('trainer','model','采样联合动作与差分价值','model.act(graph) 输出每条流请求、联合 log 概率与 H(S)。'),S('trainer','env','执行采样请求','collect_rollout() 调用 env.step(decision.actions)，环境按统一规则仲裁。'),...physics,S('trainer','rollout','保存 transition','向 Rollout 字段追加图、原始动作索引、旧 log 概率、价值和奖励。以上采样过程重复 T 次。','写入 / 循环'),S('trainer','model','保留片段末 bootstrap','对最后真实状态构图，并用 model.value() 得到 H(S末)；网络和未完成任务继续存在。'),S('trainer','rollout','计算平均奖励 GAE','固定旧策略片段奖励均值 ĝ，调用 average_reward_gae()。TD 不含 gamma，保留末状态差分价值。'),S('trainer','model','更新 Actor / Critic','_update() 调用 model.evaluate() 重算原始采样概率，使用联合比率 PPO、差分价值目标、反向传播和梯度裁剪。多轮更新继续采样同一环境。'),S('trainer','output','保存训练产物','写 training.jsonl、summary.json、checkpoint.pt。权重可用于评估，但不等同精确恢复整条轨迹。','写入')],
+evaluate:[S('entry','cli','进入评估分支','python -m leo_routing evaluate --checkpoint ... 进入 cli.main()。'),S('cli','trainer','恢复已训练策略','load_policy() 读取 checkpoint；默认恢复训练环境参数和动作集，显式 --config 可覆盖。'),S('trainer','output','读取 checkpoint.pt','加载模型权重，返回 LoadedPolicy；不执行 optimizer 更新。','读取'),...init,S('cli','trainer','请求评估动作','cli 调用 LoadedPolicy.select(snapshot)，默认确定性选择。'),S('trainer','graph','构建当前状态图','只读取当前 Snapshot 与可预测几何，不读取未来实际业务到达。'),S('trainer','model','前向选择动作','model.act(...,deterministic=True) 为各流选择动作，不训练参数。'),S('cli','env','执行评估请求','LoadedPolicy 返回动作后，由 cli 调用 env.step()。'),...physics,S('env','cli','继续评估循环','新快照进入下一步；使用独立的业务随机种子进行有限步评估。','返回 / 循环'),S('cli','output','保存评估统计','输出 config.json、steps.jsonl 和 summary.json；短训练可运行不表示策略已收敛。','写入')]
+};
+const commands={simulate:'python -m leo_routing simulate --steps 200 --seed 7',train:'python -m leo_routing train --updates 2 --rollout-steps 32 --output outputs/train',evaluate:'python -m leo_routing evaluate --checkpoint outputs/train/checkpoint.pt --steps 200 --seed 11'};
+let mode='simulate',index=0,timer=null,selected=null;
+const $=id=>document.getElementById(id);
+// 创建文件按钮时使用 textContent，避免文件描述被浏览器解释为 HTML。
+groups.forEach(([label,ids])=>{const col=document.createElement('div');col.className='column';const heading=document.createElement('h3');heading.textContent=label;col.append(heading);ids.forEach(id=>{const button=document.createElement('button');button.className='file';button.id='file-'+id;const title=document.createElement('strong');title.textContent=files[id][0];const caption=document.createElement('span');caption.textContent=files[id][1];button.append(title,caption);button.onclick=()=>{selected=id;showFile(id);paintNodes();};col.append(button);});$('columns').append(col);});
+function showFile(id){const f=files[id];$('detailTag').textContent=f[2];$('detailTitle').textContent=f[1];$('detailBody').textContent=f[3];$('source').href='../'+f[2];}
+function stop(){clearInterval(timer);timer=null;$('play').textContent=index===modes[mode].length-1?'重新播放':'播放流程';}
+function paintNodes(){const step=modes[mode][index],used=new Set(modes[mode].flatMap(s=>[s.from,s.to]));Object.keys(files).forEach(id=>{$('file-'+id).classList.toggle('active',id===step.from||id===step.to);$('file-'+id).classList.toggle('selected',id===selected);$('file-'+id).classList.toggle('dim',!used.has(id)&&id!==selected);});}
+function draw(){const step=modes[mode][index],base=$('canvas').getBoundingClientRect(),a=$('file-'+step.from).getBoundingClientRect(),b=$('file-'+step.to).getBoundingClientRect();let d;
+// 用按钮的实时坐标计算连线，窗口缩放和响应式布局后仍准确连接端点。
+if(step.from===step.to){const x=a.right-base.left,y=a.top-base.top+a.height/2;d=`M ${x} ${y-15} C ${x+28} ${y-50},${x+28} ${y+50},${x} ${y+15}`;}
+else{const horizontal=Math.abs(a.left-b.left)>Math.abs(a.top-b.top);let x1,y1,x2,y2;if(horizontal){const forward=b.left>a.left;x1=(forward?a.right:a.left)-base.left;y1=a.top-base.top+a.height/2;x2=(forward?b.left:b.right)-base.left;y2=b.top-base.top+b.height/2;const mid=(x1+x2)/2;d=`M ${x1} ${y1} C ${mid} ${y1},${mid} ${y2},${x2} ${y2}`;}else{x1=a.left-base.left+a.width/2;y1=(b.top>a.top?a.bottom:a.top)-base.top;x2=b.left-base.left+b.width/2;y2=(b.top>a.top?b.top:b.bottom)-base.top;const mid=(y1+y2)/2;d=`M ${x1} ${y1} C ${x1} ${mid},${x2} ${mid},${x2} ${y2}`;}}
+$('route').setAttribute('d',d);$('motion').setAttribute('path',d);$('motion').beginElement();}
+function render(){const steps=modes[mode],step=steps[index];$('command').textContent=commands[mode];$('progress').max=steps.length-1;$('progress').value=index;$('counter').textContent=`${index+1} / ${steps.length}`;$('prev').disabled=index===0;$('next').disabled=index===steps.length-1;$('stepTitle').textContent=`${index+1}. ${step.title} · ${step.type}`;$('stepBody').textContent=step.body;paintNodes();showFile(selected||step.to);document.querySelectorAll('#trace button').forEach((b,i)=>{b.classList.toggle('current',i===index);b.setAttribute('aria-current',i===index?'step':'false');});requestAnimationFrame(draw);}
+function setMode(value){stop();mode=value;index=0;selected=null;document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-selected',String(b.dataset.mode===mode)));$('trace').replaceChildren();modes[mode].forEach((s,i)=>{const b=document.createElement('button');const n=document.createElement('span');n.textContent=String(i+1).padStart(2,'0');b.append(n,document.createTextNode(s.title));b.onclick=()=>{stop();index=i;selected=null;render();};$('trace').append(b);});render();}
+function play(){if(timer){stop();return;}if(index===modes[mode].length-1)index=0;$('play').textContent='暂停';render();timer=setInterval(()=>{if(index<modes[mode].length-1){index++;selected=null;render();$('trace').children[index].scrollIntoView({block:'nearest'});}if(index===modes[mode].length-1)stop();},Number($('speed').value));}
+$('play').onclick=play;$('prev').onclick=()=>{stop();index=Math.max(0,index-1);selected=null;render();};$('next').onclick=()=>{stop();index=Math.min(modes[mode].length-1,index+1);selected=null;render();};$('progress').oninput=()=>{stop();index=Number($('progress').value);selected=null;render();};$('speed').onchange=()=>{if(timer){stop();play();}};document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));window.addEventListener('resize',draw);$('canvas').addEventListener('scroll',draw);setMode('simulate');
+</script>
+</body>
+</html>

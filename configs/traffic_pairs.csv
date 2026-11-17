@@ -1,0 +1,11 @@
+﻿pair_id,pair_name,source_station,destination_station,arrival_rate_per_second
+0,Beijing-Brasilia,Beijing,Brasilia,0.024
+1,NewYork-London,NewYork,London,0.024
+2,LosAngeles-Tokyo,LosAngeles,Tokyo,0.024
+3,SanFrancisco-Sydney,SanFrancisco,Sydney,0.024
+4,HongKong-Singapore,HongKong,Singapore,0.024
+5,Frankfurt-Mumbai,Frankfurt,Mumbai,0.024
+6,Madrid-Dubai,Madrid,Dubai,0.024
+7,Miami-SaoPaulo,Miami,SaoPaulo,0.024
+8,Johannesburg-Lagos,Johannesburg,Lagos,0.024
+9,Toronto-Amsterdam,Toronto,Amsterdam,0.024

@@ -1,0 +1,13 @@
+{
+  "source_file": "C:\\Users\\Tianl\\Documents\\PhD\\Papers\\AnalyzeSatellateConstellation\\PostProcessingFiles\\preprocessing\\AddGroundStationAccess.py",
+  "source_symbol": "DEFAULT_GROUND_STATIONS",
+  "source_lines": [
+    59,
+    220
+  ],
+  "pairs": 10,
+  "stations": 20,
+  "coordinates": "Copied verbatim from previous project; not re-geocoded.",
+  "arrival_rate_note": "0.024/s per pair is a NEW placeholder, total 0.24/s; not inherited from previous paper.",
+  "endpoint_note": "Ground cities remain fixed flow endpoints. GroundAccessGeometry models GSL access and selectable satellites; see configs/small_constellation.json."
+}

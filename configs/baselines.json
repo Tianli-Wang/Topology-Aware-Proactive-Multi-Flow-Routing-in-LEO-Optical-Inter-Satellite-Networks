@@ -1,0 +1,46 @@
+{
+  "scenario": {
+    "kind": "small_constellation",
+    "constellation": {
+      "planes": 6,
+      "satellites_per_plane": 12,
+      "altitude_km": 550.0,
+      "inclination_deg": 53.0,
+      "phase_factor": 1,
+      "max_isl_distance_km": 4500.0
+    },
+    "geometry_step_seconds": 1.0,
+    "min_elevation_deg": 0.0,
+    "ground_terminals": 1,
+    "max_gsl_distance_km": 4500.0,
+    "gsl_pat_duration": 2.0,
+    "data_range_bits": [4000000.0, 12000000.0],
+    "rate_bps": 1000000.0
+  },
+  "environment": {
+    "delta_t": 5.0,
+    "pat_duration": 2.0,
+    "lookahead": 30.0,
+    "max_paths": 3,
+    "max_hops": 18,
+    "switch_protocol": "make_before_break",
+    "allow_rejection": false,
+    "generate_candidates": false
+  },
+  "baselines": {
+    "shortest": {},
+    "persistent_shortest": {},
+    "delay_bounded": {"delay_stretch": 1.2},
+    "pat_aware": {"setup_weight": 1.0, "new_link_penalty_s": 0.01, "switch_margin_s": 0.001},
+    "geometry_aware": {
+      "setup_weight": 1.0,
+      "new_link_penalty_s": 0.01,
+      "switch_margin_s": 0.001,
+      "stability_weight_s": 0.01,
+      "safety_margin_s": 1.0,
+      "trigger_s": 5.0,
+      "lifetime_gain_s": 1.0
+    },
+    "centralized_greedy": {"setup_weight": 1.0, "new_link_penalty_s": 0.01, "switch_margin_s": 0.001}
+  }
+}

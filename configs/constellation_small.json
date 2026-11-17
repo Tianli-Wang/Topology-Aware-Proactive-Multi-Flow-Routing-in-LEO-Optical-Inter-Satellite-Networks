@@ -1,0 +1,12 @@
+{
+  "planes": 6,
+  "satellites_per_plane": 12,
+  "altitude_km": 550.0,
+  "inclination_deg": 53.0,
+  "phase_factor": 1,
+  "earth_radius_km": 6378.137,
+  "mu_km3_s2": 398600.4418,
+  "max_isl_distance_km": 4500.0,
+  "sample_seconds": 10.0,
+  "duration_seconds": 300.0
+}

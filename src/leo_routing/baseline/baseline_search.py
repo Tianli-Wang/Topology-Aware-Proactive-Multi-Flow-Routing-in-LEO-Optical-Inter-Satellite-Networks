@@ -1,0 +1,144 @@
+"""非学习基线的完整图混合 max–sum 求路与物理路径指标。
+
+并行建链时间取最慢一跳，不能把每跳 PAT 简单相加。本模块用当前
+链路状态与确定性几何预测，不读取业务生成器，也不修改环境或快照。
+所有路径都绑定明确终端，其他城市只允许作为当前任务的源或宿。
+"""
+
+from heapq import heappop, heappush
+from itertools import count
+import math
+
+from leo_routing.core.models import Edge, LinkStatus, Path, Snapshot
+
+
+def setup_seconds(snapshot: Snapshot, edge: Edge) -> float:
+    """读取真实剩余/初始 PAT；OFF 边缺参数必须报错，不猜测固定2秒。"""
+    state = snapshot.links[edge]
+    if state.status == LinkStatus.ACTIVE:
+        return 0.0
+    value = state.remaining_pat if state.status == LinkStatus.PAT else snapshot.pat_duration_s.get(edge)
+    if value is None or not math.isfinite(value) or value < 0:
+        raise ValueError('PAT感知策略需要每条OFF边的非负有限 pat_duration_s')
+    return value
+
+
+def path_metrics(snapshot: Snapshot, path: Path) -> dict[str, float]:
+    """得到传播秒数、并行建立瓶颈、物理新启动数及截断的几何剩余寿命。"""
+    return {
+        'latency_s': sum(snapshot.distance_m[e] for e in path) / snapshot.light_speed,
+        'setup_s': max((setup_seconds(snapshot, e) for e in path), default=0.0),
+        'new_links': sum(snapshot.links[e].status == LinkStatus.OFF for e in path),
+        'lifetime_s': min((snapshot.future_lifetime.get(e, 0.0) for e in path), default=0.0),
+        # 这是秒量纲的启发式稳定性项系数所乘的无量纲和，不是论文成本。
+        'instability': sum(snapshot.delta_t / max(snapshot.future_lifetime.get(e, 0.0), snapshot.delta_t)
+                           for e in path),
+    }
+
+
+def route_score(snapshot: Snapshot, path: Path, setup_weight: float = 1.,
+                new_link_penalty_s: float = .01, stability_weight_s: float = 0.) -> float:
+    """秒量纲的路径代理分数，与全网式(16)的实际成本严格区分。"""
+    # 无稳定性项时完全不读取预测寿命，使“只看当前状态”的对照边界可验证。
+    score = (sum(snapshot.distance_m[e] for e in path) / snapshot.light_speed
+             + setup_weight * max((setup_seconds(snapshot, e) for e in path), default=0.)
+             + new_link_penalty_s * sum(snapshot.links[e].status == LinkStatus.OFF for e in path))
+    if stability_weight_s:
+        score += stability_weight_s * sum(snapshot.delta_t / max(snapshot.future_lifetime.get(e, 0.), snapshot.delta_t) for e in path)
+    return score
+
+
+def weighted_route(snapshot: Snapshot, source: int, destination: int,
+                   setup_weight: float = 1., new_link_penalty_s: float = .01,
+                   stability_weight_s: float = 0., safety_margin_s: float | None = None,
+                   allowed_edges: set[Edge] | None = None,
+                   minimum_lifetime_s: float | None = None) -> Path | None:
+    """完整可见图上最小化 additive + setup_weight*max(PAT) 的简单路径。
+
+    普通反向 Dijkstra 的 additive 距离是可采纳下界。A* 标签还保留
+    PAT最大值、路径最小寿命、已访问节点和终端，因此可正确处理 max
+    瓶颈与终端约束。寿命安全条件是 min(L)>max(PAT)+margin，并非
+    对每条边单独检查就足够。目标是当前快照的代理分数，不是全网长期最优。
+    """
+    for name, value in (('setup_weight', setup_weight), ('new_link_penalty_s', new_link_penalty_s),
+                        ('stability_weight_s', stability_weight_s)):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f'{name} 必须为非负有限数')
+    for value in (safety_margin_s, minimum_lifetime_s):
+        if value is not None and (not math.isfinite(value) or value < 0):
+            raise ValueError('寿命门限必须为非负有限数')
+    if snapshot.light_speed <= 0 or snapshot.delta_t <= 0:
+        raise ValueError('光速和决策间隔必须为正')
+    if source == destination:
+        return ()
+    adjacency = {}
+    needs_geometry = stability_weight_s > 0 or safety_margin_s is not None or minimum_lifetime_s is not None
+    for edge, state in sorted(snapshot.links.items()):
+        if not snapshot.available.get(edge, False) or (allowed_edges is not None and edge not in allowed_edges):
+            continue
+        if any(n in snapshot.ground_nodes and n not in (source, destination) for n in (edge.i, edge.j)):
+            continue
+        distance = snapshot.distance_m.get(edge)
+        if distance is None or not math.isfinite(distance) or distance <= 0:
+            raise ValueError('可见链路必须提供正有限距离')
+        setup = setup_seconds(snapshot, edge)
+        lifetime = snapshot.future_lifetime.get(edge, 0.) if needs_geometry else math.inf
+        if needs_geometry and (not math.isfinite(lifetime) or lifetime < 0):
+            raise ValueError('几何寿命必须为非负有限数')
+        if minimum_lifetime_s is not None and lifetime <= minimum_lifetime_s:
+            continue
+        if safety_margin_s is not None and lifetime <= setup + safety_margin_s:
+            continue
+        additive = (distance / snapshot.light_speed
+                    + new_link_penalty_s * int(state.status == LinkStatus.OFF)
+                    + stability_weight_s * snapshot.delta_t / max(lifetime, snapshot.delta_t))
+        adjacency.setdefault(edge.i, []).append((edge.j, edge, additive, setup, lifetime))
+        adjacency.setdefault(edge.j, []).append((edge.i, edge, additive, setup, lifetime))
+    lower = {destination: 0.}
+    heap = [(0., destination)]
+    while heap:
+        value, node = heappop(heap)
+        if value != lower[node]:
+            continue
+        for neighbor, _, additive, _, _ in adjacency.get(node, ()):
+            trial = value + additive
+            if trial < lower.get(neighbor, math.inf):
+                lower[neighbor] = trial
+                heappush(heap, (trial, neighbor))
+    if source not in lower:
+        return None
+    occupied = {t: e for e, state in snapshot.links.items() if state.status != LinkStatus.OFF for t in e.endpoints}
+    serial = count()
+    # tuple中的blocked仅用于目标相等时的确定性平局，不能替代联合资源验证。
+    queue = [(lower[source], 0, 0., next(serial), 0., 0., math.inf,
+              source, (), frozenset((source,)), frozenset())]
+    # 旧卫星不再访问，等价状态只依赖当前入端口、已访节点、PAT瓶颈和
+    # 寿命瓶颈。相同状态保留更小的additive标签，精确消除终端别名爆炸。
+    ranks = {(source, None, frozenset((source,)), 0., math.inf): (0., 0)}
+    while queue:
+        _, blocked, _, _, additive, bottleneck, lifetime, node, path, visited, terminals = heappop(queue)
+        incoming = (path[-1].k if node == path[-1].i else path[-1].m) if path else None
+        if ranks.get((node, incoming, visited, bottleneck, lifetime)) != (additive, blocked):
+            continue
+        if node == destination:
+            return path
+        for neighbor, edge, weight, eta, life in adjacency.get(node, ()):
+            if neighbor in visited or neighbor not in lower or any(t in terminals for t in edge.endpoints):
+                continue
+            new_b = max(bottleneck, eta)
+            new_l = min(lifetime, life)
+            if safety_margin_s is not None and new_l <= new_b + safety_margin_s:
+                continue
+            new_add = additive + weight
+            conflicts = blocked + sum(t in occupied and occupied[t] != edge for t in edge.endpoints)
+            new_visited = visited | {neighbor}
+            arrival_port = edge.k if neighbor == edge.i else edge.m
+            key = neighbor, arrival_port, new_visited, new_b, new_l
+            rank = new_add, conflicts
+            if rank >= ranks.get(key, (math.inf, math.inf)):
+                continue
+            ranks[key] = rank
+            heappush(queue, (new_add + lower[neighbor] + setup_weight * new_b,
+                             conflicts, -new_add, next(serial), new_add, new_b, new_l,
+                             neighbor, path + (edge,), new_visited, terminals | set(edge.endpoints)))
+    return None

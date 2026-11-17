@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leo-proactive-routing"
+version = "0.1.0"
+description = "面向低轨光学星间网络的主动多流路由研究原型"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+train = ["torch>=2.2"]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+leo-routing = "leo_routing.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+# 临时产物放在项目内，兼容仅允许写入工作区的 Windows 研究环境。
+addopts = "--basetemp=.pytest_tmp"

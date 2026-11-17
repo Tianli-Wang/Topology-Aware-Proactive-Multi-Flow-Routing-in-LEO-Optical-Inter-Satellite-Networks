@@ -1,0 +1,12 @@
+# Python 解释器缓存、可编辑安装元数据和本地虚拟环境。
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.pytest_tmp/
+.test_tmp/
+.venv/
+# 实验输出由命令生成；配置和源码仍保留在项目中。
+outputs/
+build/
+dist/

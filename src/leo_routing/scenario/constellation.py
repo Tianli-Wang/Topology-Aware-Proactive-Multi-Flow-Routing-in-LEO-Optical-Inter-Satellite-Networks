@@ -1,0 +1,138 @@
+"""可独立检查的小型理想圆轨道星座及几何采样导出。
+
+此层只负责卫星运动、距离与地球遮挡；不预先宣称可见边已经占用终端。
+地面接入由 ground_access.py 扩展；目前不含 J2、真实历元对齐或指向约束。ECI 的首轨道面
+RAAN 和首星相位均为零；这是测试初相位，不能当作旧 STK 星历的复现。
+"""
+
+from dataclasses import asdict, dataclass
+import csv
+import json
+import math
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class ConstellationConfig:
+    """所有尺度在公式内部使用 km、s，导出的坐标/距离统一换成米。"""
+
+    planes: int = 6
+    satellites_per_plane: int = 12
+    altitude_km: float = 550.0
+    inclination_deg: float = 53.0
+    phase_factor: int = 1
+    earth_radius_km: float = 6378.137
+    mu_km3_s2: float = 398600.4418
+    max_isl_distance_km: float = 4500.0
+    sample_seconds: float = 10.0
+    duration_seconds: float = 300.0
+
+    def __post_init__(self):
+        for name in ('planes', 'satellites_per_plane'):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f'{name} 必须为正整数')
+        for name in ('altitude_km', 'earth_radius_km', 'mu_km3_s2',
+                     'max_isl_distance_km', 'sample_seconds', 'duration_seconds'):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
+                raise ValueError(f'{name} 必须为正有限数')
+        if not math.isfinite(self.inclination_deg) or not 0 <= self.inclination_deg <= 180:
+            raise ValueError('轨道倾角必须在 [0,180] 度')
+        if isinstance(self.phase_factor, bool) or not isinstance(self.phase_factor, int) or not 0 <= self.phase_factor < self.planes:
+            raise ValueError('相位因子必须为 [0,planes) 内的整数')
+
+    @property
+    def satellite_count(self):
+        return self.planes * self.satellites_per_plane
+
+
+class CircularConstellation:
+    """等高、等倾角、均匀 RAAN 和轨内相位的理想 Walker 风格测试星座。"""
+
+    def __init__(self, config: ConstellationConfig):
+        self.config = config
+
+    def position_eci_m(self, satellite: int, time: float) -> tuple[float, float, float]:
+        """将轨道平面圆周坐标依次旋转倾角和 RAAN，得到 ECI 三维位置。
+
+        编号为 plane * satellites_per_plane + slot，从零开始。角速度由
+        sqrt(mu / a^3) 得出；相邻轨道面的相位差为 2πF / 总星数。
+        """
+        c = self.config
+        if not isinstance(satellite, int) or not 0 <= satellite < c.satellite_count:
+            raise ValueError('卫星编号超出星座范围')
+        if not math.isfinite(time) or time < 0:
+            raise ValueError('时间必须为非负有限数')
+        plane, slot = divmod(satellite, c.satellites_per_plane)
+        radius = c.earth_radius_km + c.altitude_km
+        raan = 2 * math.pi * plane / c.planes
+        inclination = math.radians(c.inclination_deg)
+        angle = (2 * math.pi * slot / c.satellites_per_plane
+                 + 2 * math.pi * c.phase_factor * plane / c.satellite_count
+                 + math.sqrt(c.mu_km3_s2 / radius ** 3) * time)
+        x, y = math.cos(angle), math.sin(angle)
+        return (1000 * radius * (math.cos(raan) * x - math.sin(raan) * math.cos(inclination) * y),
+                1000 * radius * (math.sin(raan) * x + math.cos(raan) * math.cos(inclination) * y),
+                1000 * radius * math.sin(inclination) * y)
+
+    def geometric_link(self, first, second) -> tuple[bool, float]:
+        """检查距离上限与连接线段到地心的最短距离，排除穿地球链路。
+
+        仅做几何资格判断，不代表链路已 ACTIVE，也未分配四个激光终端。
+        与地球球面相切的链路也排除，避免数值边界被误当稳定可见窗口。
+        """
+        delta = tuple(b - a for a, b in zip(first, second))
+        length_squared = sum(v * v for v in delta)
+        if length_squared == 0:
+            return False, 0.0
+        ratio = max(0.0, min(1.0, -sum(a * d for a, d in zip(first, delta)) / length_squared))
+        closest_squared = sum((a + ratio * d) ** 2 for a, d in zip(first, delta))
+        length = math.sqrt(length_squared)
+        visible = (length <= self.config.max_isl_distance_km * 1000
+                   and closest_squared > (self.config.earth_radius_km * 1000) ** 2)
+        return visible, length
+
+
+def export_constellation(config: ConstellationConfig, output: Path) -> dict:
+    """输出卫星表、时序位置和采样可见边；采样点不等于精确失效时刻。
+
+    这些 CSV 仅作几何检查，不能直接把采样可见边当作 ACTIVE 链路。
+    实际 RoutingEnv 通过 ground_access.py 查询解析轨道并做采样保持，
+    再由物理执行器分配终端和推进 PAT，不从最后 CSV 采样点外推。
+    """
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    if any(output.iterdir()):
+        raise FileExistsError('星座输出目录必须为空')
+    model = CircularConstellation(config)
+    with (output / 'satellites.csv').open('w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.writer(f)
+        writer.writerow(('satellite_id', 'plane_id', 'slot_id'))
+        for satellite in range(config.satellite_count):
+            writer.writerow((satellite, *divmod(satellite, config.satellites_per_plane)))
+    times = [i * config.sample_seconds for i in range(math.floor(config.duration_seconds / config.sample_seconds) + 1)]
+    if times[-1] < config.duration_seconds:
+        times.append(config.duration_seconds)
+    with (output / 'positions_eci.csv').open('w', newline='', encoding='utf-8-sig') as pos_file, (output / 'geometric_isl.csv').open('w', newline='', encoding='utf-8-sig') as edge_file:
+        positions_writer, edges_writer = csv.writer(pos_file), csv.writer(edge_file)
+        positions_writer.writerow(('time_seconds', 'satellite_id', 'x_m', 'y_m', 'z_m'))
+        edges_writer.writerow(('time_seconds', 'source_satellite', 'destination_satellite', 'distance_m'))
+        edge_counts = []
+        for time in times:
+            positions = [model.position_eci_m(s, time) for s in range(config.satellite_count)]
+            for satellite, position in enumerate(positions):
+                positions_writer.writerow((time, satellite, *position))
+            count = 0
+            for i in range(config.satellite_count):
+                for j in range(i + 1, config.satellite_count):
+                    visible, distance = model.geometric_link(positions[i], positions[j])
+                    if visible:
+                        count += 1
+                        edges_writer.writerow((time, i, j, distance))
+            edge_counts.append(count)
+    summary = {'model': 'ideal_circular_constellation_geometry_only', 'satellites': config.satellite_count,
+               'samples': len(times), 'geometric_edges_min': min(edge_counts),
+               'geometric_edges_max': max(edge_counts), 'config': asdict(config),
+               'note': 'Geometry samples only. Runtime ground access uses GroundAccessGeometry and RoutingEnv, not these CSV snapshots.'}
+    (output / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+    return summary

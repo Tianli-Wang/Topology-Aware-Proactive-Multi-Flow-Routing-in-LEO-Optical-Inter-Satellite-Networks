@@ -1,0 +1,335 @@
+"""用可手算的小网络验证物理事件，而非复写环境内部算法。
+
+这些测试专门固定 PAT、到达、完成和几何事件的真实时间；若环境把它们
+粗略量化到决策边界，即使普通演示看起来正常，这里的积分断言仍会失败。
+"""
+
+from copy import deepcopy
+import math
+
+import pytest
+
+from leo_routing.core.config import CostWeights, EnvConfig
+from leo_routing.core.environment import RoutingEnv
+from leo_routing.core.models import Action, Edge, Flow, LinkStatus
+
+
+class TestGeometry:
+    """测试专用几何：边始终可见，或在给定时刻永久失效。
+
+    每条边距离固定为光速的 0.01 倍，对应 10 ms 传播时延；参考时延
+    同样取 10 ms，故一跳的归一化传播成本率正好为 1，便于手算。
+    """
+
+    __test__ = False
+
+    def __init__(self, edges, closes=None):
+        self.edges = tuple(edges)
+        self.nodes = tuple(sorted({v for e in self.edges for v in (e.i, e.j)}))
+        self.closes = closes or {}
+
+    def available(self, edge, time):
+        return time < self.closes.get(edge, math.inf)
+
+    def distance(self, edge, time):
+        return 2_997_924.58
+
+    def next_event(self, time):
+        return min((t for t in self.closes.values() if t > time), default=math.inf)
+
+    def lifetime(self, edge, time, horizon):
+        return max(0.0, min(horizon, self.closes.get(edge, math.inf) - time))
+
+    def phase(self, time):
+        return 0.0
+
+
+class TestTraffic:
+    """确定性任务流；严格使用 [start,end) 避免边界任务丢失或重复。"""
+
+    __test__ = False
+
+    def __init__(self, flows=()):
+        self.flows = tuple(flows)
+
+    def reset(self, seed=None):
+        # 该输入无内部游标，独立实验按时间重新查询即可精确重现。
+        pass
+
+    def arrivals(self, start, end):
+        return [deepcopy(f) for f in self.flows if start <= f.arrival_time < end]
+
+
+def task(fid=0, source=0, destination=1, data=100.0, arrival=0.0, rate=1.0):
+    """只创建尚未接入任务，禁止测试绕过环境直接注入 ACTIVE 路径。"""
+    return Flow(fid, source, destination, arrival, data, data, rate)
+
+
+def make_env(edges, *, delta=1.0, pat=0.0, protocol="make_before_break", closes=None,
+             traffic=(), allow_rejection=True):
+    """成本权重全取 1，使成本分量能直接与物理积分比较。"""
+    weights = CostWeights(waiting=1, interruption=1, latency=1, rejection=1,
+                          switch=1, pat_start=1, invalid=1)
+    config = EnvConfig(delta_t=delta, pat_duration=pat, switch_protocol=protocol,
+                       allow_rejection=allow_rejection, weights=weights)
+    return RoutingEnv(config, TestGeometry(edges, closes), TestTraffic(traffic))
+
+
+def test_pat_and_completion_use_actual_times_inside_decision_interval():
+    """PAT 在 t=2 完成，任务在 t=5 完成，而非等到 t=4/t=8 决策边界。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_env([edge], delta=4, pat=2)
+    env.add_flow(task(data=3))
+
+    first = env.step({0: Action.route((edge,))})
+    assert env.flows[0].remaining_data == pytest.approx(1)
+    assert first.components["waiting"] == pytest.approx(2 / 4)
+    assert first.components["latency"] == pytest.approx(2 / 4)
+    assert first.events["pat_starts"] == 1
+    assert env.links[edge].status == LinkStatus.ACTIVE
+
+    second = env.step({0: Action.keep()})
+    assert second.events["completions"] == 1
+    assert second.components["latency"] == pytest.approx(1 / 4)
+    assert env.summary()["mean_completion_seconds"] == pytest.approx(5)
+    assert env.summary()["delivered_bits"] == pytest.approx(3)
+    assert env.links[edge].status == LinkStatus.OFF
+    assert not env.flows
+
+
+def test_shared_link_starts_pat_once_and_survives_one_flow_completion():
+    """两条流共用一条物理边；共享不分速率，完成一条也不能拆掉另一条的边。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_env([edge], delta=4, pat=2)
+    env.add_flow(task(0, data=1))
+    env.add_flow(task(1, data=10))
+    result = env.step({0: Action.route((edge,)), 1: Action.route((edge,))})
+
+    assert result.events["pat_starts"] == 1
+    assert result.events["completions"] == 1
+    assert set(env.flows) == {1}
+    assert env.flows[1].remaining_data == pytest.approx(8)
+    assert env.links[edge].status == LinkStatus.ACTIVE
+    assert result.components["waiting"] == pytest.approx(4 / 4)
+    assert result.components["latency"] == pytest.approx(3 / 4)
+    env.assert_invariants()
+
+
+def test_conflicting_joint_request_is_atomic_and_uses_fixed_id_priority():
+    """即使输入字典把编号大的流放前面，编号小的流仍先获批；失败请求无残留。"""
+    winner = Edge(0, 0, 1, 0)
+    conflict = Edge(0, 0, 2, 0)
+    tail = Edge(2, 1, 3, 0)
+    env = make_env([winner, conflict, tail], pat=10)
+    env.add_flow(task(0))
+    env.add_flow(task(1, destination=3))
+    result = env.step({1: Action.route((conflict, tail)), 0: Action.route((winner,))})
+
+    assert result.events["invalid"] == 1
+    assert result.events["pat_starts"] == 1
+    assert env.flows[0].target_path == (winner,)
+    assert env.flows[1].target_path is None
+    assert env.links[winner].status == LinkStatus.PAT
+    assert env.links[conflict].status == LinkStatus.OFF
+    assert env.links[tail].status == LinkStatus.OFF
+
+
+def test_path_cannot_reuse_same_terminal_for_two_different_hops():
+    """卫星路径连通并不代表终端可行；中继两跳需要不同终端。"""
+    first = Edge(0, 0, 1, 0)
+    second = Edge(1, 0, 2, 0)
+    env = make_env([first, second])
+    env.add_flow(task(destination=2))
+    result = env.step({0: Action.route((first, second))})
+    assert result.events["invalid"] == 1
+    assert result.events["pat_starts"] == 0
+    assert all(link.status == LinkStatus.OFF for link in env.links.values())
+
+
+def test_geometry_loss_inside_interval_counts_interruption_not_initial_waiting():
+    """t=3 失效：第二个 [2,4) 区间先服务 1 秒，再中断 1 秒。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_env([edge], delta=2, closes={edge: 3})
+    env.add_flow(task())
+    env.step({0: Action.route((edge,))})
+    result = env.step({0: Action.keep()})
+    assert env.flows[0].remaining_data == pytest.approx(97)
+    assert env.flows[0].ever_served
+    assert env.flows[0].service_path is None
+    assert result.components["latency"] == pytest.approx(0.5)
+    assert result.components["interruption"] == pytest.approx(0.5)
+    assert result.components["waiting"] == 0
+    assert env.links[edge].status == LinkStatus.OFF
+
+
+@pytest.mark.parametrize("protocol, delivered_during_switch, interruption", [
+    ("make_before_break", 2, 0),
+    ("break_before_make", 0, 1),
+])
+def test_switch_protocol_controls_old_service_during_target_pat(
+        protocol, delivered_during_switch, interruption):
+    """备用终端足够时，MBB 在新路 PAT 期间保留旧路，BBM 产生真实中断。"""
+    old = Edge(0, 0, 1, 0)
+    new = Edge(0, 1, 1, 1)
+    env = make_env([old, new], delta=2, pat=2, protocol=protocol)
+    env.add_flow(task())
+    env.step({0: Action.route((old,))})
+    before = env.flows[0].remaining_data
+    result = env.step({0: Action.route((new,))})
+    assert before - env.flows[0].remaining_data == pytest.approx(delivered_during_switch)
+    assert result.components["interruption"] == pytest.approx(interruption)
+    assert result.events["switches"] == 1
+    assert env.flows[0].service_path == (new,)
+    assert env.flows[0].target_path is None
+    assert env.links[old].status == LinkStatus.OFF
+    assert env.links[new].status == LinkStatus.ACTIVE
+
+
+@pytest.mark.parametrize("protocol, accepted", [
+    ("make_before_break", False),
+    ("break_before_make", True),
+])
+def test_bbm_can_reuse_released_terminal_but_mbb_cannot(protocol, accepted):
+    """新路径与旧路径争用源终端：只有先拆后建可以通过该事务。"""
+    old = Edge(0, 0, 1, 0)
+    first = Edge(0, 0, 2, 0)
+    second = Edge(1, 1, 2, 1)
+    env = make_env([old, first, second], delta=1, pat=1, protocol=protocol)
+    env.add_flow(task())
+    env.step({0: Action.route((old,))})
+    result = env.step({0: Action.route((first, second))})
+    assert result.events["invalid"] == (0 if accepted else 1)
+    assert result.events["pat_starts"] == (2 if accepted else 0)
+    assert env.flows[0].service_path == ((first, second) if accepted else (old,))
+
+
+def test_rejection_is_failure_event_and_releases_unused_links():
+    """拒绝不会被记成数据交付完成，拒绝同时取消尚未完成的 PAT。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_env([edge], pat=10)
+    env.add_flow(task())
+    env.step({0: Action.route((edge,))})
+    result = env.step({0: Action.reject()})
+    assert result.events["rejections"] == 1
+    assert result.events["completions"] == 0
+    assert result.components["rejection"] == 1
+    assert result.components["waiting"] == 0
+    assert env.links[edge].status == LinkStatus.OFF
+    assert env.summary()["rejection_rate"] == 1
+    assert env.summary()["completion_rate"] == 0
+
+
+def test_disabled_rejection_preserves_existing_request():
+    """禁用拒绝后，非法拒绝只能计违规，不能导致任务从系统消失。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_env([edge], pat=10, allow_rejection=False)
+    env.add_flow(task())
+    env.step({0: Action.route((edge,))})
+    result = env.step({0: Action.reject()})
+    assert result.events["invalid"] == 1
+    assert result.events["rejections"] == 0
+    assert env.flows[0].target_path == (edge,)
+    assert env.links[edge].remaining_pat == pytest.approx(8)
+
+
+def test_continuous_steps_preserve_pat_and_do_not_terminate():
+    """多次调用 step 对应同一持续运行网络，不存在隐含 episode 或片段重置。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_env([edge], pat=3)
+    env.add_flow(task())
+    for index in range(3):
+        result = env.step({0: Action.route((edge,))} if index == 0 else {})
+        assert not result.terminated and not result.truncated
+        assert env.time == index + 1
+        assert env.links[edge].remaining_pat == pytest.approx(2 - index)
+    assert env.totals["pat_starts"] == 1
+    assert env.links[edge].status == LinkStatus.ACTIVE
+    assert env.flows[0].remaining_data == 100
+
+
+def test_arrival_waiting_integral_starts_at_actual_arrival_time():
+    """t=0.25 到达，只为本区间剩余 0.75 秒计等待；下一决策方可接入。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_env([edge], traffic=[task(data=0.25, arrival=0.25)])
+    first = env.step({})
+    assert first.events["arrivals"] == 1
+    assert first.components["waiting"] == pytest.approx(0.75)
+    second = env.step({0: Action.route((edge,))})
+    assert second.events["completions"] == 1
+    assert second.components["latency"] == pytest.approx(0.25)
+    assert env.summary()["mean_completion_seconds"] == pytest.approx(1)
+
+
+def test_completion_at_geometry_loss_is_counted_before_link_cleanup():
+    """t=3 恰好交付完毕并失去几何可见性，应算完成，不应算中断或拒绝。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_env([edge], delta=4, closes={edge: 3})
+    env.add_flow(task(data=3))
+    result = env.step({0: Action.route((edge,))})
+    assert result.events["completions"] == 1
+    assert result.events["rejections"] == 0
+    assert result.components["interruption"] == 0
+    assert env.summary()["mean_completion_seconds"] == pytest.approx(3)
+
+
+def test_pat_completion_at_geometry_loss_never_delivers_data():
+    """t=2 的 PAT 完成与失效重合，没有正时长 ACTIVE 区间，不能交付数据。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_env([edge], delta=3, pat=2, closes={edge: 2})
+    env.add_flow(task())
+    result = env.step({0: Action.route((edge,))})
+    assert env.flows[0].remaining_data == 100
+    assert not env.flows[0].ever_served
+    assert env.flows[0].target_path is None
+    assert result.components["waiting"] == pytest.approx(1)
+    assert result.components["latency"] == 0
+    assert env.links[edge].status == LinkStatus.OFF
+
+
+def test_snapshot_is_detached_from_environment_state():
+    """策略读取独立快照，修改观测不能绕过执行层改写真实资源或数据量。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_env([edge])
+    env.add_flow(task())
+    snapshot = env.observe()
+    snapshot.flows[0].remaining_data = 0
+    snapshot.links[edge].status = LinkStatus.ACTIVE
+    assert env.flows[0].remaining_data == 100
+    assert env.links[edge].status == LinkStatus.OFF
+
+
+def test_high_rate_completion_does_not_stall_on_floating_point_residual():
+    """大数据量/速率下完成时刻舍入不能留下不可推进的微小剩余量。
+
+    在 t=128.31 开始传输 4,123,456.789 bit、速率 1 Mbit/s 时，浮点
+    时间差再乘速率可能比剩余量少约 1e-8 bit。若把这一残量继续当成
+    未完成任务，其新完成时刻会舍入回当前时刻，形成零时长事件死循环。
+    用隔离子进程及超时检查，确保该回归在失败时也不会挂住整个测试集。
+    """
+    import json
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    code = f"""
+import json
+import sys
+sys.path[:0] = [{str(root / 'src')!r}, {str(root / 'tests')!r}]
+from test_environment import make_env, task
+from leo_routing.core.models import Action, Edge
+edge = Edge(0, 0, 1, 0)
+env = make_env([edge], delta=128.31)
+env.step({{}})
+env.add_flow(task(data=4_123_456.789, arrival=128.31, rate=1_000_000))
+result = env.step({{0: Action.route((edge,))}})
+assert result.events['completions'] == 1
+assert not env.flows
+print(json.dumps(env.summary()))
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                            text=True, timeout=10, check=True)
+    summary = json.loads(result.stdout)
+    assert summary["time_seconds"] == pytest.approx(256.62)
+    assert summary["delivered_bits"] == pytest.approx(4_123_456.789)
+    assert summary["mean_completion_seconds"] == pytest.approx(4.123456789)
