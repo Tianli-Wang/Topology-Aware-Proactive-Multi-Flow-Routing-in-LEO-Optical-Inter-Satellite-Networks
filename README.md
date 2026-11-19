@@ -8,6 +8,8 @@
 
 动态文件调用流程见 [docs/workflow.html](docs/workflow.html)。直接用浏览器打开，切换仿真、训练、评估模式，可播放或逐步查看调用顺序，点击文件查看职责与源码位置；该页面是流程讲解，不是实时运行监控。
 
+二维/三维展示工具作为 Git 子模块位于 `external/Satellate-2D-visualization`。直接打开其中的 `leoRoutingWebUI.html`（二维）或 `leoRouting3DWebUI.html`（三维地球），可在页面载入本项目实验日志；支持方法切换、时间回放与路径叠加。可通过子仓库的 `export_leo_routes.py --run 实验目录 --view 3d` 导出带数据的离线页面，使用说明见 [docs/visualization.md](docs/visualization.md)。克隆时可运行 `git submodule update --init --recursive` 下载子模块。
+
 ## 快速运行
 
 需要 Python 3.10 或更新版本。基础仿真仅用 Python 标准库；训练额外需要 PyTorch，测试需要 pytest。在项目根目录运行：
@@ -128,6 +130,8 @@ python -m leo_routing build-constellation --output outputs/constellation_small
 `make_before_break` 在新路径建立期间保留旧服务，要求新旧物理边并集可行。`break_before_make` 在事务获批后释放该流旧服务引用，再建立新路，产生中断；若新请求不可行，旧服务不会被失败请求拆除。共享边是否释放始终由全部流的引用共同决定。
 
 ## 与论文模型的对应关系
+
+论文研究问题、理论推导与最新方案设计详见修订大纲 [docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v4.md](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v4.md)。
 
 | 论文中的量 | 实现位置或约定 |
 | --- | --- |
