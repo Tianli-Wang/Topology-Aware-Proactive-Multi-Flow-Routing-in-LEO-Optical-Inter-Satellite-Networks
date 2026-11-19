@@ -1,0 +1,3 @@
+[submodule "external/Satellate-2D-visualization"]
+	path = external/Satellate-2D-visualization
+	url = https://github.com/Tianli-Wang/Satellate-2D-visualization.git
