@@ -831,7 +831,7 @@ $$
 
 ### 10.0 v8 的更新
 
-以 v7 为底稿，保留其随机 PAT、事件协议、需求信息层级和折扣 SMDP。合并稿的研究定位、具体可见性条件、两流让路算例、双通路 Actor、主动规则基线与可归因实验并入对应章节。容量继续以给定的并发会话上限进入物理约束。来源见 [合并大纲](Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_Merged_Outline.md) 和 [v7](Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v7.md)。
+以 v7 为底稿，保留其随机 PAT、事件协议、需求信息层级和折扣 SMDP。合并稿的研究定位、具体可见性条件、两流让路算例、双通路 Actor、主动规则基线与可归因实验并入对应章节。容量继续以给定的并发会话上限进入物理约束。v7、SCI v2 和合并稿可在 Git 提交 `2c63cd0` 的 `docs/` 目录中查阅。
 
 ### 10.1 v7 相对 v6 的调整（2026-11-21）
 
