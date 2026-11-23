@@ -131,7 +131,7 @@ python -m leo_routing build-constellation --output outputs/constellation_small
 
 ## 与论文模型的对应关系
 
-当前论文主稿为[研究大纲 v8](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v8.md)。v7、SCI v2 和合并稿可在 Git 提交 `2c63cd0` 的 `docs/` 目录中查阅。
+当前论文主稿为[研究大纲 v9](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v9.md)。v8 可在 Git 提交 `6385117` 中查阅，v7、SCI v2 和合并稿可在 `2c63cd0` 中查阅。
 
 | 论文中的量 | 实现位置或约定 |
 | --- | --- |
