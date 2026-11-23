@@ -131,7 +131,7 @@ python -m leo_routing build-constellation --output outputs/constellation_small
 
 ## 与论文模型的对应关系
 
-论文研究问题、理论推导与最新方案设计详见修订大纲 [docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v7.md](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v7.md)。
+论文研究问题、理论推导与实验设计以[合并大纲](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_Merged_Outline.md)为入口。两份来源稿为[研究大纲 v7](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v7.md)和[SCI 大纲 v2](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_SCI_Outline_v2.md)。
 
 | 论文中的量 | 实现位置或约定 |
 | --- | --- |
