@@ -49,9 +49,9 @@
 
 **按需建立光星间链路。** Bhattacharjee 等 [2] 将建链延迟纳入选路，评估动态链路带来的时延与计算量权衡。前期工作 [3] 关注按需建链时的端到端时延风险。本文进一步考虑随机到达的多条流能否共享现有链路，以及提前切换时如何处理不同方向对同一终端的竞争。
 
-**图学习与多智能体路由。** Gu 等 [4] 以图网络估计链路价格，联合优化连接、路由与速率。Ran 等 [15] 的 GraphPR 将邻星消息与当前分组特征结合，由卫星选择下一跳。Adekambi 等 [16] 将轨道稳定性及轨道内外的图表示用于计算与转发决策。本文借鉴前者的邻域消息机制和后者将轨道几何纳入决策表示的思路。本文的智能体是一条业务会话，其决策覆盖整条绑定路径。两条流即便源星相距很远，也可能因候选路径占用同一终端而成为决策邻居。
+**图学习与多智能体路由。** Gu 等 [4] 以图网络估计链路价格，联合优化连接、路由与速率。Ran 等 [5] 的 GraphPR 将邻星消息与当前分组特征结合，由卫星选择下一跳。Adekambi 等 [6] 将轨道稳定性及轨道内外的图表示用于计算与转发决策。本文借鉴前者的邻域消息机制和后者将轨道几何纳入决策表示的思路。本文的智能体是一条业务会话，其决策覆盖整条绑定路径。两条流即便源星相距很远，也可能因候选路径占用同一终端而成为决策邻居。
 
-训练采用 Yu 等 [5] 的参数共享 Actor 和集中式 Critic，并针对光终端互斥引入轮内顺序更新。Wen 等 [6] 与 Kool 等 [7] 的序列建模和掩码构造思路用于设计第 VI 节的集中式联合策略对照。
+训练采用 Yu 等 [7] 的参数共享 Actor 和集中式 Critic，并针对光终端互斥引入轮内顺序更新。Wen 等 [8] 与 Kool 等 [9] 的序列建模和掩码构造思路用于设计第 VI 节的集中式联合策略对照。
 
 ### D. 本文主要贡献与结构安排
 
@@ -128,7 +128,7 @@ $d_{ij}(\tau)$ 为两星间距，$d_e^{\max}$ 为通信距离上限，$\mathbf n
 
 由 $\chi_e(\tau)=1$ 的边组成几何候选图 $\mathcal G_\chi(\tau)$，由 $x_e(\tau)=1$ 的边组成当前承载图 $\mathcal G_x(\tau)$。边 $e$ 的剩余可见时间为 $T_e^{\rm vis}(\tau)=\inf\{u\ge0:\chi_e(\tau+u)=0\}$。
 
-**多波道信道容量与随机 PAT 建链模型。** 物理链路两端对准锁定并转入 ACTIVE 状态后，基于波分复用（WDM）或正交子信道在单条物理边上提供 $C_e$ 个相互独立的通信波道槽位（Channel Slots），支持多条并发流同时传输且互不干扰。建立光链路必须经历指向、捕获与跟踪（PAT）过程，本文采用各向同性视场不确定度（FOU）近似，扫描捕获的背景见 [8]。几何不确定度方差表示为：
+**多波道信道容量与随机 PAT 建链模型。** 物理链路两端对准锁定并转入 ACTIVE 状态后，基于波分复用（WDM）或正交子信道在单条物理边上提供 $C_e$ 个相互独立的通信波道槽位（Channel Slots），支持多条并发流同时传输且互不干扰。建立光链路必须经历指向、捕获与跟踪（PAT）过程，本文采用各向同性视场不确定度（FOU）近似，扫描捕获的背景见 [10]。几何不确定度方差表示为：
 
 $$
 \sigma^2_{{\rm FOU},e}=\sigma_{\rm att}^2+\Big(\frac{\sigma_{\rm pos}}{d_e}\Big)^2+(\tau_{\rm servo}\,\omega_e)^2 .
@@ -217,7 +217,7 @@ C^{\rm BTRDR}_n(\widetilde P)=\sum_{e\in\widetilde P} a_{e,n}
 a_{e,n}&=d_e(t_n)/c_{\rm L}+T^{\rm proc}-\beta_r\ln p_{e,n}^{\rm acq},\\
 b_{e,n}&=\beta_s\,\widehat T^{\rm PAT}_{e,n}+\beta_l/T_e^{\rm vis}(t_n).
 \end{aligned}
-\tag{14}
+\tag{11}
 $$
 
 其中，$p_{e,n}^{\rm acq}$ 为待建立边可观测的一轮捕获概率。对可复用 ACTIVE 边取 $p_{e,n}^{\rm acq}=1$、$\widehat T^{\rm PAT}_{e,n}=0$，保留寿命惩罚。PAT 边使用条件剩余时间估计和已知捕获描述符，OFF 边使用冷启动扫描均值与捕获概率。几何不可见、剩余窗口为零或捕获概率为零的边排除。权重在秒制原型中取 $\beta_s=1$、$\beta_r=1\,\mathrm{s}$、$\beta_l=1\,\mathrm{s}^2$。名义 PAT 原型使用名义或可观测剩余时间。当仿真未提供捕获概率时，风险项取零，正式随机 PAT 实验应输入可观测捕获概率。
@@ -226,11 +226,11 @@ $$
 
 **候选池与轮内动作。** 生成阶段保留结构合法、但暂与其他会话占用冲突的路径，使先行动流可以看到后行动流对资源的潜在需求。轮内固定候选路径的身份和编号，逐流刷新资源特征及动作掩码。例如 B 的候选路径使用 A 当前占用的终端。若 A 先取消在建目标且终端随之释放，该路径在 B 行动时可以通过掩码。若所有新路径均被屏蔽，B 可保持现状，或在有在建目标时选择取消。只有绑定至同一物理边的流才可共享该边。流 $f$ 在边 $e$ 上的实际服务满足 $y_{f,e}(\tau)\le x_e(\tau)$。
 
-为了最大化消除动态拓扑断链造成的业务中断，系统默认采用“先建后拆（Make-Before-Break, MBB）”的主动平滑切换协议。在切换过渡期间，旧服务路径 $\widetilde P_f^{\rm srv}$ 与新目标路径 $\widetilde P_f^{\rm tar}$ 将同时维持对激光终端的占用，式(11)将全网所需锁定的物理链路集合 $\mathcal L^{\rm req}$ 按两者的并集核算：
+为了最大化消除动态拓扑断链造成的业务中断，系统默认采用“先建后拆（Make-Before-Break, MBB）”的主动平滑切换协议。在切换过渡期间，旧服务路径 $\widetilde P_f^{\rm srv}$ 与新目标路径 $\widetilde P_f^{\rm tar}$ 将同时维持对激光终端的占用，式(12)将全网所需锁定的物理链路集合 $\mathcal L^{\rm req}$ 按两者的并集核算：
 
 $$
 \mathcal L^{\rm req}=\bigcup_{f\in\mathcal F_n}\big(\widetilde P_f^{\rm srv}\cup\widetilde P_f^{\rm tar}\big).
-\tag{11}
+\tag{12}
 $$
 
 其中，$\widetilde P_f^{\rm srv}$ 为流 $f$ 当前的在服路径，$\widetilde P_f^{\rm tar}$ 为正在并行建链的目标路径。$\mathcal L^{\rm req}$ 为过渡期间两类路径共同占用的物理边集合。同一条边只计一次终端占用。
@@ -240,19 +240,19 @@ $$
 $$
 T_P^{\rm ready}=\max_{e\in\mathcal B_P}T_e^{\rm rem},\qquad
 G_P=\{\forall e\in\mathcal B_P,\ J_e=\mathrm{succ}\}\cap\{T_P^{\rm ready}<T_P^{\rm vis}\},\qquad \max\varnothing=0.
-\tag{12}
+\tag{13}
 $$
 
-在各跳捕获过程条件独立的模型下，式(13)给出保留该目标路径及其资源分配时，路径在当前可见窗口内的物理就绪概率 $p_P$ 及其解析计算形式：
+在各跳捕获过程条件独立的模型下，式(14)给出保留该目标路径及其资源分配时，路径在当前可见窗口内的物理就绪概率 $p_P$ 及其解析计算形式：
 
 $$
 p_P=\Pr(G_P\mid S_n,\widetilde P)=\prod_{e\in\mathcal B_P}\Pr(J_e=\mathrm{succ},T_e^{\rm rem}<T_P^{\rm vis}\mid\mathcal I_e^{\rm PAT}).
-\tag{13}
+\tag{14}
 $$
 
 其中，$\mathcal B_P$ 为绑定路径 $\widetilde P$ 上尚未进入 ACTIVE 的边集合，$T_e^{\rm rem}=T_e^{\rm stop}-T_e^{\rm elapsed}$ 为边 $e$ 的剩余建链时间，$T_e^{\rm elapsed}$ 为已用时间。$T_P^{\rm ready}$ 为各跳剩余停止时长的最大值。在各跳均成功的条件下，它等于路径就绪所需的时长。空集合的最大值取 0。$T_P^{\rm vis}$ 为各跳剩余可见时间的最小值。
 
-$J_e$ 记录捕获成败。$G_P$ 表示所有未就绪跳在路径窗口结束前成功建链的事件，$p_P$ 为其条件概率。$\mathcal I_e^{\rm PAT}=(\mathcal D_e^0,T_e^{\rm elapsed})$ 是策略可读的建链描述符与已用时间。式(13)的乘积采用各跳条件独立的设定。
+$J_e$ 记录捕获成败。$G_P$ 表示所有未就绪跳在路径窗口结束前成功建链的事件，$p_P$ 为其条件概率。$\mathcal I_e^{\rm PAT}=(\mathcal D_e^0,T_e^{\rm elapsed})$ 是策略可读的建链描述符与已用时间。式(14)的乘积采用各跳条件独立的设定。
 
 所有跳已就绪时，$p_P=1$，路径就绪时间为 0。任一跳重试耗尽或提前失去可见性时，撤销目标路径并释放其占用的相关资源。若旧路仍可用，则继续在旧路传输。
 
@@ -274,7 +274,7 @@ $J_e$ 记录捕获成败。$G_P$ 表示所有未就绪跳在路径窗口结束�
 
 每个未完成会话对应一个流智能体。设 $K_n=|\mathcal F_n|$，给定本轮已到达且未完成的流集合 $\mathcal F_n$，独立抽取 $\sigma_n\sim\mathrm{Unif}(\mathfrak{S}(\mathcal F_n))$，其中 $\mathfrak{S}(\mathcal F_n)$ 为该集合的全排列集合。第 $k$ 个行动的流为 $f_{n,k}=\sigma_n(k)$。请求到达指网络收到传输需求，路径就绪后才开始传输。同轮后行动的流只要已经到达，其候选需求就可进入先行动流的观测。该流从自己的绑定候选中选择一条路径，或选择 $\mathsf h$ 保持当前安排；有在建目标时还可选择 $\mathsf c$ 取消该目标。保持意味着等待流继续等待、在传流继续传输、在建目标继续建立。当前已有的相同安排统一编码为保持。记 $u_{n,k}$ 为该流的动作，整轮动作按上述顺序写成 $u_n=(u_{n,1},\ldots,u_{n,K_n})$。若无未完成会话，直接执行空分配。
 
-**先登记现状，再核验每一步。** 临时资源记录从当前在传、在建和预留安排初始化。选择新路径时，先在记录中更新目标引用；先建后拆仍保留旧服务路径，新旧路径占用按式(11)的并集核算。取消在建目标时，只移除该目标的引用。仍有其他服务或目标引用的终端和槽位继续占用。物理掩码只检查式(3)、(4)、(11)和(15)，即终端互斥、当前几何可见性、先建后拆资源及槽位容量。路径分数、业务紧迫性和估计代价仅进入 Actor 的选择。
+**先登记现状，再核验每一步。** 临时资源记录从当前在传、在建和预留安排初始化。选择新路径时，先在记录中更新目标引用；先建后拆仍保留旧服务路径，新旧路径占用按式(12)的并集核算。取消在建目标时，只移除该目标的引用。仍有其他服务或目标引用的终端和槽位继续占用。物理掩码只检查式(3)、(4)、(12)和(15)，即终端互斥、当前几何可见性、先建后拆资源及槽位容量。路径分数、业务紧迫性和估计代价仅进入 Actor 的选择。
 
 **例。** 若先行动的 A 选定使用卫星 $i$ 的某台终端指向 $j$ 的路径，B 若要求该终端转向 $k$，这个选项会被掩码屏蔽。若 B 也要使用 $i$–$j$ 的同一物理边且仍有槽位，则仍可选。A 是否一开始就走备路，取决于 A 在两条路径均可行时如何利用来自 B 的备路消息。
 
@@ -307,7 +307,7 @@ $$
 
 ### A. 状态、动作与转移
 
-例如，第 1 秒有新请求到达，第 1.3 秒有会话完成，随后到第 2 秒才做周期检查。相邻决策分别间隔 0.3 秒和 0.7 秒。半马尔可夫决策过程（SMDP）[9] 同时描述下一次决策时看到的网络状态，以及走到那一步经过了多久。
+例如，第 1 秒有新请求到达，第 1.3 秒有会话完成，随后到第 2 秒才做周期检查。相邻决策分别间隔 0.3 秒和 0.7 秒。半马尔可夫决策过程（SMDP）[11] 同时描述下一次决策时看到的网络状态，以及走到那一步经过了多久。
 
 在第 $n$ 个决策时刻 $t_n$，全网信息状态 $S_n$ 定义为综合拓扑、信道、业务及几何前瞻的多维元组：
 
@@ -548,7 +548,7 @@ $$
 - **流级特征 $\mathbf x_f$**：包括剩余待传工作比例 $b_f/B_f$、有效传输速率 $v_f$、理想无中断剩余传输时长 $b_f/v_f$、已在网排队/服务时长、当前离散服务状态（等待/在传/中断）以及源宿两端当前可通信的几何可见性特征。
 - **路径特征 $\mathbf x_{fP}$。** 记录跳数、传播与处理时延 $\mathrm{Lat}_f$、各链路状态的比例，以及瓶颈边的剩余槽位 $C_e-N_e^{\rm used}$。
 
-  允许星历前瞻时，再加入窗口内的联合就绪概率 $p_P$（式(13)）、条件期望就绪时长和 P90 分位数。已就绪路径的就绪时长编码为 0。
+  允许星历前瞻时，再加入窗口内的联合就绪概率 $p_P$（式(14)）、条件期望就绪时长和 P90 分位数。已就绪路径的就绪时长编码为 0。
 - **链路级特征 $\mathbf x_e$**：包括物理链路离散三态、正在进行 PAT 的已消耗时间 $T_e^{\rm elapsed}$ 与冻结描述符、物理边当前空间欧氏距离与视线角速度、实际在传槽数 $N_e^{\rm srv}$ 与计入预留的合计槽数 $N_e^{\rm used}$、剩余可用槽位及当前信道饱和度 $N_e^{\rm used}/C_e$。
 - **终端级特征 $\mathbf x_t$**：包括终端当前占用状态、机械转台对准方位角与俯仰角、以及跟踪角速度等物理状态向量。
 
@@ -651,7 +651,7 @@ $\mathcal E_n$ 为区间内的离散动作事件集合，$\tau_j$ 和 $\kappa_j$
 
 ### B. 连续时间广义优势估计
 
-广义优势估计（GAE）[10] 通过累积时序差分残差构造优势。本文按实际事件间隔计算折扣。
+广义优势估计（GAE）[12] 通过累积时序差分残差构造优势。本文按实际事件间隔计算折扣。
 
 基于折扣价值函数 $V_\varphi^\beta(S_n)$，式(34)与式(35)分别推导连续物理时间尺度下的单步时序差分残差 $\delta_n^\beta$ 与广义优势估计值 $\widehat A_n^\beta$（GAE）：
 
@@ -674,7 +674,7 @@ $e^{-\beta(t_{n+j}-t_n)}$ 为从时刻 $t_n$ 到时刻 $t_{n+j}$ 严格按物理
 
 ### C. 流智能体的 MAPPO 更新
 
-按采样时的 $\sigma_n$ 依次保存 $(f_{n,k},o_{n,k},\mathcal U_{n,k},u_{n,k},\log\pi_{\vartheta_{\rm old}})$。更新始终复用该排列和行动前快照。排列采样因子在新旧概率比中约去，式(36)至式(38)沿用逐流更新。更新时固定采样时的资源状态、邻域原始特征和掩码，用当前参数重新计算图嵌入。式(36)比较同一流在同一观测下采取同一动作的新旧概率。
+策略更新采用 PPO [13]。按采样时的 $\sigma_n$ 依次保存 $(f_{n,k},o_{n,k},\mathcal U_{n,k},u_{n,k},\log\pi_{\vartheta_{\rm old}})$。更新始终复用该排列和行动前快照。排列采样因子在新旧概率比中约去，式(36)至式(38)沿用逐流更新。更新时固定采样时的资源状态、邻域原始特征和掩码，用当前参数重新计算图嵌入。式(36)比较同一流在同一观测下采取同一动作的新旧概率。
 
 $$
 \rho_{n,k}(\vartheta)=
@@ -711,7 +711,7 @@ $$
 ### D. 长期平均奖励对照
 
 
-平均奖励方法 [12] 与策略梯度定理 [13] 为此分支提供背景。折扣目标与事件采样权重的关系见 [14]。这里的策略采样动作是序列 $u$，环境只受其译码分配 $A=\mathcal D(s,u)$ 影响。在平稳遍历条件下，$m_\pi=\mathbb E_{d^\pi,\pi}[\overline{\Delta t}(S,\mathcal D(S,u))]>0$ 为平均决策持时，$d^\pi$ 为决策时刻的平稳状态分布。
+平均奖励方法 [14] 与策略梯度定理 [15] 为此分支提供背景。折扣目标与事件采样权重的关系见 [16]。这里的策略采样动作是序列 $u$，环境只受其译码分配 $A=\mathcal D(s,u)$ 影响。在平稳遍历条件下，$m_\pi=\mathbb E_{d^\pi,\pi}[\overline{\Delta t}(S,\mathcal D(S,u))]>0$ 为平均决策持时，$d^\pi$ 为决策时刻的平稳状态分布。
 
 $$
 V_R^\pi(s)=\mathbb E_{\sigma\sim\mathrm{Unif}(\mathfrak{S}(\mathcal F(s))),\,u\sim\pi(\cdot\mid s,\sigma)}\!\left[
@@ -765,11 +765,11 @@ OD 构成对照使用共同到达时刻与会话大小抽样，并按不同的 O
 
 ### B. 对比基线算法库
 
-E1 比较五种核心基线与本文方法 R3。各方法共用第 II-C 节的 BTRDR 候选池、逐流物理掩码和事件驱动仿真环境。规则方法只读取自身决策所需的状态，候选池统一采用式(14)。若没有可行新路径，规则基线保留当前安排。
+E1 比较五种核心基线与本文方法 R3。各方法共用第 II-C 节的 BTRDR 候选池、逐流物理掩码和事件驱动仿真环境。规则方法只读取自身决策所需的状态，候选池统一采用式(11)。若没有可行新路径，规则基线保留当前安排。
 
 1. **B1 最短时延路由（CSPF）。** 按到达顺序处理，同刻按流编号排序。在本流可行候选中，选择瞬时传播与处理时延最小的一条。排序目标只计当前传输时延。该值是本轮可行候选中的最小传输时延，用于衡量等待、中断与路径传输时延之间的取舍。
 2. **B4 星历前瞻规则型主动切换。** 按到达顺序逐流核验终端和槽位。利用星历计算各候选在可见窗口内的就绪概率，并按成功条件下的平均就绪时间排序。对仍可服务的流，当旧路剩余可见时间低于所选备路的平均就绪时间加安全余量时发起先建后拆；首次接入或中断恢复时直接选择可行路径。窗口内无法就绪的路径排除。该策略用作单流前瞻工程对照。
-3. **B7 动态光星间链路路由（BTRDR [3]，同池 Top-1）。** 默认按到达顺序处理，从式(14)排序的同一候选池中取首条通过当前掩码的路径。E1 另将这一选择规则放在与 R3 相同的均匀随机排列协议下，使用配对排列种子。该对照用于衡量团队学习选路相对于 BTRDR 单流候选排序的收益。
+3. **B7 动态光星间链路路由（BTRDR [3]，同池 Top-1）。** 默认按到达顺序处理，从式(11)排序的同一候选池中取首条通过当前掩码的路径。E1 另将这一选择规则放在与 R3 相同的均匀随机排列协议下，使用配对排列种子。该对照用于衡量团队学习选路相对于 BTRDR 单流候选排序的收益。
 4. **B10 受约束最紧者优先。** 每步重新统计尚未处理各流的可行新路径数，优先处理具有可行路径且选择最少的流，同数按到达顺序处理。根据当前会话、星历和可观测 PAT，在预设短物理窗口内按式(19)估计各可行路径及保持现状的边际综合成本，选择成本最低的动作并更新临时资源记录。无可行新路径的流保持现状。该策略用作非学习多流协同对照。
 5. **R2 注意力 MAPPO。** 与 R3 共用候选池、局部观测范围、均匀随机排列、动作掩码和团队训练目标。用无关系类型的注意力汇聚相同的局部实体，以检验显式区分同边共享和异向争用的收益。
 
@@ -802,11 +802,11 @@ E1 比较五种核心基线与本文方法 R3。各方法共用第 II-C 节的 B
 | **E1** | **随机业务下的综合性能对比** | 在低、中、高到达率下使用配对轨迹，比较 R3 与 B1、B4、B7、B10 和 R2 的成本率及等待、中断、时延。用同随机排列的 B7 复测候选排序与学习选路的差异。另设计入计算延迟的对照，记录 $K_n$ 步整轮解码耗时并在对应物理时刻执行。在等待执行期间继续结算物理事件，若资源变化使动作失效则重新调用策略。各方法使用同一运行条件。 |
 | **E2** | **随机业务泛化** | 在冻结策略后，分别采用同分布的新轨迹、固定 OD 比例改变到达率、固定到达率改变 OD 比例，以配对成本和实际并发检验策略的适用范围。 |
 | **E3** | **相图边界与容量极限分析** | 扫描正交信道数 $C_{\max}\in\{2,4,8\}$ 与业务负载强度，分析网络性能瓶颈由“终端指向互斥支配”向“信道容量饱和支配”迁移的临界物理条件。 |
-| **E4** | **决策架构与顺序敏感性** | 比较 R3-Random（主方法）、R3-Arrival（v11 到达顺序）、v9-Parallel（同快照并行提案与贪心协调）和 v10-Centralized（集中 Actor 联合选择流和路径）。R3-Random 与 R3-Arrival 按各自顺序训练。统一使用式(14)生成前八条路径，并对齐物理约束、业务轨迹与训练预算，报告顺位分布、分顺位等待、约束违例、综合成本率和整轮耗时。随机排列在成本率和耗时上的相对优势由配对实验检验。逐流与整轮概率比裁剪另作训练对照。 |
+| **E4** | **决策架构与顺序敏感性** | 比较 R3-Random（主方法）、R3-Arrival（v11 到达顺序）、v9-Parallel（同快照并行提案与贪心协调）和 v10-Centralized（集中 Actor 联合选择流和路径）。R3-Random 与 R3-Arrival 按各自顺序训练。统一使用式(11)生成前八条路径，并对齐物理约束、业务轨迹与训练预算，报告顺位分布、分顺位等待、约束违例、综合成本率和整轮耗时。随机排列在成本率和耗时上的相对优势由配对实验检验。逐流与整轮概率比裁剪另作训练对照。 |
 | **E5a** | **消息消融与选路翻转曲线** | 单独移除同边共享消息或异向争用消息后重新训练。取 $\delta=2$ s、$q=6$ s，扫 $d\in\{0.5,1,2,3,5,8\}$ s，绘制 A 实际绕行概率，考察 $d=2$ s 附近的变化。记录 B 先选后 A 首选被屏蔽，与 A 先选且主动绕行两种情况，等待或其他结果单列。固定 A 先选时保持两条路均可行，并单独固定 B 先选作对照，分别统计主动绕行与掩码迫使绕行的比例。随机训练中两种排列均有正概率，固定顺位测试用于估计对应的条件行为。测试仍需保持同一初态及候选条件。另以同边共享配对场景检查复用概率。 |
 | **E5b** | **星历前瞻的主动防中断收益** | 比较显式赋予未来可见窗口与仅具当前快照的策略分支，统计其在在服链路失效前的提前发起建链比例与及时就绪率。 |
-| **E8** | **连续时间折扣回报有效性** | 比较连续物理时间折扣目标（式(33)）与经典平均奖励差分价值目标（式(39)）在非均匀事件步频下的训练稳定性与收敛质量。 |
-| **E9** | **拓扑与硬件异构鲁棒性** | 评估策略在主干/边缘异构容量分布、单地面终端向多地面终端扩展、以及 PAT 机械转台参数存在估计偏差时的泛化适应能力。 |
+| **E6** | **连续时间折扣回报有效性** | 比较连续物理时间折扣目标（式(33)）与经典平均奖励差分价值目标（式(39)）在非均匀事件步频下的训练稳定性与收敛质量。 |
+| **E7** | **拓扑与硬件异构鲁棒性** | 评估策略在主干/边缘异构容量分布、单地面终端向多地面终端扩展、以及 PAT 机械转台参数存在估计偏差时的泛化适应能力。 |
 
 ### E. 仿真环境核验
 
@@ -847,7 +847,7 @@ E1 比较五种核心基线与本文方法 R3。各方法共用第 II-C 节的 B
 
 ### 主要符号
 
-为了便于读者查阅，本节将全文核心数学符号按物理与系统功能划分为五大模块，详细汇总于表 1 至表 5。
+为了便于读者查阅，本节将全文核心数学符号按物理与系统功能划分为五大模块，详细汇总于表 IV–VIII。
 
 **表 IV**
 
@@ -872,7 +872,7 @@ E1 比较五种核心基线与本文方法 R3。各方法共用第 II-C 节的 B
 | $T_e^{\rm vis}(\tau)$ | 物理边 $e$ 在当前连续几何可见窗口内的剩余可用时长 | $\mathrm{s}$ |
 | $d_{ij}^{\rm clr}$ | 卫星 $i$ 与卫星 $j$ 视线光路距离地心的瞬时最近点径向距离（式(5)） | $\mathrm{km}$ |
 | $R_{\rm clr}$ | 视线光路免受地球及其大气层遮挡的安全临界半径阈值（$R_{\rm E} + h_{\rm margin}$） | $\mathrm{km}$ |
-| $T_P^{\rm vis}(\tau)$ | 候选路径 $P$ 各跳剩余可见时长的最小值（式(12)前的定义） | $\mathrm{s}$ |
+| $T_P^{\rm vis}(\tau)$ | 候选路径 $P$ 各跳剩余可见时长的最小值（式(13)前的定义） | $\mathrm{s}$ |
 
 **表 V**
 
@@ -890,9 +890,9 @@ E1 比较五种核心基线与本文方法 R3。各方法共用第 II-C 节的 B
 | $\tau_e^{\rm PAT,start}$ | 当前一轮 PAT 的启动时刻 | $\mathrm{s}$ |
 | $T_e^{\rm elapsed}$ | 当前 PAT 已用时长 $\tau-\tau_e^{\rm PAT,start}$ | $\mathrm{s}$ |
 | $T_e^{\rm rem}$ | 持续建链时的随机剩余时长 $T_e^{\rm stop}-T_e^{\rm elapsed}$，实际值由仿真器掌握 | $\mathrm{s}$ |
-| $T_P^{\rm ready}$ | 候选路径在并行建链下的最大剩余停止时长（式(12)），所有跳成功时即为路径就绪时长 | $\mathrm{s}$ |
+| $T_P^{\rm ready}$ | 候选路径在并行建链下的最大剩余停止时长（式(13)），所有跳成功时即为路径就绪时长 | $\mathrm{s}$ |
 | $G_P$ | 路径 $P$ 在其有效可见窗口 $T_P^{\rm vis}$ 内全跳顺利完成建链且均无失败的成功就绪事件 | 随机事件集合 |
-| $p_P$ | 路径 $P$ 在有效几何窗口内全跳建链成功的联合就绪概率（式(13)） | $[0, 1]$ |
+| $p_P$ | 路径 $P$ 在有效几何窗口内全跳建链成功的联合就绪概率（式(14)） | $[0, 1]$ |
 
 **表 VI**
 
@@ -997,29 +997,29 @@ E1 比较五种核心基线与本文方法 R3。各方法共用第 II-C 节的 B
 
 [4] Z. Gu, J. Choi, T. Q. S. Quek, and J. Park, “Duality-guided graph learning for real-time joint connectivity and routing in LEO mega-constellations,” arXiv:2601.21921, 2026. [Online](https://arxiv.org/abs/2601.21921)
 
-[5] C. Yu, A. Velu, E. Vinitsky, J. Gao, Y. Wang, A. Bayen, and Y. Wu, “The surprising effectiveness of PPO in cooperative multi-agent games,” in *Adv. Neural Inf. Process. Syst.*, vol. 35, 2022. [Proceedings](https://proceedings.neurips.cc/paper/2022/hash/9c1535a02f0ce079433344e14d910597-Abstract-Datasets_and_Benchmarks.html)
+[5] Y. Ran, Y. Ding, S. Chen, J. Lei, and J. Luo, “Fully-distributed dynamic packet routing for LEO satellite networks: A GNN-enhanced multi-agent reinforcement learning approach,” *IEEE Trans. Veh. Technol.*, vol. 74, no. 3, pp. 5229–5234, 2025. [IEEE](https://doi.org/10.1109/TVT.2024.3499933)
 
-[6] M. Wen, J. G. Kuba, R. Lin, W. Zhang, Y. Wen, J. Wang, and Y. Yang, “Multi-agent reinforcement learning is a sequence modeling problem,” in *Adv. Neural Inf. Process. Syst.*, vol. 35, pp. 16509–16521, 2022. [Proceedings](https://proceedings.neurips.cc/paper_files/paper/2022/hash/69413f87e5a34897cd010ca698097d0a-Abstract-Conference.html)
+[6] Adekambi *et al*., “Graph neural networks and multi-agent reinforcement learning for joint computing and routing in LEO satellite networks,” in *Proc. ICCWAMTIP*, 2026. [IEEE](https://doi.org/10.1109/ICCWAMTIP72078.2026.11769220)
 
-[7] W. Kool, H. van Hoof, and M. Welling, “Attention, learn to solve routing problems!” in *Proc. Int. Conf. Learn. Represent. (ICLR)*, 2019. [Proceedings](https://openreview.net/forum?id=ByxBFsRqYm)
+[7] C. Yu, A. Velu, E. Vinitsky, J. Gao, Y. Wang, A. Bayen, and Y. Wu, “The surprising effectiveness of PPO in cooperative multi-agent games,” in *Adv. Neural Inf. Process. Syst.*, vol. 35, 2022. [Proceedings](https://proceedings.neurips.cc/paper/2022/hash/9c1535a02f0ce079433344e14d910597-Abstract-Datasets_and_Benchmarks.html)
 
-[8] T. Wang, F. Yu, R. Li, K. Zhang, and Z. Yao, “Probability descent-based equivalent spot scanning for satellite laser acquisition in elliptical field of uncertainty,” *IEEE Trans. Aerosp. Electron. Syst.*, vol. 61, no. 6, pp. 16837–16852, Dec. 2025.
+[8] M. Wen, J. G. Kuba, R. Lin, W. Zhang, Y. Wen, J. Wang, and Y. Yang, “Multi-agent reinforcement learning is a sequence modeling problem,” in *Adv. Neural Inf. Process. Syst.*, vol. 35, pp. 16509–16521, 2022. [Proceedings](https://proceedings.neurips.cc/paper_files/paper/2022/hash/69413f87e5a34897cd010ca698097d0a-Abstract-Conference.html)
 
-[9] R. S. Sutton, D. Precup, and S. Singh, “Between MDPs and semi-MDPs: A framework for temporal abstraction in reinforcement learning,” *Artif. Intell.*, vol. 112, no. 1–2, pp. 181–211, 1999. [doi: 10.1016/S0004-3702(99)00052-1](https://doi.org/10.1016/S0004-3702(99)00052-1)
+[9] W. Kool, H. van Hoof, and M. Welling, “Attention, learn to solve routing problems!” in *Proc. Int. Conf. Learn. Represent. (ICLR)*, 2019. [Proceedings](https://openreview.net/forum?id=ByxBFsRqYm)
 
-[10] J. Schulman, P. Moritz, S. Levine, M. Jordan, and P. Abbeel, “High-dimensional continuous control using generalized advantage estimation,” in *Proc. Int. Conf. Learn. Represent. (ICLR)*, 2016. [Online](https://arxiv.org/abs/1506.02438)
+[10] T. Wang, F. Yu, R. Li, K. Zhang, and Z. Yao, “Probability descent-based equivalent spot scanning for satellite laser acquisition in elliptical field of uncertainty,” *IEEE Trans. Aerosp. Electron. Syst.*, vol. 61, no. 6, pp. 16837–16852, Dec. 2025.
 
-[11] J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and O. Klimov, “Proximal policy optimization algorithms,” arXiv:1707.06347, 2017. [Online](https://arxiv.org/abs/1707.06347)
+[11] R. S. Sutton, D. Precup, and S. Singh, “Between MDPs and semi-MDPs: A framework for temporal abstraction in reinforcement learning,” *Artif. Intell.*, vol. 112, no. 1–2, pp. 181–211, 1999. [doi: 10.1016/S0004-3702(99)00052-1](https://doi.org/10.1016/S0004-3702(99)00052-1)
 
-[12] Y. Zhang and K. W. Ross, “On-policy deep reinforcement learning for the average-reward criterion,” in *Proc. Int. Conf. Mach. Learn. (ICML)*, 2021, pp. 12535–12545. [Proceedings](https://proceedings.mlr.press/v139/zhang21q.html)
+[12] J. Schulman, P. Moritz, S. Levine, M. Jordan, and P. Abbeel, “High-dimensional continuous control using generalized advantage estimation,” in *Proc. Int. Conf. Learn. Represent. (ICLR)*, 2016. [Online](https://arxiv.org/abs/1506.02438)
 
-[13] R. S. Sutton, D. A. McAllester, S. P. Singh, and Y. Mansour, “Policy gradient methods for reinforcement learning with function approximation,” in *Adv. Neural Inf. Process. Syst.*, vol. 12, 2000. [Proceedings](https://proceedings.neurips.cc/paper_files/paper/1999/file/464d828b85b0bed98e80ade0a5c43b0f-Paper.pdf)
+[13] J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and O. Klimov, “Proximal policy optimization algorithms,” arXiv:1707.06347, 2017. [Online](https://arxiv.org/abs/1707.06347)
 
-[14] C. Nota and P. S. Thomas, “Is the policy gradient a gradient?” in *Proc. Int. Conf. Auton. Agents Multiagent Syst. (AAMAS)*, 2020. [Online](https://arxiv.org/abs/1906.07073)
+[14] Y. Zhang and K. W. Ross, “On-policy deep reinforcement learning for the average-reward criterion,” in *Proc. Int. Conf. Mach. Learn. (ICML)*, 2021, pp. 12535–12545. [Proceedings](https://proceedings.mlr.press/v139/zhang21q.html)
 
-[15] Y. Ran, Y. Ding, S. Chen, J. Lei, and J. Luo, “Fully-distributed dynamic packet routing for LEO satellite networks: A GNN-enhanced multi-agent reinforcement learning approach,” *IEEE Trans. Veh. Technol.*, vol. 74, no. 3, pp. 5229–5234, 2025. [IEEE](https://doi.org/10.1109/TVT.2024.3499933)
+[15] R. S. Sutton, D. A. McAllester, S. P. Singh, and Y. Mansour, “Policy gradient methods for reinforcement learning with function approximation,” in *Adv. Neural Inf. Process. Syst.*, vol. 12, 2000. [Proceedings](https://proceedings.neurips.cc/paper_files/paper/1999/file/464d828b85b0bed98e80ade0a5c43b0f-Paper.pdf)
 
-[16] Adekambi *et al*., “Graph neural networks and multi-agent reinforcement learning for joint computing and routing in LEO satellite networks,” in *Proc. ICCWAMTIP*, 2026. [IEEE](https://doi.org/10.1109/ICCWAMTIP72078.2026.11769220)
+[16] C. Nota and P. S. Thomas, “Is the policy gradient a gradient?” in *Proc. Int. Conf. Auton. Agents Multiagent Syst. (AAMAS)*, 2020. [Online](https://arxiv.org/abs/1906.07073)
 
 <details>
 <summary>工作稿版本记录（保留历史编号）</summary>
@@ -1029,6 +1029,8 @@ E1 比较五种核心基线与本文方法 R3。各方法共用第 II-C 节的 B
 候选生成统一为按 BTRDR 分数搜索前八条绑定物理路径。首版用完整图重算；集中 Critic 使用独立图编码器和按节点类型的全局均值池化。
 
 E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组架构对照；第 VI-E 节记录两批开发与验收顺序。
+
+当前正文的公式按首次列出顺序编号，引文按首次引用顺序编号。连续时间折扣对照与异构鲁棒性实验依次记为 E6 和 E7。
 
 主方法改为每轮均匀随机排列，明确光终端硬互斥与逐流可行性核验，补全排列条件概率和回放口径，扩展 E4 顺序敏感性消融。v11 可在 Git 提交 `db71731` 查阅。
 
@@ -1047,20 +1049,19 @@ E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组�
 
 - 按 IEEE 期刊论文组织摘要、索引词、正文、附录与参考文献。重编式号与引文编号，保留实验设计和模型设定。
 
-### 9.0 v9 的更新
 
 - 将随机业务生成并入系统模型，采用随机到达、随机请求数量和由服务过程形成的并发。训练利用后续到达产生的团队回报，在线按当前会话、资源状态和获准星历窗口决策。
 - 补充并行建链下的路径级复用分析、端口释放与 PAT 等待公式，以及同分布、到达率变化和 OD 构成变化的测试。
 - 明确物理事件与策略调用的区分、PAT 观测边界、协调器字典序、槽位记账、逐流 PPO 和片段截断处理。最小环境按第 6.5 节验收。
 - 上一版 v8 可在 Git 提交 `6385117` 中查阅。
 
-### 9.1 v8 的更新
+### v8 的更新
 
 §2.2 将业务写为随机会话生成过程。到达时刻和 OD 由同一随机过程采样，窗口计数和在网并发由过程实现产生。性能和机制检验采用已到达流与获准星历窗口。
 
 以 v7 为底稿，保留其随机 PAT、事件协议、需求信息层级和折扣 SMDP。合并稿的研究定位、具体可见性条件、两流让路算例、双通路 Actor、主动规则基线与可归因实验并入对应章节。容量继续以给定的并发会话上限进入物理约束。v7、SCI v2 和合并稿可在 Git 提交 `2c63cd0` 的 `docs/` 目录中查阅。
 
-### 9.2 v7 相对 v6 的调整（2026-11-21）
+### v7 相对 v6 的调整（2026-11-21）
 
 | 修改 | 对应位置 |
 | --- | --- |
@@ -1070,7 +1071,7 @@ E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组�
 | 区分求解方式差异与高阶需求信息，以配对干预解释容量敏感性 | 6.2、E2、E3 |
 | 加入首步符号检验、工作量漂移、有限时域评价及两种槽秒利用率 | 3.3、7.1、7.3–7.4 |
 
-### 9.3 v6 相对 v5 的调整
+### v6 相对 v5 的调整
 
 | v5 | v6 | 位置 |
 | --- | --- | --- |
@@ -1092,7 +1093,7 @@ E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组�
 | 并发度未标定；种子数 10 | M0 统计共享边比例；试点定 $n$ | 7.1 |
 | 规模与 GSL 主张偏强 | 主张收窄为区域子网验证；GSL 与天气写成局限 | 2.1，第 8 节 |
 
-### 9.4 v5 相对 v4 的调整
+### v5 相对 v4 的调整
 
 | v4 | v5 | 位置 |
 | --- | --- | --- |
@@ -1105,7 +1106,7 @@ E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组�
 | 应用叙述含 5–30 s 与“GB 级”、时延敏感的金融专线 | 按 $T^{\rm att}_e$ 标定数据量；删去金融专线并声明不建模小包业务 | 第 0 节，7.1 |
 | 星历延拓待确认 | 确认 $\Delta t=5$ s、$N=721$（约 0.63 个轨道周期），复用 BTRDR 的 Walker 外推 | 2.7 |
 
-### 9.5 v4 相对 v3 的重大调整
+### v4 相对 v3 的重大调整
 
 | v3 | v4 | 位置 |
 | --- | --- | --- |
@@ -1116,7 +1117,7 @@ E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组�
 | E3 仅扫描负载强度与 PAT 比例 | **E3 升级为“负载-容量-可见寿命”多维物理相图**，检验终端瓶颈与信道瓶颈之间是否存在相变 | 第 7.4 节 |
 | 风险清单存在“无容量假设被质疑” | **勾销此风险项**，改为验证异构与极端容量退化稳健性（E9） | 第 8 节 |
 
-### 9.6 v3 相对 v2 的调整
+### v3 相对 v2 的调整
 
 | v2 | v3 | 位置 |
 | --- | --- | --- |
@@ -1128,7 +1129,7 @@ E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组�
 | E1–E4 为主线 | E1–E5 为主线，新增信息消融矩阵（E2）与相图（E3），触发/周期降为扩展（E6）；实验编号相应后移 | 7.4 |
 | M1 先建环境与基线 | M1 先检验几何窗口与 OD 构成能否翻转首步选路，再用同一规划器做 E2 四格配对 | 第 7、8 节 |
 
-### 9.7 v2 相对原稿
+### v2 相对原稿
 
 | 评审问题 | 本稿处理 | 位置 |
 | --- | --- | --- |
@@ -1158,7 +1159,7 @@ E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组�
 ### Phase 1 最小事件驱动仿真器与单元测试（Gate 1）
 
 - [ ] 实现连续时间事件队列，支持心跳检查（$T_{\rm chk}=1\ \mathrm{s}$）、新流到达、会话完成、PAT 结束和几何断链失效，按第 II-D 节的四步因果序结算。
-- [ ] 实现资源记账与物理掩码，覆盖先建后拆并集核算（式(11)）、提交即预留的槽位检查（式(15)）、终端异向互斥（式(3)）和几何可见性（式(4)）。
+- [ ] 实现资源记账与物理掩码，覆盖先建后拆并集核算（式(12)）、提交即预留的槽位检查（式(15)）、终端异向互斥（式(3)）和几何可见性（式(4)）。
 - [ ] 用确定性 PAT 跑通表 III 全部七项手算用例。
 
   - [ ] 同边共享仅启动一次 PAT，每流各占一槽。
@@ -1173,7 +1174,7 @@ E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组�
 
 ### Phase 2 BTRDR 生成器、GNN–MAPPO 与机制验收（Gate 2）
 
-- [ ] 实现单一 BTRDR 候选路径生成器，按式(14)用状态扩展 A* 搜索得分最低的前八条绑定物理路径，沿用式(14)的评分项。
+- [ ] 实现单一 BTRDR 候选路径生成器，按式(11)用状态扩展 A* 搜索得分最低的前八条绑定物理路径，沿用式(11)的评分项。
 - [ ] 记录每轮逐流的不同卫星节点序列数、仅保持或取消可用的比例，以及 E0/E5a 所需首选与备路是否入池。
 - [ ] 实现 R3（异构图 GNN–MAPPO）。
 
@@ -1198,10 +1199,10 @@ E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组�
 - [ ] **E2 随机业务泛化。** 冻结模型参数，分别测试同分布新轨迹、到达率 $\lambda$ 迁移和 OD 构成 $p_{sd}$ 迁移。
 - [ ] **E3 容量相图。** 扫描 $C_{\max}\in\{2,4,8\}$ 和负载强度，识别终端互斥主导与链路容量饱和主导的区域及其边界。
 - [ ] **E5b 星历前瞻消融。** 对比使用未来可见窗口与仅使用当前快照时的提前建链比例和及时就绪率。
-- [ ] **E8 连续时间折扣对照。** 比较连续时间折扣目标（式(33)）与平均奖励差分价值目标（式(39)–(40)）。
-- [ ] **E9 异构鲁棒性。** 测试主干与边缘容量异构、多地面终端扩展和 PAT 参数估计偏差。
+- [ ] **E6 连续时间折扣对照。** 比较连续时间折扣目标（式(33)）与平均奖励差分价值目标（式(39)–(40)）。
+- [ ] **E7 异构鲁棒性。** 测试主干与边缘容量异构、多地面终端扩展和 PAT 参数估计偏差。
 
 ### Phase 5 数据汇总与论文排版
 
 - [ ] 导出各实验的统计表与矢量图，包括翻转曲线、成本分解柱状图、相图热力图和分箱耗时图。
-- [ ] 写入 LaTeX 正文时统一式(14)的顺序位置、附录中“表 1 至表 5”与“表 IV–VIII”的对应，并说明 E6/E7 跳号或统一重编实验编号。
+- [ ] 转入 LaTeX 后，复核公式、图表、实验编号与正文交叉引用。
