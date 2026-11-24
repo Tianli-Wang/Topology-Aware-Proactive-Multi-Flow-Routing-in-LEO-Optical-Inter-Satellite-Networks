@@ -131,7 +131,9 @@ python -m leo_routing build-constellation --output outputs/constellation_small
 
 ## 与论文模型的对应关系
 
-当前论文主稿为[研究大纲 v11](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v11.md)。v10 集中式策略可在 Git 提交 `21c1b0a` 查阅，v9 可在 Git 提交 `93bf45d` 查阅。现有仿真和训练入口对应旧版实现，可用于建立 v11 的对照。v8 可在 Git 提交 `6385117` 中查阅，v7、SCI v2 和合并稿可在 `2c63cd0` 中查阅。
+当前论文主稿为[研究大纲 v12](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md)。v11 的固定到达顺序稿见 Git 提交 `db71731`，v10 集中式策略见 `21c1b0a`，v9 见 `93bf45d`。v8 可在 `6385117` 中查阅，v7、SCI v2 和合并稿可在 `2c63cd0` 中查阅。
+
+事件模式下可用 `python -m leo_routing train --config <事件模式配置> --order-mode random --order-seed 17` 运行 v12 顺序原型。设置 `--order-mode arrival` 或 `reverse` 可做固定顺序对照。用 `evaluate --checkpoint <检查点> --order-seed <排列种子>` 可在同一业务种子下换用独立排列种子。原型实现逐流物理掩码、采样快照回放和物理时间折扣，图编码使用完整图重算。论文双通路局部观测和完整实验矩阵仍需验证。
 
 | 论文中的量 | 实现位置或约定 |
 | --- | --- |
