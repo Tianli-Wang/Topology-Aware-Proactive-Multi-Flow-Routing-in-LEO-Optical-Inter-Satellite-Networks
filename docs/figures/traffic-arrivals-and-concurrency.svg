@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="485" viewBox="0 0 900 485" role="img" aria-labelledby="title description">
+  <title id="title">相同随机到达轨迹下的会话生命周期与在网并发</title>
+  <desc id="description">三条流分别在 1、3.5 和 6 秒到达。策略甲选传播时延较短的路径，A 等待一跳 PAT 建链 3 秒，于第 8 秒完成。策略乙选就绪路径，A 到达即开始传输，于第 5 秒完成。6.5 秒时两组分别有 3 条和 2 条流在网。</desc>
+  <rect width="900" height="485" fill="#fff"/>
+  <g fill="#182435" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17">
+    <text x="40" y="39" font-size="21" font-weight="600">同一到达轨迹　A：1 秒　B：3.5 秒　C：6 秒</text>
+    <rect x="40" y="61" width="26" height="13" fill="#007985"/><text x="74" y="74">传输</text>
+    <rect x="147" y="61" width="26" height="13" fill="#d49a3c"/><text x="181" y="74">接入等待</text>
+    <circle cx="294" cy="68" r="4" fill="#182435"/><text x="306" y="74">到达</text>
+    <circle cx="380" cy="68" r="4" fill="#fff" stroke="#182435" stroke-width="1.5"/><text x="392" y="74">完成</text>
+    <text x="40" y="112" font-weight="600">策略甲（传播时延优先）· 6.5 秒时在网 3 流</text>
+    <text x="40" y="286" font-weight="600">策略乙（接入时间优先）· 6.5 秒时在网 2 流</text>
+    <g stroke="#e2e7ed">
+      <path d="M104 125V238 M104 299V429"/>
+      <path d="M248 125V238 M248 299V429"/>
+      <path d="M392 125V238 M392 299V429"/>
+      <path d="M536 125V238 M536 299V429"/>
+      <path d="M680 125V238 M680 299V429"/>
+      <path d="M824 125V238 M824 299V429"/>
+    </g>
+    <text x="72" y="153" text-anchor="middle">A</text>
+    <rect x="176" y="139" width="216" height="18" fill="#d49a3c"/>
+    <rect x="392" y="139" width="288" height="18" fill="#007985"/>
+    <circle cx="176" cy="148" r="4" fill="#182435" stroke="#fff" stroke-width="1"/>
+    <circle cx="680" cy="148" r="4" fill="#fff" stroke="#182435" stroke-width="1.5"/>
+    <text x="72" y="189" text-anchor="middle">B</text>
+    <rect x="356" y="175" width="36" height="18" fill="#d49a3c"/>
+    <rect x="392" y="175" width="252" height="18" fill="#007985"/>
+    <circle cx="356" cy="184" r="4" fill="#182435" stroke="#fff" stroke-width="1"/>
+    <circle cx="644" cy="184" r="4" fill="#fff" stroke="#182435" stroke-width="1.5"/>
+    <text x="72" y="225" text-anchor="middle">C</text>
+    <rect x="536" y="211" width="72" height="18" fill="#d49a3c"/>
+    <rect x="608" y="211" width="144" height="18" fill="#007985"/>
+    <circle cx="536" cy="220" r="4" fill="#182435" stroke="#fff" stroke-width="1"/>
+    <circle cx="752" cy="220" r="4" fill="#fff" stroke="#182435" stroke-width="1.5"/>
+    <text x="72" y="327" text-anchor="middle">A</text>
+    <rect x="176" y="313" width="288" height="18" fill="#007985"/>
+    <circle cx="176" cy="322" r="4" fill="#182435" stroke="#fff" stroke-width="1"/>
+    <circle cx="464" cy="322" r="4" fill="#fff" stroke="#182435" stroke-width="1.5"/>
+    <text x="72" y="363" text-anchor="middle">B</text>
+    <rect x="356" y="349" width="36" height="18" fill="#d49a3c"/>
+    <rect x="392" y="349" width="252" height="18" fill="#007985"/>
+    <circle cx="356" cy="358" r="4" fill="#182435" stroke="#fff" stroke-width="1"/>
+    <circle cx="644" cy="358" r="4" fill="#fff" stroke="#182435" stroke-width="1.5"/>
+    <text x="72" y="399" text-anchor="middle">C</text>
+    <rect x="536" y="385" width="72" height="18" fill="#d49a3c"/>
+    <rect x="608" y="385" width="144" height="18" fill="#007985"/>
+    <circle cx="536" cy="394" r="4" fill="#182435" stroke="#fff" stroke-width="1"/>
+    <circle cx="752" cy="394" r="4" fill="#fff" stroke="#182435" stroke-width="1.5"/>
+    <path d="M572 125V238 M572 299V429" stroke="#344154" stroke-dasharray="5 4" fill="none"/>
+    <path d="M104 429H824" stroke="#687385" fill="none"/>
+    <g text-anchor="middle" font-size="15">
+      <text x="104" y="453">0</text>
+      <text x="248" y="453">2</text>
+      <text x="392" y="453">4</text>
+      <text x="536" y="453">6</text>
+      <text x="680" y="453">8</text>
+      <text x="824" y="453">10</text>
+    </g>
+    <text x="850" y="453" font-size="15">秒</text>
+    <text x="580" y="416" font-size="15">6.5 秒</text>
+  </g>
+</svg>
