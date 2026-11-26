@@ -17,7 +17,7 @@
 
 已新增 `hybrid_pool`：传播/PAT/有效寿命三类动态候选、节点与端口两级去重、虚拟资源预留及按需补路，使用固定PAT代理分数选择。设计与诊断见 [docs/candidate_pool.md](docs/candidate_pool.md)，配置为 `configs/hybrid_pool.json`。
 
-动态文件调用流程见 [docs/workflow.html](docs/workflow.html)。直接用浏览器打开，切换仿真、训练、评估模式，可播放或逐步查看调用顺序，点击文件查看职责与源码位置；该页面是流程讲解，不是实时运行监控。
+系统全景架构与数据流程图谱见 [docs/流程图谱.md](docs/流程图谱.md)（静态 Mermaid 多视角图谱 + 公式映射）与 [docs/workflow.html](docs/workflow.html)（直接用浏览器打开，支持切换 R3 训练、Gate 2 验收、加载评估、基线对比四种模式逐步播放，并可直达源码与 `docs/subdocs/` 知识笔记）。
 
 二维/三维展示工具作为 Git 子模块位于 `external/Satellate-2D-visualization`。直接打开其中的 `leoRoutingWebUI.html`（二维）或 `leoRouting3DWebUI.html`（三维地球），可在页面载入本项目实验日志；支持方法切换、时间回放与路径叠加。可通过子仓库的 `export_leo_routes.py --run 实验目录 --view 3d` 导出带数据的离线页面，使用说明见 [docs/visualization.md](docs/visualization.md)。克隆时可运行 `git submodule update --init --recursive` 下载子模块。
 

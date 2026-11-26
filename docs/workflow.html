@@ -1,94 +1,1567 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LEO Routing · 动态文件调用流程</title>
+<title>LEO Optical Routing v12 · 系统流程图谱</title>
 <style>
-/* 页面完全自包含，可直接双击打开；不加载网络字体、脚本或真实业务数据。 */
-:root{color-scheme:dark;--bg:#0c1321;--panel:#121e30;--line:#293951;--text:#edf3fc;--muted:#a7b8cf;--active:#66dfc2;--soft:#163c3a}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1520px;margin:auto;padding:32px}h1{font-size:29px;margin:6px 0}h2{font-size:19px;margin:0 0 12px}.eyebrow{color:var(--active);letter-spacing:3px;font-size:12px}p{margin:8px 0;color:var(--muted)}button,select,input{font:inherit}button,select{color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:8px 15px;cursor:pointer}button:hover{border-color:var(--active)}button:focus-visible,a:focus-visible{outline:2px solid var(--active);outline-offset:3px}button:disabled{opacity:.35;cursor:default}.tabs{display:flex;gap:8px;margin:23px 0 14px}.tabs button[aria-selected=true],#play{background:var(--active);color:#08251e;border-color:var(--active)}.command{background:#080f1c;padding:13px 17px;border-radius:10px;overflow:auto;font:13px/1.7 Consolas,monospace}.controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:17px 0}#progress{flex:1;min-width:130px;accent-color:var(--active)}#counter{min-width:75px;font-variant-numeric:tabular-nums}.workspace{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:18px}.canvas,.detail,.trace{background:var(--panel);border:1px solid var(--line);border-radius:14px}.canvas{position:relative;isolation:isolate;padding:24px;overflow:hidden;min-height:640px}.columns{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:22px;position:relative;z-index:2;pointer-events:none}.column{display:flex;flex-direction:column;gap:25px}.column h3{font-size:12px;font-weight:500;color:var(--muted);letter-spacing:2px;margin:0 0 5px}.file{pointer-events:auto;text-align:left;min-height:88px;padding:12px 10px;background:#16253b;border:1px solid var(--line);border-radius:10px;transition:background .25s,border-color .25s,opacity .25s;overflow-wrap:anywhere}.file strong{display:block;font:13px/1.5 Consolas,monospace}.file span{display:block;font-size:12px;color:var(--muted);margin-top:7px}.file.dim{opacity:.38}.file.active{border-color:var(--active);background:var(--soft);box-shadow:0 0 0 3px #66dfc214}.file.selected{outline:1px dashed var(--muted);outline-offset:4px}#wires{position:absolute;inset:0;width:100%;height:100%;z-index:1;pointer-events:none}.wire{fill:none;stroke:var(--active);stroke-width:2;stroke-linecap:round}.legend{position:absolute;bottom:17px;left:24px;right:24px;color:var(--muted);font-size:12px}.legend b{color:var(--active)}.sidebar{display:flex;flex-direction:column;gap:14px}.detail{padding:20px;min-height:235px}.tag{font:12px Consolas,monospace;color:var(--active)}#detailBody{color:var(--muted);margin:10px 0;font-size:14px}#source{color:var(--active);font-size:13px;overflow-wrap:anywhere}.trace{padding:18px;max-height:390px;overflow:auto}.trace button{display:flex;width:100%;text-align:left;border:0;background:transparent;padding:9px 4px;gap:10px;border-radius:5px;font-size:13px}.trace button.current{background:var(--soft);color:var(--active)}.trace button span{opacity:.65;font-variant-numeric:tabular-nums}.current-step{padding:18px 22px;border-left:3px solid var(--active);background:#122b2c;margin:18px 0;border-radius:0 10px 10px 0}.current-step p{margin-bottom:0;color:#c6ddd9}.foot{font-size:12px;margin-top:18px}a{color:var(--active)}@media(max-width:1150px){.workspace{grid-template-columns:1fr}.sidebar{display:grid;grid-template-columns:1fr 1fr}.trace{max-height:270px}.canvas{min-height:610px}}@media(max-width:650px){main{padding:18px}.canvas{overflow:auto;padding:18px}.columns{min-width:690px}.canvas{min-height:640px}.sidebar{display:block}.trace{margin-top:14px}h1{font-size:23px}.legend{position:static;margin-top:24px;min-width:650px}}
-@media(prefers-reduced-motion:reduce){.file{transition:none}#packet{display:none}}
+/* 页面 100% 离线自包含，不加载外部字体、脚本或实时日志；采用现代编辑风双主题设计。 */
+:root {
+  --bg: #f8fafc;
+  --dot: #cbd5e1;
+  --surface: #ffffff;
+  --surface-alt: #f1f5f9;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --text: #0f172a;
+  --text-sub: #475569;
+  --text-muted: #64748b;
+  --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 4px 14px rgba(15, 23, 42, 0.04);
+  --shadow-active: 0 8px 24px rgba(79, 70, 229, 0.14);
+  --cmd-bg: #0f172a;
+  --cmd-text: #e2e8f0;
+
+  /* 五大架构层语义色标 */
+  --c-entry: #4f46e5;
+  --c-entry-bg: #eef2ff;
+  --c-scenario: #0284c7;
+  --c-scenario-bg: #e0f2fe;
+  --c-kernel: #059669;
+  --c-kernel-bg: #d1fae5;
+  --c-learning: #7c3aed;
+  --c-learning-bg: #ede9fe;
+  --c-baseline: #d97706;
+  --c-baseline-bg: #fef3c7;
+
+  --done-bg: #ecfdf5;
+  --done-border: #6ee7b7;
+  --done-text: #047857;
+  --active-ring: #4f46e5;
+  --up-wire: #0284c7;
+  --down-wire: #059669;
+}
+
+html[data-theme="dark"] {
+  --bg: #0b101b;
+  --dot: #1e293b;
+  --surface: #121a2b;
+  --surface-alt: #182238;
+  --border: #24324a;
+  --border-strong: #334666;
+  --text: #f1f5f9;
+  --text-sub: #cbd5e1;
+  --text-muted: #94a3b8;
+  --shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  --shadow-active: 0 8px 28px rgba(129, 140, 248, 0.22);
+  --cmd-bg: #060a12;
+  --cmd-text: #dbeafe;
+
+  --c-entry: #818cf8;
+  --c-entry-bg: rgba(99, 102, 241, 0.16);
+  --c-scenario: #38bdf8;
+  --c-scenario-bg: rgba(14, 165, 233, 0.16);
+  --c-kernel: #34d399;
+  --c-kernel-bg: rgba(16, 185, 129, 0.16);
+  --c-learning: #a78bfa;
+  --c-learning-bg: rgba(139, 92, 246, 0.18);
+  --c-baseline: #fbbf24;
+  --c-baseline-bg: rgba(245, 158, 11, 0.16);
+
+  --done-bg: rgba(16, 185, 129, 0.1);
+  --done-border: rgba(52, 211, 153, 0.45);
+  --done-text: #6ee7b7;
+  --active-ring: #818cf8;
+  --up-wire: #38bdf8;
+  --down-wire: #34d399;
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  color: var(--text);
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+  font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+main { max-width: 1560px; margin: 0 auto; padding: 24px 28px 36px; }
+a { color: var(--c-entry); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, select, input { font: inherit; color: inherit; }
+
+/* 顶部栏 */
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--c-entry);
+}
+h1 { margin: 4px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.01em; }
+.subtitle { margin: 0; color: var(--text-sub); font-size: 13.5px; }
+.header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.nav-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-sub);
+  box-shadow: var(--shadow);
+}
+.nav-pill:hover { border-color: var(--c-entry); color: var(--text); text-decoration: none; }
+.theme-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: var(--shadow);
+}
+.theme-btn:hover { border-color: var(--c-entry); }
+
+/* 工具条：模式切换 + 视图切换 */
+.toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.segmented button {
+  border: 0;
+  background: transparent;
+  padding: 7px 14px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-sub);
+  transition: background .15s, color .15s, box-shadow .15s;
+}
+.segmented button:hover { color: var(--text); }
+.segmented button[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+}
+
+/* CLI 命令条 */
+.cmd-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--cmd-bg);
+  color: var(--cmd-text);
+  padding: 10px 14px;
+  border-radius: 10px;
+  margin-bottom: 12px;
+  font: 12.5px/1.5 Consolas, "Cascadia Code", monospace;
+}
+.cmd-bar code { overflow-x: auto; white-space: nowrap; }
+.copy-btn {
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.copy-btn:hover { background: rgba(255, 255, 255, 0.18); }
+
+/* 播放控制栏 */
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  margin-bottom: 16px;
+}
+.ctrl-btn {
+  padding: 6px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+.ctrl-btn:hover:not(:disabled) { border-color: var(--c-entry); }
+.ctrl-btn:disabled { opacity: 0.4; cursor: default; }
+.ctrl-btn.primary {
+  background: var(--c-entry);
+  border-color: var(--c-entry);
+  color: #ffffff;
+  font-weight: 600;
+}
+#progress { flex: 1; min-width: 140px; accent-color: var(--c-entry); cursor: pointer; }
+#counter { font-variant-numeric: tabular-nums; font-size: 13px; font-weight: 600; color: var(--text-sub); min-width: 56px; text-align: center; }
+.speed-wrap { font-size: 12.5px; color: var(--text-sub); display: inline-flex; align-items: center; gap: 6px; }
+.speed-wrap select {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+.kbd-hint { font-size: 12px; color: var(--text-muted); margin-left: auto; }
+
+/* 主工作区：左侧画布 + 右侧结构化详情 */
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 390px;
+  gap: 18px;
+  align-items: start;
+}
+.stage-board, .arch-board, .sidebar-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+
+/* 视图 1：阶段流水线（Flow View） */
+.stage-board { padding: 18px; display: flex; flex-direction: column; gap: 16px; }
+.stage-lane {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-alt);
+  padding: 14px 16px 16px;
+}
+.stage-lane.is-loop {
+  border-style: dashed;
+  border-width: 1.5px;
+  border-color: var(--c-learning);
+}
+.stage-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.stage-title-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.stage-num {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+}
+.stage-name { font-size: 14.5px; font-weight: 700; color: var(--text); }
+.loop-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--c-learning);
+  background: var(--c-learning-bg);
+}
+.stage-desc { font-size: 12px; color: var(--text-muted); }
+
+/* 阶段内流式步进布局 */
+.step-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 6px;
+}
+.step-card {
+  position: relative;
+  width: 224px;
+  min-height: 98px;
+  text-align: left;
+  padding: 10px 12px 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  background: var(--surface);
+  cursor: pointer;
+  transition: transform .15s, box-shadow .15s, border-color .15s, opacity .15s;
+}
+.step-card:hover { transform: translateY(-1px); border-color: var(--border-strong); }
+.step-card.layer-entry { border-left-color: var(--c-entry); }
+.step-card.layer-scenario { border-left-color: var(--c-scenario); }
+.step-card.layer-kernel { border-left-color: var(--c-kernel); }
+.step-card.layer-learning { border-left-color: var(--c-learning); }
+.step-card.layer-baseline { border-left-color: var(--c-baseline); }
+
+.step-card.is-done {
+  background: var(--done-bg);
+  border-color: var(--done-border);
+}
+.step-card.is-current {
+  border-color: var(--active-ring);
+  box-shadow: var(--shadow-active), 0 0 0 2px var(--active-ring);
+  transform: translateY(-2px);
+}
+.step-card.is-upcoming { opacity: 0.72; }
+
+.step-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.step-idx {
+  font: 700 11px/1 Consolas, monospace;
+  color: var(--text-muted);
+}
+.step-card.is-current .step-idx { color: var(--c-entry); }
+.step-card.is-done .step-idx { color: var(--done-text); }
+
+.layer-chip {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.chip-entry { color: var(--c-entry); background: var(--c-entry-bg); }
+.chip-scenario { color: var(--c-scenario); background: var(--c-scenario-bg); }
+.chip-kernel { color: var(--c-kernel); background: var(--c-kernel-bg); }
+.chip-learning { color: var(--c-learning); background: var(--c-learning-bg); }
+.chip-baseline { color: var(--c-baseline); background: var(--c-baseline-bg); }
+
+.step-title {
+  display: block;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.35;
+  margin-bottom: 4px;
+}
+.step-file {
+  display: block;
+  font: 11.5px/1.35 Consolas, monospace;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pulse-dot {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--c-entry);
+  box-shadow: 0 0 0 3px var(--surface);
+}
+.step-connector {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 0 2px;
+  max-width: 118px;
+}
+.step-connector .arrow-glyph {
+  font-size: 16px;
+  line-height: 1;
+  color: var(--text-muted);
+  font-weight: 700;
+}
+.step-connector.passed .arrow-glyph { color: var(--done-text); }
+.data-pill {
+  font: 10.5px/1.2 Consolas, monospace;
+  color: var(--text-sub);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 6px;
+  white-space: nowrap;
+  max-width: 114px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 视图 2：架构图谱（Architecture View） */
+.arch-board {
+  position: relative;
+  padding: 18px 18px 46px;
+  overflow: hidden;
+  display: none;
+}
+.arch-board.active { display: block; }
+.stage-board.hidden { display: none; }
+.arch-columns {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 14px;
+}
+.arch-col { display: flex; flex-direction: column; gap: 10px; }
+.arch-col-head {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 10px;
+  border-radius: 8px;
+  text-align: center;
+}
+.arch-node {
+  text-align: left;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  background: var(--surface);
+  cursor: pointer;
+  transition: opacity .15s, border-color .15s, transform .15s;
+}
+.arch-node:hover, .arch-node.selected {
+  border-color: var(--c-entry);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-active);
+}
+.arch-node.is-upstream { border-color: var(--up-wire); }
+.arch-node.is-downstream { border-color: var(--down-wire); }
+.arch-node.dim { opacity: 0.28; }
+.arch-node strong { display: block; font: 700 12px/1.35 Consolas, monospace; overflow-wrap: anywhere; }
+.arch-node span { display: block; font-size: 11.5px; color: var(--text-muted); margin-top: 3px; }
+#archWires { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; pointer-events: none; }
+.wire-up { fill: none; stroke: var(--up-wire); stroke-width: 2; }
+.wire-down { fill: none; stroke: var(--down-wire); stroke-width: 2; }
+.arch-legend {
+  position: absolute;
+  bottom: 12px;
+  left: 18px;
+  right: 18px;
+  font-size: 12px;
+  color: var(--text-muted);
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.dot-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+
+/* 右侧详情面板 */
+.sidebar { display: flex; flex-direction: column; gap: 14px; position: sticky; top: 18px; }
+.sidebar-card { padding: 18px; }
+.detail-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.detail-title { margin: 4px 0 8px; font-size: 18px; font-weight: 700; }
+.contract-box {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: 12px/1.45 Consolas, monospace;
+  color: var(--text-sub);
+  margin: 10px 0;
+}
+.detail-desc { margin: 10px 0; font-size: 13.5px; color: var(--text-sub); line-height: 1.65; }
+.section-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin: 14px 0 6px;
+}
+.pill-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.formula-pill {
+  font: 600 11.5px/1.3 Consolas, monospace;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--c-learning-bg);
+  color: var(--c-learning);
+}
+.fn-pill {
+  font: 11.5px/1.3 Consolas, monospace;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+}
+.file-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  font: 600 12px/1.3 Consolas, monospace;
+  color: var(--c-entry);
+}
+.file-link-btn:hover { border-color: var(--c-entry); text-decoration: none; }
+.subdoc-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text);
+}
+.subdoc-pill:hover { border-color: var(--c-entry); color: var(--c-entry); text-decoration: none; }
+.dep-btn {
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  font: 11.5px/1.3 Consolas, monospace;
+  cursor: pointer;
+}
+.dep-btn:hover { border-color: var(--c-entry); color: var(--c-entry); }
+
+@media (max-width: 1220px) {
+  .workspace { grid-template-columns: 1fr; }
+  .sidebar { position: static; }
+  .arch-board { overflow-x: auto; }
+  .arch-columns { min-width: 880px; }
+}
+@media (max-width: 720px) {
+  main { padding: 14px; }
+  .step-card { width: 100%; }
+  .step-connector { width: 100%; max-width: none; padding: 2px 0; }
+  .step-connector .arrow-glyph { transform: rotate(90deg); }
+  .kbd-hint { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .step-card, .arch-node { transition: none; }
+}
 </style>
 </head>
 <body>
 <main>
-<div class="eyebrow">LEO OPTICAL NETWORK · CODE WALKTHROUGH</div>
-<h1>从入口到一次路由决策</h1>
-<p>按实际源码组织的调用示意。切换运行模式、逐步播放，或点击文件查看职责。此页面不执行 Python，也不读取实时训练日志。</p>
-<div class="tabs" role="tablist" aria-label="工作模式">
-<button role="tab" data-mode="simulate" aria-selected="true">01 基线仿真</button>
-<button role="tab" data-mode="train" aria-selected="false">02 图策略训练</button>
-<button role="tab" data-mode="evaluate" aria-selected="false">03 加载评估</button>
-</div>
-<div class="command" id="command"></div>
-<div class="controls">
-<button id="play">播放流程</button><button id="prev" aria-label="上一步">← 上一步</button><button id="next">下一步 →</button>
-<input id="progress" type="range" min="0" value="0" aria-label="流程进度"><span id="counter"></span>
-<label>间隔 <select id="speed"><option value="2400">慢</option><option value="1500" selected>中</option><option value="750">快</option></select></label>
-</div>
-<section class="workspace">
-<div class="canvas" id="canvas">
-<svg id="wires" aria-label="当前调用方向"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#66dfc2"/></marker></defs><path id="route" class="wire" marker-end="url(#arrow)"/><circle id="packet" r="4" fill="#66dfc2"><animateMotion id="motion" dur="1.5s" repeatCount="indefinite"/></circle></svg>
-<div class="columns" id="columns"></div>
-<div class="legend"><b>亮色连线 →</b> 当前步骤的调用、返回或写入方向（类型见下方说明）。虚线框表示手动查看的文件。重复调用在步骤表中分别呈现。</div>
-</div>
-<aside class="sidebar">
-<div class="detail"><div class="tag" id="detailTag"></div><h2 id="detailTitle"></h2><div id="detailBody"></div><a id="source" target="_blank" rel="noopener">查看对应文件 ↗</a></div>
-<div class="trace"><h2>执行步骤</h2><div id="trace"></div></div>
-</aside>
-</section>
-<div class="current-step" aria-live="polite"><strong id="stepTitle"></strong><p id="stepBody"></p></div>
-<p class="foot">默认场景为72星＋20个城市节点，端到端路径含GSL和ISL；可见性按1秒网格采样保持。训练中 T 只是轨迹片段长度，片段末保留 bootstrap，下一片段沿用物理状态。当前图策略使用共享全网观测。</p>
+  <header class="header">
+    <div>
+      <div class="eyebrow">LEO Optical Routing · v12 Visual Atlas</div>
+      <h1>系统全景流程图谱</h1>
+      <p class="subtitle">阶段流水线展示端到端调用顺序与数据契约；切换“架构图谱”可按模块悬停查看上下游依赖关系。</p>
+    </div>
+    <div class="header-actions">
+      <a class="nav-pill" href="流程图谱.md">静态 Mermaid 版 ↗</a>
+      <a class="nav-pill" href="Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md">v12 论文大纲 ↗</a>
+      <a class="nav-pill" href="代码功能索引.md">代码功能索引 ↗</a>
+      <button class="theme-btn" id="themeBtn" type="button">深色模式</button>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <div class="segmented" id="modeTabs" role="tablist" aria-label="运行模式">
+      <button role="tab" data-mode="train_r3" aria-selected="true">01 v12 异构图 RL 训练（R3）</button>
+      <button role="tab" data-mode="gate2" aria-selected="false">02 Gate 2 两流验收</button>
+      <button role="tab" data-mode="evaluate" aria-selected="false">03 检查点加载评估</button>
+      <button role="tab" data-mode="simulate" aria-selected="false">04 基线仿真与对照</button>
+    </div>
+    <div class="segmented" id="viewTabs" role="tablist" aria-label="视图切换">
+      <button role="tab" data-view="flow" aria-selected="true">流程流水线</button>
+      <button role="tab" data-view="arch" aria-selected="false">架构图谱</button>
+    </div>
+  </div>
+
+  <div class="cmd-bar">
+    <code id="cmdText"></code>
+    <button class="copy-btn" id="copyBtn" type="button">复制命令</button>
+  </div>
+
+  <div class="controls" id="flowControls">
+    <button class="ctrl-btn primary" id="playBtn" type="button">播放流程</button>
+    <button class="ctrl-btn" id="prevBtn" type="button">← 上一步</button>
+    <button class="ctrl-btn" id="nextBtn" type="button">下一步 →</button>
+    <input id="progress" type="range" min="0" value="0" aria-label="流程步进条">
+    <span id="counter"></span>
+    <label class="speed-wrap">节奏
+      <select id="speed">
+        <option value="2400">慢速</option>
+        <option value="1500" selected>正常</option>
+        <option value="750">快速</option>
+      </select>
+    </label>
+    <span class="kbd-hint">快捷键：← / → 切步 · Space 播放</span>
+  </div>
+
+  <section class="workspace">
+    <div>
+      <!-- 视图 1：分阶段流水线 -->
+      <div class="stage-board" id="stageBoard"></div>
+
+      <!-- 视图 2：五层全局架构图谱 -->
+      <div class="arch-board" id="archBoard">
+        <svg id="archWires" aria-hidden="true">
+          <defs>
+            <marker id="arrUp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--up-wire)"/>
+            </marker>
+            <marker id="arrDown" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--down-wire)"/>
+            </marker>
+          </defs>
+          <g id="archWireGroup"></g>
+        </svg>
+        <div class="arch-columns" id="archColumns"></div>
+        <div class="arch-legend">
+          <span><i class="dot-swatch" style="background:var(--up-wire)"></i>上游依赖输入（谁喂给它）</span>
+          <span><i class="dot-swatch" style="background:var(--down-wire)"></i>下游调用去向（它驱动谁）</span>
+          <span>点击任意模块可锁定依赖关系，或切回“流程流水线”逐步演练。</span>
+        </div>
+      </div>
+    </div>
+
+    <aside class="sidebar">
+      <div class="sidebar-card" id="detailCard"></div>
+    </aside>
+  </section>
 </main>
+
 <script>
-/* 文件目录与讲解文字均为本地静态数据。连线表示当前所选步骤，而不是
-   自动探测的调用栈；因此业务对象传递与真实函数调用须在文字中明确区分。 */
-const files={
-entry:['__main__.py','Python 包入口','src/leo_routing/__main__.py','执行 python -m leo_routing 时进入此文件，调用 cli.main()。根目录无需单独的 main.py。'],
-cli:['cli.py','命令解析与流程调度','src/leo_routing/cli.py','main() 区分 simulate / train / evaluate；读取配置、构造环境并保存结果。基线与评估的逐步循环在此文件。'],
-config:['config.py','物理参数与成本权重','src/leo_routing/core/config.py','EnvConfig / CostWeights 校验决策间隔、PAT、切换协议与七项成本权重。可选 configs/small_constellation.json 由 cli._read_config() 读取。'],
-scenario:['scenario.py','组装星座与城市业务','src/leo_routing/scenario/scenario.py','make_small_constellation() 读取20个城市和十对业务，构造72星的地面接入几何与Poisson业务。城市端点不变，接入卫星可变。'],
-constellation:['constellation.py','72星圆轨道位置','src/leo_routing/scenario/constellation.py','CircularConstellation.position_eci_m() 给出理想圆轨道位置；GroundAccessGeometry 将其转到 ECEF。不是旧STK历元复现。'],
-geometry:['ground_access.py','GSL / ISL 几何','src/leo_routing/scenario/ground_access.py','GroundAccessGeometry 检查GSL仰角/斜距、ISL距离/地球遮挡；每秒采样保持可见性，距离连续计算。每星4个ISL端口加1个GSL端口；城市仅作为源宿，不当中继。'],
-traffic:['traffic.py','随机到达与任务属性','src/leo_routing/scenario/traffic.py','PoissonTraffic 产生连续时刻的齐次 Poisson 到达；ScriptedTraffic 用于手算测试。剩余数据的演化由环境负责。'],
-env:['environment.py','物理执行与成本核心','src/leo_routing/core/environment.py','RoutingEnv.step() 仲裁原始请求，处理 PAT、几何失效、交付完成和资源释放。observe() 返回独立 Snapshot；summary() 输出有限观测窗统计。'],
-routing:['shortest_path.py','最短路与物理候选','src/leo_routing/core/shortest_path.py','shortest_distance_path() 按完整当前可见图求距离最短路；distance_paths() 生成带明确终端绑定的候选，禁止其他城市当中继。'],
-models:['models.py','共享数据结构','src/leo_routing/core/models.py','定义 Edge / LinkState / Flow / Action / Snapshot。是各模块共用的数据契约，不是循环调度器。服务路径与未完成目标路径分别记录。'],
-baseline:['baselines.py','六种非学习基线','src/leo_routing/baseline/baselines.py','make_policy() 选择 shortest、persistent_shortest、delay_bounded、pat_aware、geometry_aware、centralized_greedy。前者按距离求路，PAT/几何策略通过baseline_search.py做混合max–sum求路；集中贪心显式虚拟预留资源。compare入口在experiments.py按配对种子批量调用，暂不开展MAPPO实验。'],
-trainer:['learning/trainer.py','连续采样与 PPO 更新','src/leo_routing/learning/trainer.py','train() 创建模型与优化器，重复 collect_rollout() 和 _update()；load_policy() 恢复策略。rollout 边界不 reset 环境。'],
-graph:['learning/graph.py','构建关系图','src/leo_routing/learning/graph.py','build_graph(snapshot) 编码流、候选动作、链路、终端及全局相位。图特征含距离、PAT 与未来几何寿命；不读取未来实际到达。'],
-model:['learning/model.py','Actor / Critic 前向计算','src/leo_routing/learning/model.py','GraphActorCritic.act() 逐流采样并累加联合 log 概率；value() 估计差分价值；evaluate() 重算原始动作概率以更新策略。'],
-rollout:['learning/rollout.py','轨迹存储与优势计算','src/leo_routing/learning/rollout.py','Rollout 存储采样请求、旧 log 概率、奖励与价值。average_reward_gae() 使用 R−ĝ+H(next)−H(now)，joint_probability_ratio() 计算联合比率。'],
-output:['outputs/','配置、日志与权重','outputs/','simulate / evaluate 输出 config.json、steps.jsonl、summary.json；train 额外输出 training.jsonl 与 checkpoint.pt。检查点不包含完整物理环境和随机状态。']
+// 五大架构层元信息
+const LAYERS = {
+  entry:    { label: '入口与配置',   chipClass: 'chip-entry',    cardClass: 'layer-entry',    color: 'var(--c-entry)',    bg: 'var(--c-entry-bg)' },
+  scenario: { label: '场景与物理层', chipClass: 'chip-scenario', cardClass: 'layer-scenario', color: 'var(--c-scenario)', bg: 'var(--c-scenario-bg)' },
+  kernel:   { label: '事件仿真内核', chipClass: 'chip-kernel',   cardClass: 'layer-kernel',   color: 'var(--c-kernel)',   bg: 'var(--c-kernel-bg)' },
+  learning: { label: '异构图 RL',    chipClass: 'chip-learning', cardClass: 'layer-learning', color: 'var(--c-learning)', bg: 'var(--c-learning-bg)' },
+  baseline: { label: '基线与产物',   chipClass: 'chip-baseline', cardClass: 'layer-baseline', color: 'var(--c-baseline)', bg: 'var(--c-baseline-bg)' }
 };
-// 四列按照入口/调度、输入/策略、物理内核、学习模块组织；位置稳定，切换模式不会跳动。
-const groups=[['入口与调度',['entry','cli','config','models']],['场景与几何',['scenario','constellation','geometry','traffic']],['物理内核与结果',['env','routing','baseline','output']],['图策略与训练',['trainer','graph','model','rollout']]];
-const S=(from,to,title,body,type='调用')=>({from,to,title,body,type});
-const init=[S('cli','scenario','组装城市端到端场景','cli._make_environment() 默认调用 make_small_constellation(seed)，保留十对城市端点。'),S('scenario','geometry','创建地面接入几何','构造GSL/ISL物理终端对，检查仰角、距离与地球遮挡。可见性每秒采样保持，几何可见并不占用终端。'),S('geometry','constellation','创建轨道位置模型','GroundAccessGeometry 创建 CircularConstellation，后续查询ECI位置并转到ECEF。'),S('scenario','traffic','创建十对城市业务','创建 PoissonTraffic；十对业务在同一个网络到达，任务源宿为城市节点。'),S('cli','config','校验环境配置','合并默认值与可选 JSON，构造 CostWeights 和 EnvConfig。'),S('cli','env','创建 RoutingEnv','初始化链路和流，GSL/ISL均使用OFF/PAT/ACTIVE三态。reset() 只在开始独立实验时使用。'),S('env','routing','生成首份观测','启用候选预建时，observe() 调用 distance_paths() 生成城市—卫星—城市候选；基线配置可关闭此项，各策略仍在完整图上求路。')];
-const physics=[S('env','env','仲裁联合请求','step() 先处理当前事件，再调用 _execute()；按任务 ID 升序检查几何、连通性和终端并集。失败请求不部分执行。','内部处理'),S('env','traffic','读取本区间到达','arrivals(start,end) 返回 [start,end) 内任务；按真实到达时刻开始计算等待。'),S('env','geometry','定位几何事件','结合 next_event()、PAT 完成和剩余数据完成时刻，选择最近事件。'),S('env','env','推进 PAT 与数据交付','_integrate() 按实际时长积分等待、中断、传播成本；_settle() 处理完成、几何失效、PAT 转 ACTIVE 和无人引用资源释放。事件循环持续到决策边界。','事件循环'),S('env','routing','生成下一份 Snapshot','observe() 返回当前快照（按配置预建候选），返回分项成本与 reward=-cost；terminated/truncated 始终为 False。')];
-const modes={
-simulate:[S('entry','cli','进入 main()','python -m leo_routing 先执行 __main__.py，再进入 cli.main() 解析 simulate。'),...init,S('cli','baseline','基线选择动作','policy.select(snapshot) 为各流生成原始请求；尚未执行终端分配。'),S('cli','env','提交同步联合动作','cli 将 policy.select() 的结果传入 env.step(actions)。'),...physics,S('env','cli','返回本步结果','StepResult.snapshot 成为下一步的观测；cli 重复“选动作 → step”直到 --steps。','返回 / 循环'),S('cli','output','保存仿真结果','每步写 steps.jsonl，最后调用 env.summary() 写 summary.json；配置写 config.json。','写入')],
-train:[S('entry','cli','进入训练分支','python -m leo_routing train 进入 cli.main()。'),...init,S('cli','trainer','启动 train()','传入同一个 env、TrainConfig 和输出目录；创建模型与 Adam 优化器。'),S('trainer','env','采集当前观测','collect_rollout() 调用 env.observe()；不会在训练片段之间重置环境。'),S('trainer','graph','把 Snapshot 编成图','build_graph() 生成变长节点、关系边与每条流的动作索引。'),S('trainer','model','采样联合动作与差分价值','model.act(graph) 输出每条流请求、联合 log 概率与 H(S)。'),S('trainer','env','执行采样请求','collect_rollout() 调用 env.step(decision.actions)，环境按统一规则仲裁。'),...physics,S('trainer','rollout','保存 transition','向 Rollout 字段追加图、原始动作索引、旧 log 概率、价值和奖励。以上采样过程重复 T 次。','写入 / 循环'),S('trainer','model','保留片段末 bootstrap','对最后真实状态构图，并用 model.value() 得到 H(S末)；网络和未完成任务继续存在。'),S('trainer','rollout','计算平均奖励 GAE','固定旧策略片段奖励均值 ĝ，调用 average_reward_gae()。TD 不含 gamma，保留末状态差分价值。'),S('trainer','model','更新 Actor / Critic','_update() 调用 model.evaluate() 重算原始采样概率，使用联合比率 PPO、差分价值目标、反向传播和梯度裁剪。多轮更新继续采样同一环境。'),S('trainer','output','保存训练产物','写 training.jsonl、summary.json、checkpoint.pt。权重可用于评估，但不等同精确恢复整条轨迹。','写入')],
-evaluate:[S('entry','cli','进入评估分支','python -m leo_routing evaluate --checkpoint ... 进入 cli.main()。'),S('cli','trainer','恢复已训练策略','load_policy() 读取 checkpoint；默认恢复训练环境参数和动作集，显式 --config 可覆盖。'),S('trainer','output','读取 checkpoint.pt','加载模型权重，返回 LoadedPolicy；不执行 optimizer 更新。','读取'),...init,S('cli','trainer','请求评估动作','cli 调用 LoadedPolicy.select(snapshot)，默认确定性选择。'),S('trainer','graph','构建当前状态图','只读取当前 Snapshot 与可预测几何，不读取未来实际业务到达。'),S('trainer','model','前向选择动作','model.act(...,deterministic=True) 为各流选择动作，不训练参数。'),S('cli','env','执行评估请求','LoadedPolicy 返回动作后，由 cli 调用 env.step()。'),...physics,S('env','cli','继续评估循环','新快照进入下一步；使用独立的业务随机种子进行有限步评估。','返回 / 循环'),S('cli','output','保存评估统计','输出 config.json、steps.jsonl 和 summary.json；短训练可运行不表示策略已收敛。','写入')]
+
+// 全项目 20 个核心模块定义（全部路径已在仓库核验存在）
+const MODULES = {
+  entry: {
+    name: '__main__.py', sub: '包运行入口', path: 'src/leo_routing/__main__.py', layer: 'entry',
+    desc: '执行 python -m leo_routing 时的统一包入口，负责转发调用 cli.main()。',
+    funcs: ['main()'], subdocs: []
+  },
+  cli: {
+    name: 'cli.py', sub: '命令行解析与总控', path: 'src/leo_routing/cli.py', layer: 'entry',
+    desc: '解析 simulate / compare / train / evaluate 子命令，读取配置并按需延迟导入 PyTorch 学习模块，确保纯基线零深度学习依赖。',
+    funcs: ['main()', '_read_config()', '_make_environment()'], subdocs: []
+  },
+  config: {
+    name: 'core/config.py', sub: '环境与成本参数校验', path: 'src/leo_routing/core/config.py', layer: 'entry',
+    desc: '定义 EnvConfig 与 CostWeights，校验时间步长、并发槽位、OEO 时延、切换协议与 FOU-PAT 建链模式。',
+    funcs: ['EnvConfig', 'CostWeights'], subdocs: []
+  },
+  models: {
+    name: 'core/models.py', sub: '核心物理数据契约', path: 'src/leo_routing/core/models.py', layer: 'entry',
+    desc: '定义 Edge、LinkStatus、Flow、Action 与 Snapshot（含角速度 angular_rate_rad_s 与冻结描述符 pat_descriptors）。',
+    funcs: ['Edge', 'Flow', 'Action', 'Snapshot'], subdocs: []
+  },
+  configs: {
+    name: 'configs/v12_*.json', sub: 'v12 实验配置预设', path: 'configs/v12_rl_small.json', layer: 'entry',
+    desc: '集中管理 72 星 FOU+J2 训练配置（v12_rl_small.json）、Gate 2 两流验收配置（v12_gate2_two_flow.json）与基线配置（baselines.json）。',
+    funcs: ['v12_rl_small.json', 'v12_gate2_two_flow.json', 'baselines.json'], subdocs: []
+  },
+
+  scenario: {
+    name: 'scenario.py', sub: '72星城市端到端组装', path: 'src/leo_routing/scenario/scenario.py', layer: 'scenario',
+    desc: '读取 20 个地面城市坐标与 10 对跨洲际业务率，组装 6×12 Walker 星座与地面接入几何。',
+    funcs: ['make_small_constellation()'],
+    subdocs: [['Walker 与 J2 星历', 'Walker-J2-Ephemeris.md']]
+  },
+  twoflow: {
+    name: 'two_flow.py', sub: 'Gate 2 两流验收场景', path: 'src/leo_routing/scenario/two_flow.py', layer: 'scenario',
+    desc: '构造第 I-B 节与 E0/E5a 的两流异向争用/同边共享最小拓扑，支持单次校验与周期流对注入训练。',
+    funcs: ['TwoFlowGeometry', 'make_two_flow_contention_scenario()'],
+    subdocs: [['MBB 与争用翻转界', 'MBB-and-Contention.md']]
+  },
+  constellation: {
+    name: 'constellation.py', sub: '解析轨道与 J2 摄动', path: 'src/leo_routing/scenario/constellation.py', layer: 'scenario',
+    desc: '解析计算任意时刻卫星三维坐标与速度，支持可选 J2 升交点赤经进动与大气安全余量 R_clr。',
+    funcs: ['CircularConstellation.position_eci_m()', 'geometric_link()'],
+    subdocs: [['Walker 与 J2 星历', 'Walker-J2-Ephemeris.md']]
+  },
+  geometry: {
+    name: 'ground_access.py', sub: 'GSL/ISL 可见与角速度', path: 'src/leo_routing/scenario/ground_access.py', layer: 'scenario',
+    desc: '检查 GSL 仰角/斜距与 ISL 遮挡，并在每个时刻提供视线相对旋转角速度 omega_e 供 FOU-PAT 使用。',
+    funcs: ['GroundAccessGeometry.available()', 'angular_rate_rad_s()'],
+    subdocs: [['Walker 与 J2 星历', 'Walker-J2-Ephemeris.md']]
+  },
+  pat: {
+    name: 'core/pat.py', sub: 'FOU-PAT 与因果后验', path: 'src/leo_routing/core/pat.py', layer: 'scenario',
+    desc: '实现式(6)各向同性 FOU 角方差与多轮网格扫描模型；PATDescriptor 严格仅凭启动冻结信息与已用时长计算条件期望与就绪概率。',
+    funcs: ['FOUPATModel.sample_edge()', 'PATDescriptor.conditional_stats()'],
+    subdocs: [['PAT 与 FOU 建模', 'PAT-FOU.md']]
+  },
+
+  env: {
+    name: 'core/environment.py', sub: '连续时间事件仲裁内核', path: 'src/leo_routing/core/environment.py', layer: 'kernel',
+    desc: '提供轮内预览 preview_action()、整批执行 step()、区间物理积分 _integrate() 与利用率统计 tx_utilization / used_utilization。',
+    funcs: ['RoutingEnv.observe()', 'preview_action()', 'step()', 'summary()'],
+    subdocs: [['SMDP 建模', 'SMDP.md'], ['Bellman 方程', 'Bellman.md'], ['MBB 与容量记账', 'MBB-and-Contention.md']]
+  },
+  candidates: {
+    name: 'core/candidates.py', sub: 'BTRDR Top-8 候选引擎', path: 'src/leo_routing/core/candidates.py', layer: 'kernel',
+    desc: '按式(11)混合 max-sum 代价搜索前 8 条端口绑定路径（保留潜在竞争需求），并按式(13)-(14)计算路径窗口就绪概率与分位数。',
+    funcs: ['btrdr_candidate_snapshot()', 'path_readiness_features()'],
+    subdocs: [['BTRDR 混合搜索', 'BTRDR-AStar.md']]
+  },
+  traffic: {
+    name: 'scenario/traffic.py', sub: 'Poisson 与脚本业务流', path: 'src/leo_routing/scenario/traffic.py', layer: 'kernel',
+    desc: '按指数到达间隔与源宿对概率生成连续时刻随机业务请求，支持配对种子复现。',
+    funcs: ['PoissonTraffic.arrivals()', 'ScriptedTraffic'], subdocs: []
+  },
+
+  trainer: {
+    name: 'learning/trainer.py', sub: '连续时间 MAPPO 训练器', path: 'src/leo_routing/learning/trainer.py', layer: 'learning',
+    desc: '控制 collect_rollout()、随机排列逐流采样 sample_round()、per_flow/joint PPO 更新与检查点加载 load_policy()。',
+    funcs: ['train()', 'collect_rollout()', 'sample_round()', '_update_ordered()', 'load_policy()'],
+    subdocs: [['RL 零基础速通', 'RL-Foundations-and-Policy-Gradient.md'], ['MAPPO 顺序协同', 'MAPPO.md'], ['训练诊断与避坑', 'RL-Training-Diagnostics-and-Baselines.md']]
+  },
+  graph: {
+    name: 'learning/graph.py', sub: '四层异构图构建器', path: 'src/leo_routing/learning/graph.py', layer: 'learning',
+    desc: '将 Snapshot 编码为流、候选路径、物理边与终端四类张量及去重 (flow, edge) 需求索引，支持 E5b 前瞻消融开关。',
+    funcs: ['build_hetero_graph()', 'HeteroGraphInput'],
+    subdocs: [['GNN 基础', 'GNN.md'], ['张量维度手算', 'GNN-Message-Passing-DeepDive.md']]
+  },
+  hetero: {
+    name: 'learning/hetero_model.py', sub: 'R3 双通路 / R2 模型', path: 'src/leo_routing/learning/hetero_model.py', layer: 'learning',
+    desc: '实现式(29)-(30)同边共享与端口争用解耦聚合（含 E5a 消融开关），以及式(31)-(32)加性注意力打分与独立参数 Critic。',
+    funcs: ['HeteroDualPathEncoder', 'AttentionHeteroEncoder', 'HeteroFlowActorCritic'],
+    subdocs: [['R3 全景解析', 'GNN-MAPPO.md'], ['张量维度手算', 'GNN-Message-Passing-DeepDive.md'], ['打分与物理掩码', 'Action-Masking-and-Scoring.md']]
+  },
+  model: {
+    name: 'learning/model.py', sub: '统一模型工厂', path: 'src/leo_routing/learning/model.py', layer: 'learning',
+    desc: '通过 build_actor_critic() 统一路由实例化 r3_hetero、r2_attention 与兼容同构图 GraphActorCritic。',
+    funcs: ['build_actor_critic()', 'GraphActorCritic'],
+    subdocs: [['R3 全景解析', 'GNN-MAPPO.md']]
+  },
+  rollout: {
+    name: 'learning/rollout.py', sub: '连续时间 GAE 与缓存', path: 'src/leo_routing/learning/rollout.py', layer: 'learning',
+    desc: '按真实事件物理间隔计算连续时间 GAE（式(34)-(35)）与未标准化 Critic 回报目标，并保留 E6 平均奖励对照。',
+    funcs: ['continuous_time_gae()', 'average_reward_gae()', 'Rollout'],
+    subdocs: [['连续时间 GAE', 'GAE.md'], ['PPO 裁剪', 'PPO.md'], ['平均奖励对照 E6', 'Average-Reward-RL.md']]
+  },
+
+  baselines: {
+    name: 'baseline/baselines.py', sub: '六种非学习参照策略', path: 'src/leo_routing/baseline/baselines.py', layer: 'baseline',
+    desc: '注册并实现 shortest、persistent_shortest、delay_bounded、pat_aware、geometry_aware、centralized_greedy 与 hybrid_pool。',
+    funcs: ['make_policy()', 'BASELINE_NAMES'],
+    subdocs: [['BTRDR 混合搜索', 'BTRDR-AStar.md']]
+  },
+  experiments: {
+    name: 'experiment/experiments.py', sub: '配对批量对比引擎', path: 'src/leo_routing/experiment/experiments.py', layer: 'baseline',
+    desc: '在相同业务种子下批量运行多策略对照，核验到达指纹一致性并聚合导出 runs.csv / aggregate.csv。',
+    funcs: ['run_comparison()'], subdocs: []
+  },
+  output: {
+    name: 'outputs/', sub: '实验日志与模型检查点', path: 'outputs/', layer: 'baseline',
+    desc: '保存 config.json、steps.jsonl、summary.json（含 tx_utilization）；train 另输出 training.jsonl 与 checkpoint.pt。',
+    funcs: ['checkpoint.pt', 'training.jsonl', 'summary.json'], subdocs: []
+  }
 };
-const commands={simulate:'python -m leo_routing simulate --steps 200 --seed 7',train:'python -m leo_routing train --updates 2 --rollout-steps 32 --output outputs/train',evaluate:'python -m leo_routing evaluate --checkpoint outputs/train/checkpoint.pt --steps 200 --seed 11'};
-let mode='simulate',index=0,timer=null,selected=null;
-const $=id=>document.getElementById(id);
-// 创建文件按钮时使用 textContent，避免文件描述被浏览器解释为 HTML。
-groups.forEach(([label,ids])=>{const col=document.createElement('div');col.className='column';const heading=document.createElement('h3');heading.textContent=label;col.append(heading);ids.forEach(id=>{const button=document.createElement('button');button.className='file';button.id='file-'+id;const title=document.createElement('strong');title.textContent=files[id][0];const caption=document.createElement('span');caption.textContent=files[id][1];button.append(title,caption);button.onclick=()=>{selected=id;showFile(id);paintNodes();};col.append(button);});$('columns').append(col);});
-function showFile(id){const f=files[id];$('detailTag').textContent=f[2];$('detailTitle').textContent=f[1];$('detailBody').textContent=f[3];$('source').href='../'+f[2];}
-function stop(){clearInterval(timer);timer=null;$('play').textContent=index===modes[mode].length-1?'重新播放':'播放流程';}
-function paintNodes(){const step=modes[mode][index],used=new Set(modes[mode].flatMap(s=>[s.from,s.to]));Object.keys(files).forEach(id=>{$('file-'+id).classList.toggle('active',id===step.from||id===step.to);$('file-'+id).classList.toggle('selected',id===selected);$('file-'+id).classList.toggle('dim',!used.has(id)&&id!==selected);});}
-function draw(){const step=modes[mode][index],base=$('canvas').getBoundingClientRect(),a=$('file-'+step.from).getBoundingClientRect(),b=$('file-'+step.to).getBoundingClientRect();let d;
-// 用按钮的实时坐标计算连线，窗口缩放和响应式布局后仍准确连接端点。
-if(step.from===step.to){const x=a.right-base.left,y=a.top-base.top+a.height/2;d=`M ${x} ${y-15} C ${x+28} ${y-50},${x+28} ${y+50},${x} ${y+15}`;}
-else{const horizontal=Math.abs(a.left-b.left)>Math.abs(a.top-b.top);let x1,y1,x2,y2;if(horizontal){const forward=b.left>a.left;x1=(forward?a.right:a.left)-base.left;y1=a.top-base.top+a.height/2;x2=(forward?b.left:b.right)-base.left;y2=b.top-base.top+b.height/2;const mid=(x1+x2)/2;d=`M ${x1} ${y1} C ${mid} ${y1},${mid} ${y2},${x2} ${y2}`;}else{x1=a.left-base.left+a.width/2;y1=(b.top>a.top?a.bottom:a.top)-base.top;x2=b.left-base.left+b.width/2;y2=(b.top>a.top?b.top:b.bottom)-base.top;const mid=(y1+y2)/2;d=`M ${x1} ${y1} C ${x1} ${mid},${x2} ${mid},${x2} ${y2}`;}}
-$('route').setAttribute('d',d);$('motion').setAttribute('path',d);$('motion').beginElement();}
-function render(){const steps=modes[mode],step=steps[index];$('command').textContent=commands[mode];$('progress').max=steps.length-1;$('progress').value=index;$('counter').textContent=`${index+1} / ${steps.length}`;$('prev').disabled=index===0;$('next').disabled=index===steps.length-1;$('stepTitle').textContent=`${index+1}. ${step.title} · ${step.type}`;$('stepBody').textContent=step.body;paintNodes();showFile(selected||step.to);document.querySelectorAll('#trace button').forEach((b,i)=>{b.classList.toggle('current',i===index);b.setAttribute('aria-current',i===index?'step':'false');});requestAnimationFrame(draw);}
-function setMode(value){stop();mode=value;index=0;selected=null;document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-selected',String(b.dataset.mode===mode)));$('trace').replaceChildren();modes[mode].forEach((s,i)=>{const b=document.createElement('button');const n=document.createElement('span');n.textContent=String(i+1).padStart(2,'0');b.append(n,document.createTextNode(s.title));b.onclick=()=>{stop();index=i;selected=null;render();};$('trace').append(b);});render();}
-function play(){if(timer){stop();return;}if(index===modes[mode].length-1)index=0;$('play').textContent='暂停';render();timer=setInterval(()=>{if(index<modes[mode].length-1){index++;selected=null;render();$('trace').children[index].scrollIntoView({block:'nearest'});}if(index===modes[mode].length-1)stop();},Number($('speed').value));}
-$('play').onclick=play;$('prev').onclick=()=>{stop();index=Math.max(0,index-1);selected=null;render();};$('next').onclick=()=>{stop();index=Math.min(modes[mode].length-1,index+1);selected=null;render();};$('progress').oninput=()=>{stop();index=Number($('progress').value);selected=null;render();};$('speed').onchange=()=>{if(timer){stop();play();}};document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));window.addEventListener('resize',draw);$('canvas').addEventListener('scroll',draw);setMode('simulate');
+
+// 架构图谱中的模块依赖边（[上游, 下游]）
+const ARCH_EDGES = [
+  ['entry', 'cli'], ['configs', 'cli'], ['cli', 'config'], ['cli', 'scenario'], ['cli', 'twoflow'],
+  ['cli', 'env'], ['cli', 'trainer'], ['cli', 'experiments'], ['cli', 'baselines'],
+  ['scenario', 'constellation'], ['scenario', 'geometry'], ['scenario', 'traffic'],
+  ['geometry', 'constellation'], ['twoflow', 'config'], ['twoflow', 'models'],
+  ['env', 'models'], ['env', 'pat'], ['env', 'traffic'], ['env', 'geometry'],
+  ['candidates', 'models'], ['baselines', 'candidates'], ['experiments', 'baselines'], ['experiments', 'env'],
+  ['trainer', 'env'], ['trainer', 'candidates'], ['trainer', 'graph'], ['trainer', 'model'], ['trainer', 'rollout'],
+  ['graph', 'candidates'], ['model', 'hetero'],
+  ['trainer', 'output'], ['experiments', 'output'], ['cli', 'output']
+];
+
+// 四种工作模式的分阶段流水线定义
+const WORKFLOWS = {
+  train_r3: {
+    cmd: 'python -m leo_routing train --config configs/v12_rl_small.json --updates 4 --rollout-steps 16 --seed 7 --output outputs/v12_rl_train',
+    stages: [
+      {
+        num: '阶段 1', name: '配置解析与物理环境初始化', loop: false,
+        desc: '构建 72 星星座（含 J2）、FOU–PAT 模型与四层异构图策略实例',
+        steps: [
+          { mod: 'cli', title: '解析命令与 JSON 配置', pill: 'EnvConfig + TrainConfig',
+            contract: 'configs/v12_rl_small.json → EnvConfig, TrainConfig',
+            formulas: ['第 VI-A 节'], funcs: ['cli.main()', '_read_config()'],
+            detail: '从 __main__.py 进入 cli.main()，读取 constellation(use_j2=true)、environment(pat_mode="fou", channel_slots=4) 与 training(arch="r3_hetero")。' },
+          { mod: 'scenario', title: '组装 72 星与 10 对城市', pill: 'Geometry + Traffic',
+            contract: 'CSV 城市/源宿表 → CircularConstellation + GroundAccessGeometry + PoissonTraffic',
+            formulas: ['式(5)', '式(7)'], funcs: ['make_small_constellation()', 'angular_rate_rad_s()'],
+            detail: '初始化含 J2 摄动与大气安全余量的解析轨道模型，计算卫星三维位置与相对视线旋转角速度 ω_e，并绑定 10 对泊松到达业务。' },
+          { mod: 'env', title: '初始化 FOU–PAT 连续时间环境', pill: 'RoutingEnv',
+            contract: 'Geometry + Traffic + FOUPATConfig → RoutingEnv(event_driven=True)',
+            formulas: ['式(3)–(4)', '式(6)'], funcs: ['RoutingEnv.__init__()', 'FOUPATModel'],
+            detail: '初始化物理边三态（OFF/PAT/ACTIVE）、4 槽并发容量上限与式(6)各向同性 FOU 统计建链模型。' },
+          { mod: 'model', title: '创建 R3 双通路 Actor 与独立 Critic', pill: 'HeteroFlowActorCritic',
+            contract: 'arch="r3_hetero" → 共享参数 Actor + 独立编码器 Critic',
+            formulas: ['第 IV-F 节'], funcs: ['build_actor_critic()', 'HeteroFlowActorCritic'],
+            detail: '实例化含“同边共享”与“端口争用”双通路的 HeteroDualPathEncoder，以及独立参数避免梯度互相干扰的 Critic 网络。' }
+        ]
+      },
+      {
+        num: '阶段 2', name: '轮首状态评估与随机排列逐流选路', loop: true, loopText: '↻ Rollout 循环 (N_roll 步) + 轮内逐流循环 (k = 1..K_n)',
+        desc: '物理时刻冻结在 t_n：先由轮首 Critic 估值，再按均匀随机排列顺序选路并实时刷新临时占用',
+        steps: [
+          { mod: 'env', title: '获取结算后因果快照 S_n', pill: 'Snapshot S_n',
+            contract: '真实网络状态 → Snapshot（隐藏真实 PAT 倒计时）',
+            formulas: ['式(16)'], funcs: ['RoutingEnv.observe()', 'PATDescriptor.conditional_stats()'],
+            detail: '读取当前活跃流与物理边状态；对于 PAT 在建边，仅暴露冻结描述符 D_e^0 与条件剩余期望，严格遵守因果信息边界。' },
+          { mod: 'candidates', title: '生成 BTRDR Top-8 候选池', pill: 'Top-8 绑定路径',
+            contract: 'S_n → 含潜在竞争需求的 8 条候选路径',
+            formulas: ['式(10)–(11)', '式(13)–(14)'], funcs: ['btrdr_candidate_snapshot()', 'path_readiness_features()'],
+            detail: '沿混合 max–sum 代价搜索前 8 条端口绑定无环路径，刻意保留暂时与其他流冲突的候选，以便异构图感知邻居需求。' },
+          { mod: 'graph', title: '构建轮首图并由 Critic 估值', pill: 'V_φ(S_n)',
+            contract: 'H_{n,0} → 团队状态基线 V_varphi^beta(S_n)',
+            formulas: ['第 IV-B/F 节'], funcs: ['build_hetero_graph()', 'HeteroFlowActorCritic.value()'],
+            detail: '在抽取随机排列 σ_n 之前用独立 Critic 编码轮首全网图，对流与边均值池化并拼接对数负载统计量，天然对所有排列取期望。' },
+          { mod: 'trainer', title: '抽取均匀排列并逐流刷新 H_{n,k}', pill: 'σ_n, H_{n,k}',
+            contract: 'σ_n ~ Unif(S(F_n)) → 每步按临时占用重建 H_{n,k}',
+            formulas: ['式(28)–(30)'], funcs: ['sample_round()', 'HeteroDualPathEncoder.encode()'],
+            detail: '逐流经由式(30)→式(29)→式(30)传递同边共享 m^share 与端口争用 m^port（传递竞争者备路代价上下文），汇总成候选路径表征 h_{fP}。' },
+          { mod: 'hetero', title: '物理掩码打分、采样并刷新占用', pill: 'u_{n,k}, 临时快照',
+            contract: 'preview_action() 掩码 U_{n,k} → 式(31)–(32)采样并更新临时记录',
+            formulas: ['式(31)–(32)'], funcs: ['env.preview_action()', 'masked_distribution()'],
+            detail: '由 preview_action 屏蔽冲突路径后按式(31)–(32)采样动作（仅 KEEP 时零梯度），立即刷新临时资源并撤去已行动流未选候选。' }
+        ]
+      },
+      {
+        num: '阶段 3', name: '整批物理执行与连续时间结算', loop: false,
+        desc: '全部 K_n 条流选完后统一核验 0 违例并提交，物理时间推进 Δt_n 至下一事件时刻',
+        steps: [
+          { mod: 'env', title: '整批核验并统一启动 FOU–PAT', pill: '0 违例整批提交',
+            contract: 'actions, order=σ_n → 并集资源锁定与随机 PAT 抽样',
+            formulas: ['式(12)', '式(15)'], funcs: ['_execute_ordered()', '_sample_attempt()'],
+            detail: '再次校验终端互斥、MBB 并集与 4 槽并发容量上限；对新启 OFF 边按冻结描述符采样停止时长 T_e^stop 与成败 J_e。' },
+          { mod: 'env', title: '推进连续时间并积分折扣奖励', pill: 'R_n^β, Δt_n',
+            contract: '事件队列推进 → StepResult(S_{n+1}, R_n^beta, duration_s)',
+            formulas: ['式(8)', '式(19)', '式(33)'], funcs: ['RoutingEnv.step()', '_integrate()', '_settle()'],
+            detail: '推进至最近的心跳/到达/PAT 结束/断链/完成时刻，积分等待、中断、时延与槽位利用率，返回连续物理时间折扣奖励 R_n^β。' }
+        ]
+      },
+      {
+        num: '阶段 4', name: '连续时间 GAE、PPO 更新与产物保存', loop: false,
+        desc: '片段末不重置环境并做 Bootstrap，按真实物理间隔计算优势与分离更新',
+        steps: [
+          { mod: 'rollout', title: '末端 Bootstrap 与连续时间 GAE', pill: '原始优势 Â_n^β',
+            contract: 'R_n^β, V(S_n), Δt_n, V(S_end) → Â_n^β, 未标准化目标 V̂_n',
+            formulas: ['式(34)–(35)'], funcs: ['collect_rollout()', 'continuous_time_gae()'],
+            detail: '片段结束时对下一真实状态估值补全（不置零），用物理折现因子 exp(-β Δt_n) 反向累计 TD 残差算出连续时间广义优势。' },
+          { mod: 'trainer', title: 'Actor 标准化裁剪 / Critic 拟合原始目标', pill: 'PPO 更新与诊断',
+            contract: 'Actor: per_flow/joint PPO-Clip；Critic: MSE(V_φ, V̂_n)',
+            formulas: ['式(36)–(38)'], funcs: ['_update_ordered()'],
+            detail: 'Actor 可选标准化优势后对每流求和裁剪（不除以 K_n）；Critic 严格拟合未标准化目标 V̂_n，并按 K_n 分组统计裁剪率与 approx_kl。' },
+          { mod: 'output', title: '导出权重、训练日志与服务统计', pill: 'checkpoint.pt',
+            contract: 'model_state + config → checkpoint.pt, training.jsonl, summary.json',
+            formulas: ['第 VI-C 节'], funcs: ['train()'],
+            detail: '保存模型权重、完整配置、逐步诊断曲线（clip_fraction_by_k / explained_variance）以及环境 tx_utilization / used_utilization。' }
+        ]
+      }
+    ]
+  },
+
+  gate2: {
+    cmd: 'python -m leo_routing train --config configs/v12_gate2_two_flow.json --updates 4 --rollout-steps 16 --seed 7 --output outputs/v12_gate2_train',
+    stages: [
+      {
+        num: '阶段 1', name: '两流争用场景构造（E0 / E5a 标尺）', loop: false,
+        desc: '最小 7 节点可控场景：精确设定流 A 绕行代价 δ=2s、占用时长 q=6s 与流 B 备路代价 d=5s',
+        steps: [
+          { mod: 'cli', title: '读取 Gate 2 配置与消融开关', pill: 'two_flow 配置',
+            contract: 'configs/v12_gate2_two_flow.json → 可叠加 --ablate-port / --ablate-share',
+            formulas: ['第 VI-D/E 节'], funcs: ['cli.main()'],
+            detail: '支持一键切换 --arch r3_hetero / r2_attention 以及 E5a 消息消融标志，检验机制因果归因。' },
+          { mod: 'twoflow', title: '创建流 A/B 最小争用拓扑', pill: 'TwoFlowGeometry',
+            contract: 'SAT-1 关键终端 (1,0) 争用，各自配备独立绕行备路',
+            formulas: ['式(27)'], funcs: ['make_two_flow_contention_scenario()'],
+            detail: '流 A(0→2) 与流 B(3→4) 首选均争夺 (1,0) 端口；A 绕行多等 δ=2s，坚持首选占端口 q=6s，B 绕行多等 d=5s。' },
+          { mod: 'env', title: '周期注入并发流对', pill: '持续训练流',
+            contract: 'RepeatingTwoFlowTraffic → 每 15 秒注入配对 (A, B)',
+            formulas: ['第 I-B 节'], funcs: ['RoutingEnv.reset()', 'RepeatingTwoFlowTraffic'],
+            detail: '保持物理过程连续推进，使少量更新步即可反复演练同一竞争局势。' }
+        ]
+      },
+      {
+        num: '阶段 2', name: '候选入池与双通路备路感知', loop: true, loopText: '↻ 轮内顺位决策与消息传递',
+        desc: '验证流 A、B 的首选与备路均入池，且 m^port 将 B 的高绕行代价传给 A',
+        steps: [
+          { mod: 'candidates', title: '核验首选与备路全部入池', pill: 'A 2条 / B 2条',
+            contract: 'btrdr_candidate_snapshot() → 确保解析算例备路不被剪掉',
+            formulas: ['式(11)'], funcs: ['btrdr_candidate_snapshot()'],
+            detail: 'Gate 2 关键前提：流 A 与流 B 的首选和备路均必须排进候选池，且按均匀随机排列暴露潜在竞争。' },
+          { mod: 'hetero', title: 'm^port 传递竞争流备路上下文', pill: 'h_B → z_{B,e\'} → m^port',
+            contract: '流 B 备路代价 d=5s 经端口通路传回流 A 首选路径表征',
+            formulas: ['式(29)–(30)'], funcs: ['HeteroDualPathEncoder.encode()'],
+            detail: '当流 A 先行动且未开启 ablate_port 时，m^port 让 A 感知到“若我抢占 (1,0)，B 将损失 min(q,d)=5s”。' },
+          { mod: 'env', title: '掩码执行并结算等待流秒', pill: 'ΔJ_wait 结算',
+            contract: 'A 让路多等 δ=2s 换取 B 免于 5s 阻塞 → 净省 3 流秒',
+            formulas: ['式(27)'], funcs: ['RoutingEnv.step()'],
+            detail: '若开启 ablate_port=True，A 失去对 B 备路代价的感知，跨越 d=δ=2s 的主动让路翻转曲线将消失。' }
+        ]
+      },
+      {
+        num: '阶段 3', name: '翻转验收与零违例检查', loop: false,
+        desc: '确认解释方差上升、物理违例严格为 0，随后即可放量推进 1,584 星大星座实验',
+        steps: [
+          { mod: 'rollout', title: '计算两流团队优势与 GAE', pill: '团队优势 Â_n^β',
+            contract: '连续折扣奖励 → 鼓励主动让路的团队优势信号',
+            formulas: ['式(34)–(35)'], funcs: ['continuous_time_gae()'],
+            detail: '让路动作带来更高团队回报，经集中式 Critic 计算的正优势同步强化共享 Actor 的主动让路策略。' },
+          { mod: 'output', title: '检查 Gate 2 指标与零违例', pill: 'invalid == 0',
+            contract: 'summary.json + training.jsonl 校验验收过关',
+            formulas: ['表 III', 'Gate 2'], funcs: ['train()'],
+            detail: '核对 invalid=0、clip_fraction 与 approx_kl 处于健康区间，即表明 RL 与图通路整条链路完全畅通。' }
+        ]
+      }
+    ]
+  },
+
+  evaluate: {
+    cmd: 'python -m leo_routing evaluate --checkpoint outputs/v12_rl_train/checkpoint.pt --steps 20 --seed 11 --output outputs/v12_rl_eval',
+    stages: [
+      {
+        num: '阶段 1', name: '恢复检查点与独立评估环境', loop: false,
+        desc: '自动识别历史同构图或 v12 异构双通路检查点，切换 eval() 模式并加载独立评估种子',
+        steps: [
+          { mod: 'cli', title: '解析评估命令与检查点路径', pill: '--checkpoint',
+            contract: 'CLI 参数 + checkpoint.pt 元数据 → 还原环境配置',
+            formulas: ['第 VI-A 节'], funcs: ['cli.main()'],
+            detail: '默认复用训练时的环境物理设定与场景配置，防止把权重误用到不匹配的物理约束上；显式传入 --config 可做迁移测试。' },
+          { mod: 'trainer', title: 'load_policy() 重建模型架构', pill: 'LoadedPolicy (eval)',
+            contract: 'checkpoint.pt → build_actor_critic(arch, ablate_*) + load_state_dict',
+            formulas: ['第 IV-F 节'], funcs: ['load_policy()', 'LoadedPolicy'],
+            detail: '仅加载 Actor 与架构配置，评估推理阶段完全不需要 Critic 参与价值计算。' },
+          { mod: 'env', title: '使用新随机种子初始化环境', pill: '独立测试轨迹',
+            contract: 'seed=11 → 生成未见过的独立随机业务到达流',
+            formulas: ['表 I'], funcs: ['_make_environment()', 'RoutingEnv'],
+            detail: '依据表 I 同分布/到达率/OD 构成迁移测试口径，构建独立评估环境验证泛化能力。' }
+        ]
+      },
+      {
+        num: '阶段 2', name: '逐流顺序推理（不训练参数）', loop: true, loopText: '↻ 评估步循环 (steps 步)',
+        desc: '在 torch.no_grad() 下由 LoadedPolicy.step() 实时生成候选并按掩码确定性选路',
+        steps: [
+          { mod: 'candidates', title: '生成当前状态 BTRDR 候选池', pill: 'Top-8 候选',
+            contract: 'env.observe() → btrdr_candidate_snapshot()',
+            formulas: ['式(11)'], funcs: ['btrdr_candidate_snapshot()'],
+            detail: '按当前可观测链路三态、已用 PAT 时长与星历寿命实时更新前 8 条候选。' },
+          { mod: 'hetero', title: '轮内掩码确定性选路', pill: 'argmax 合法动作',
+            contract: 'build_hetero_graph() + preview_action() → 取最高概率合法动作',
+            formulas: ['式(29)–(32)'], funcs: ['LoadedPolicy.step()', 'sample_round(..., deterministic=True)'],
+            detail: '按评估排列种子逐流刷新临时快照与双通路消息，仅在可行掩码内选取最高概率动作，硬保 0 违例。' },
+          { mod: 'env', title: '提交执行并累计观测窗指标', pill: '成本 / 利用率',
+            contract: 'env.step(actions, order=order) → 累计成本率与流秒',
+            formulas: ['式(19)', '第 VI-C 节'], funcs: ['RoutingEnv.step()'],
+            detail: '严格记录等待流秒、中断流秒、传播与 OEO 处理时延、完成率及链路利用率。' }
+        ]
+      },
+      {
+        num: '阶段 3', name: '导出可追溯评估日志', loop: false,
+        desc: '保存与基线完全同口径的评估产物，支持与 2D/3D 可视化工具联动回放',
+        steps: [
+          { mod: 'output', title: '写入 steps.jsonl 与 summary.json', pill: '评估报表',
+            contract: '每步轨迹 + env.summary() → outputs/v12_rl_eval/',
+            formulas: ['第 VI-C 节'], funcs: ['_write_json()'],
+            detail: '输出 config.json、nodes.csv、traffic_pairs.csv、steps.jsonl 与 summary.json，可直接送入 compare 统计或三维回放。' }
+        ]
+      }
+    ]
+  },
+
+  simulate: {
+    cmd: 'python -m leo_routing compare --config configs/baselines.json --steps 20 --seeds 7 11 --output outputs/baseline_compare',
+    stages: [
+      {
+        num: '阶段 1', name: '加载基线配置与策略注册表', loop: false,
+        desc: '不导入 PyTorch，纯 Python 标准库极速启动单策略仿真或多种子批量对比',
+        steps: [
+          { mod: 'cli', title: '解析 simulate / compare 命令', pill: '无 PyTorch 依赖',
+            contract: 'configs/baselines.json → 策略列表 + 配对随机种子',
+            formulas: ['第 VI-B 节'], funcs: ['cli.main()', '_read_config()'],
+            detail: '纯基线模式跳过 PyTorch 导入，秒级校验六种主基线参数与配对种子。' },
+          { mod: 'experiments', title: '启动配对比较调度', pill: '策略 × 种子矩阵',
+            contract: 'run_comparison() 为每对 (policy, seed) 创建独立 RoutingEnv',
+            formulas: ['第 VI-A 节'], funcs: ['run_comparison()'],
+            detail: '确保同一随机种子下的所有对比策略面对完全一致的外生星座几何与业务到达轨迹。' }
+        ]
+      },
+      {
+        num: '阶段 2', name: '基线求路与环境仲裁循环', loop: true, loopText: '↻ 仿真步循环 (每策略 × 每种子)',
+        desc: '各基线基于各自可见范围提出动作请求，由统一物理环境仲裁执行并计费',
+        steps: [
+          { mod: 'baselines', title: '基线策略生成联合提案', pill: 'B1/B4/B7/B10 等',
+            contract: 'Snapshot → shortest / geometry_aware / centralized_greedy 提案',
+            formulas: ['第 VI-B 节'], funcs: ['make_policy()', 'select()'],
+            detail: 'shortest 走瞬时最短传播；geometry_aware 利用 PAT 与寿命安全余量主动 MBB；centralized_greedy 按顺位虚拟预留资源。' },
+          { mod: 'candidates', title: '共享混合 max–sum 搜索内核', pill: 'BTRDR / 混合代价',
+            contract: '可见图边代价 → _ranked_routes() 返回最优物理路径',
+            formulas: ['式(11)'], funcs: ['_ranked_routes()', 'btrdr_candidate_snapshot()'],
+            detail: 'PAT 感知类基线与 B7 同池基线均通过同一混合 max–sum 搜索引擎求路，保证跨策略公平对比。' },
+          { mod: 'env', title: '环境物理仲裁与到达指纹记录', pill: '指纹一致性校验',
+            contract: 'env.step(actions) → 推进物理事件并记录到达任务摘要',
+            formulas: ['式(15)', '式(19)'], funcs: ['RoutingEnv.step()', '_remember_arrivals()'],
+            detail: '相同种子下任意两种策略观测到的外生到达指纹必须 100% 吻合，否则 comparison.json 直接标红报错。' }
+        ]
+      },
+      {
+        num: '阶段 3', name: '跨种子聚合与对比产物导出', loop: false,
+        desc: '按有效样本数计算跨种子均值与标准差，导出学术图表与可视化回放所需表格',
+        steps: [
+          { mod: 'experiments', title: '聚合各策略分项成本与指标', pill: '均值 ± 标准差',
+            contract: 'per-run summary → _aggregate() 计算有效样本统计量',
+            formulas: ['第 VI-C 节'], funcs: ['_aggregate()'],
+            detail: '将总成本拆分为 waiting / interruption / latency 等七项，无完成样本时保留 null 而非误记零秒。' },
+          { mod: 'output', title: '导出 CSV 汇总与对比清单', pill: 'runs.csv / aggregate.csv',
+            contract: '输出 runs.csv, aggregate.csv, comparison.json 与逐运行日志',
+            formulas: ['表 II E1'], funcs: ['_write_csv()', '_write_json()'],
+            detail: '产物可直接用于论文制表绘图，或导入 external/Satellate-2D-visualization 进行二维/三维地球动态回放。' }
+        ]
+      }
+    ]
+  }
+};
+
+// 全局状态与 DOM 快捷句柄
+let currentMode = 'train_r3';
+let currentView = 'flow';
+let stepIndex = 0;
+let timer = null;
+let selectedArchMod = 'hetero';
+let hoveredArchMod = null;
+const $ = id => document.getElementById(id);
+
+function flatSteps(modeKey) {
+  return WORKFLOWS[modeKey].stages.flatMap((st, stIdx) =>
+    st.steps.map((s, localIdx) => ({ ...s, stageNum: st.num, stageName: st.name, stageIdx: stIdx, localIdx }))
+  );
+}
+
+// 渲染视图 1：阶段流水线卡片
+function renderFlowBoard() {
+  const board = $('stageBoard');
+  board.replaceChildren();
+  const stages = WORKFLOWS[currentMode].stages;
+  let globalCounter = 0;
+
+  stages.forEach(st => {
+    const lane = document.createElement('section');
+    lane.className = 'stage-lane' + (st.loop ? ' is-loop' : '');
+
+    const head = document.createElement('div');
+    head.className = 'stage-head';
+    const titleGroup = document.createElement('div');
+    titleGroup.className = 'stage-title-group';
+
+    const numBadge = document.createElement('span');
+    numBadge.className = 'stage-num';
+    numBadge.textContent = st.num;
+    titleGroup.append(numBadge);
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'stage-name';
+    nameEl.textContent = st.name;
+    titleGroup.append(nameEl);
+
+    if (st.loop) {
+      const loopBadge = document.createElement('span');
+      loopBadge.className = 'loop-badge';
+      loopBadge.textContent = st.loopText || '↻ 循环阶段';
+      titleGroup.append(loopBadge);
+    }
+
+    const descEl = document.createElement('span');
+    descEl.className = 'stage-desc';
+    descEl.textContent = st.desc;
+    head.append(titleGroup, descEl);
+
+    const row = document.createElement('div');
+    row.className = 'step-row';
+
+    st.steps.forEach((step, idx) => {
+      const myIdx = globalCounter++;
+      const mod = MODULES[step.mod];
+      const layer = LAYERS[mod.layer];
+
+      const card = document.createElement('button');
+      card.type = 'button';
+      const stateCls = myIdx < stepIndex ? 'is-done' : (myIdx === stepIndex ? 'is-current' : 'is-upcoming');
+      card.className = `step-card ${layer.cardClass} ${stateCls}`;
+      card.onclick = () => { stopPlay(); stepIndex = myIdx; updateAll(); };
+
+      if (myIdx === stepIndex) {
+        const dot = document.createElement('span');
+        dot.className = 'pulse-dot';
+        card.append(dot);
+      }
+
+      const top = document.createElement('div');
+      top.className = 'step-top';
+      const idxSpan = document.createElement('span');
+      idxSpan.className = 'step-idx';
+      idxSpan.textContent = myIdx < stepIndex
+        ? `✓ ${String(myIdx + 1).padStart(2, '0')}`
+        : `STEP ${String(myIdx + 1).padStart(2, '0')}`;
+
+      const chip = document.createElement('span');
+      chip.className = `layer-chip ${layer.chipClass}`;
+      chip.textContent = layer.label;
+      top.append(idxSpan, chip);
+
+      const title = document.createElement('strong');
+      title.className = 'step-title';
+      title.textContent = step.title;
+
+      const file = document.createElement('span');
+      file.className = 'step-file';
+      file.textContent = mod.name;
+
+      card.append(top, title, file);
+      row.append(card);
+
+      // 步骤间内联箭头与数据契约胶囊
+      if (idx < st.steps.length - 1) {
+        const conn = document.createElement('div');
+        conn.className = 'step-connector' + (myIdx < stepIndex ? ' passed' : '');
+        const arrow = document.createElement('span');
+        arrow.className = 'arrow-glyph';
+        arrow.textContent = '→';
+        const pill = document.createElement('span');
+        pill.className = 'data-pill';
+        pill.textContent = step.pill;
+        pill.title = step.pill;
+        conn.append(arrow, pill);
+        row.append(conn);
+      }
+    });
+
+    lane.append(head, row);
+    board.append(lane);
+  });
+}
+
+// 渲染视图 2：五层全局架构图谱
+function buildArchBoard() {
+  const colsWrap = $('archColumns');
+  colsWrap.replaceChildren();
+  const order = ['entry', 'scenario', 'kernel', 'learning', 'baseline'];
+
+  order.forEach(layerKey => {
+    const col = document.createElement('div');
+    col.className = 'arch-col';
+    const layer = LAYERS[layerKey];
+    const head = document.createElement('div');
+    head.className = 'arch-col-head';
+    head.style.color = layer.color;
+    head.style.background = layer.bg;
+    head.textContent = layer.label;
+    col.append(head);
+
+    Object.entries(MODULES).forEach(([id, mod]) => {
+      if (mod.layer !== layerKey) return;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `arch-node ${layer.cardClass}`;
+      btn.id = 'arch-' + id;
+      const strong = document.createElement('strong');
+      strong.textContent = mod.name;
+      const span = document.createElement('span');
+      span.textContent = mod.sub;
+      btn.append(strong, span);
+      btn.onmouseenter = () => { hoveredArchMod = id; updateArchWires(); };
+      btn.onmouseleave = () => { hoveredArchMod = null; updateArchWires(); };
+      btn.onclick = () => { selectedArchMod = id; updateArchWires(); renderDetail(); };
+      col.append(btn);
+    });
+    colsWrap.append(col);
+  });
+}
+
+function updateArchWires() {
+  const focus = hoveredArchMod || selectedArchMod;
+  const upstream = new Set(ARCH_EDGES.filter(([, to]) => to === focus).map(([from]) => from));
+  const downstream = new Set(ARCH_EDGES.filter(([from]) => from === focus).map(([, to]) => to));
+
+  Object.keys(MODULES).forEach(id => {
+    const el = $('arch-' + id);
+    if (!el) return;
+    el.classList.toggle('selected', id === focus);
+    el.classList.toggle('is-upstream', upstream.has(id));
+    el.classList.toggle('is-downstream', downstream.has(id));
+    el.classList.toggle('dim', id !== focus && !upstream.has(id) && !downstream.has(id));
+  });
+
+  const group = $('archWireGroup');
+  group.replaceChildren();
+  const board = $('archBoard');
+  if (!board.classList.contains('active')) return;
+  const base = board.getBoundingClientRect();
+  const focusEl = $('arch-' + focus);
+  if (!focusEl) return;
+  const focusRect = focusEl.getBoundingClientRect();
+
+  function drawCurve(fromRect, toRect, cls, marker) {
+    const forward = toRect.left >= fromRect.left;
+    let x1, y1, x2, y2, d;
+    if (Math.abs(fromRect.left - toRect.left) > 20) {
+      x1 = (forward ? fromRect.right : fromRect.left) - base.left;
+      y1 = fromRect.top - base.top + fromRect.height / 2;
+      x2 = (forward ? toRect.left : toRect.right) - base.left;
+      y2 = toRect.top - base.top + toRect.height / 2;
+      const mid = (x1 + x2) / 2;
+      d = `M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}`;
+    } else {
+      x1 = fromRect.right - base.left;
+      y1 = fromRect.top - base.top + fromRect.height / 2;
+      x2 = toRect.right - base.left;
+      y2 = toRect.top - base.top + toRect.height / 2;
+      const offset = 36;
+      d = `M ${x1} ${y1} C ${x1 + offset} ${y1}, ${x2 + offset} ${y2}, ${x2} ${y2}`;
+    }
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('class', cls);
+    p.setAttribute('d', d);
+    p.setAttribute('marker-end', marker);
+    group.append(p);
+  }
+
+  upstream.forEach(upId => {
+    const el = $('arch-' + upId);
+    if (el) drawCurve(el.getBoundingClientRect(), focusRect, 'wire-up', 'url(#arrUp)');
+  });
+  downstream.forEach(downId => {
+    const el = $('arch-' + downId);
+    if (el) drawCurve(focusRect, el.getBoundingClientRect(), 'wire-down', 'url(#arrDown)');
+  });
+}
+
+// 右侧结构化详情面板
+function renderDetail() {
+  const card = $('detailCard');
+  card.replaceChildren();
+
+  if (currentView === 'flow') {
+    const steps = flatSteps(currentMode);
+    const step = steps[stepIndex];
+    const mod = MODULES[step.mod];
+    const layer = LAYERS[mod.layer];
+
+    const meta = document.createElement('div');
+    meta.className = 'detail-meta';
+    const stageTag = document.createElement('span');
+    stageTag.className = 'stage-num';
+    stageTag.textContent = `${step.stageNum} · ${step.stageName}`;
+    const chip = document.createElement('span');
+    chip.className = `layer-chip ${layer.chipClass}`;
+    chip.textContent = layer.label;
+    meta.append(stageTag, chip);
+
+    const h2 = document.createElement('h2');
+    h2.className = 'detail-title';
+    h2.textContent = `${stepIndex + 1}. ${step.title}`;
+
+    const contract = document.createElement('div');
+    contract.className = 'contract-box';
+    contract.textContent = `数据契约：${step.contract}`;
+
+    const desc = document.createElement('p');
+    desc.className = 'detail-desc';
+    desc.textContent = step.detail;
+
+    card.append(meta, h2, contract, desc);
+
+    if (step.formulas && step.formulas.length) {
+      const lbl = document.createElement('div');
+      lbl.className = 'section-label';
+      lbl.textContent = '关联论文公式 / 章节';
+      const row = document.createElement('div');
+      row.className = 'pill-row';
+      step.formulas.forEach(f => {
+        const sp = document.createElement('span');
+        sp.className = 'formula-pill';
+        sp.textContent = f;
+        row.append(sp);
+      });
+      card.append(lbl, row);
+    }
+
+    const fnLbl = document.createElement('div');
+    fnLbl.className = 'section-label';
+    fnLbl.textContent = '核心函数与源码文件';
+    const fnRow = document.createElement('div');
+    fnRow.className = 'pill-row';
+    (step.funcs || mod.funcs).forEach(fn => {
+      const sp = document.createElement('span');
+      sp.className = 'fn-pill';
+      sp.textContent = fn;
+      fnRow.append(sp);
+    });
+    const fileLinkWrap = document.createElement('div');
+    fileLinkWrap.style.marginTop = '8px';
+    const a = document.createElement('a');
+    a.className = 'file-link-btn';
+    a.href = '../' + mod.path;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = `${mod.path} ↗`;
+    fileLinkWrap.append(a);
+    card.append(fnLbl, fnRow, fileLinkWrap);
+
+    if (mod.subdocs && mod.subdocs.length) {
+      const subLbl = document.createElement('div');
+      subLbl.className = 'section-label';
+      subLbl.textContent = '配套知识笔记（docs/subdocs）';
+      const subRow = document.createElement('div');
+      subRow.className = 'pill-row';
+      mod.subdocs.forEach(([title, docFile]) => {
+        const link = document.createElement('a');
+        link.className = 'subdoc-pill';
+        link.href = 'subdocs/' + docFile;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = title + ' ↗';
+        subRow.append(link);
+      });
+      card.append(subLbl, subRow);
+    }
+  } else {
+    const mod = MODULES[selectedArchMod];
+    const layer = LAYERS[mod.layer];
+
+    const meta = document.createElement('div');
+    meta.className = 'detail-meta';
+    const chip = document.createElement('span');
+    chip.className = `layer-chip ${layer.chipClass}`;
+    chip.textContent = layer.label;
+    meta.append(chip);
+
+    const h2 = document.createElement('h2');
+    h2.className = 'detail-title';
+    h2.textContent = `${mod.name} · ${mod.sub}`;
+
+    const desc = document.createElement('p');
+    desc.className = 'detail-desc';
+    desc.textContent = mod.desc;
+
+    card.append(meta, h2, desc);
+
+    const fileLinkWrap = document.createElement('div');
+    const a = document.createElement('a');
+    a.className = 'file-link-btn';
+    a.href = '../' + mod.path;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = `${mod.path} ↗`;
+    fileLinkWrap.append(a);
+    card.append(fileLinkWrap);
+
+    const fnLbl = document.createElement('div');
+    fnLbl.className = 'section-label';
+    fnLbl.textContent = '核心类与函数';
+    const fnRow = document.createElement('div');
+    fnRow.className = 'pill-row';
+    mod.funcs.forEach(fn => {
+      const sp = document.createElement('span');
+      sp.className = 'fn-pill';
+      sp.textContent = fn;
+      fnRow.append(sp);
+    });
+    card.append(fnLbl, fnRow);
+
+    const upstream = ARCH_EDGES.filter(([, to]) => to === selectedArchMod).map(([from]) => from);
+    const downstream = ARCH_EDGES.filter(([from]) => from === selectedArchMod).map(([, to]) => to);
+
+    if (upstream.length) {
+      const upLbl = document.createElement('div');
+      upLbl.className = 'section-label';
+      upLbl.textContent = '上游依赖输入';
+      const upRow = document.createElement('div');
+      upRow.className = 'pill-row';
+      upstream.forEach(id => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'dep-btn';
+        b.textContent = MODULES[id].name;
+        b.onclick = () => { selectedArchMod = id; updateArchWires(); renderDetail(); };
+        upRow.append(b);
+      });
+      card.append(upLbl, upRow);
+    }
+
+    if (downstream.length) {
+      const downLbl = document.createElement('div');
+      downLbl.className = 'section-label';
+      downLbl.textContent = '下游调用去向';
+      const downRow = document.createElement('div');
+      downRow.className = 'pill-row';
+      downstream.forEach(id => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'dep-btn';
+        b.textContent = MODULES[id].name;
+        b.onclick = () => { selectedArchMod = id; updateArchWires(); renderDetail(); };
+        downRow.append(b);
+      });
+      card.append(downLbl, downRow);
+    }
+
+    if (mod.subdocs && mod.subdocs.length) {
+      const subLbl = document.createElement('div');
+      subLbl.className = 'section-label';
+      subLbl.textContent = '配套知识笔记（docs/subdocs）';
+      const subRow = document.createElement('div');
+      subRow.className = 'pill-row';
+      mod.subdocs.forEach(([title, docFile]) => {
+        const link = document.createElement('a');
+        link.className = 'subdoc-pill';
+        link.href = 'subdocs/' + docFile;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = title + ' ↗';
+        subRow.append(link);
+      });
+      card.append(subLbl, subRow);
+    }
+  }
+}
+
+function updateAll() {
+  const steps = flatSteps(currentMode);
+  stepIndex = Math.max(0, Math.min(steps.length - 1, stepIndex));
+  $('cmdText').textContent = WORKFLOWS[currentMode].cmd;
+  $('progress').max = steps.length - 1;
+  $('progress').value = stepIndex;
+  $('counter').textContent = `${stepIndex + 1} / ${steps.length}`;
+  $('prevBtn').disabled = stepIndex === 0;
+  $('nextBtn').disabled = stepIndex === steps.length - 1;
+
+  if (currentView === 'flow') {
+    renderFlowBoard();
+  } else {
+    requestAnimationFrame(updateArchWires);
+  }
+  renderDetail();
+}
+
+function stopPlay() {
+  clearInterval(timer);
+  timer = null;
+  const total = flatSteps(currentMode).length;
+  $('playBtn').textContent = stepIndex === total - 1 ? '重新播放' : '播放流程';
+}
+
+function togglePlay() {
+  if (timer) { stopPlay(); return; }
+  if (currentView !== 'flow') setView('flow');
+  const total = flatSteps(currentMode).length;
+  if (stepIndex === total - 1) stepIndex = 0;
+  $('playBtn').textContent = '暂停';
+  updateAll();
+  timer = setInterval(() => {
+    const len = flatSteps(currentMode).length;
+    if (stepIndex < len - 1) {
+      stepIndex++;
+      updateAll();
+    }
+    if (stepIndex === len - 1) stopPlay();
+  }, Number($('speed').value));
+}
+
+function setMode(modeKey) {
+  stopPlay();
+  currentMode = modeKey;
+  stepIndex = 0;
+  document.querySelectorAll('#modeTabs button').forEach(b =>
+    b.setAttribute('aria-selected', String(b.dataset.mode === currentMode))
+  );
+  updateAll();
+}
+
+function setView(viewKey) {
+  if (viewKey === 'arch') stopPlay();
+  currentView = viewKey;
+  document.querySelectorAll('#viewTabs button').forEach(b =>
+    b.setAttribute('aria-selected', String(b.dataset.view === currentView))
+  );
+  $('stageBoard').classList.toggle('hidden', currentView !== 'flow');
+  $('archBoard').classList.toggle('active', currentView === 'arch');
+  $('flowControls').style.display = currentView === 'flow' ? 'flex' : 'none';
+  updateAll();
+}
+
+function copyCommand() {
+  const text = $('cmdText').textContent;
+  const markDone = () => {
+    $('copyBtn').textContent = '已复制';
+    setTimeout(() => { $('copyBtn').textContent = '复制命令'; }, 1400);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(markDone).catch(() => fallbackCopy(text, markDone));
+  } else {
+    fallbackCopy(text, markDone);
+  }
+}
+
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.append(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch (_) {}
+  ta.remove();
+  done();
+}
+
+// 事件绑定
+$('themeBtn').onclick = () => {
+  const html = document.documentElement;
+  const next = html.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+  html.setAttribute('data-theme', next);
+  $('themeBtn').textContent = next === 'light' ? '深色模式' : '浅色模式';
+};
+$('copyBtn').onclick = copyCommand;
+$('playBtn').onclick = togglePlay;
+$('prevBtn').onclick = () => { stopPlay(); stepIndex = Math.max(0, stepIndex - 1); updateAll(); };
+$('nextBtn').onclick = () => { stopPlay(); stepIndex = Math.min(flatSteps(currentMode).length - 1, stepIndex + 1); updateAll(); };
+$('progress').oninput = () => { stopPlay(); stepIndex = Number($('progress').value); updateAll(); };
+$('speed').onchange = () => { if (timer) { stopPlay(); togglePlay(); } };
+
+document.querySelectorAll('#modeTabs button').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+document.querySelectorAll('#viewTabs button').forEach(b => b.onclick = () => setView(b.dataset.view));
+window.addEventListener('resize', () => { if (currentView === 'arch') updateArchWires(); });
+window.addEventListener('keydown', e => {
+  if (currentView !== 'flow' || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.key === 'ArrowRight') { stopPlay(); stepIndex = Math.min(flatSteps(currentMode).length - 1, stepIndex + 1); updateAll(); }
+  else if (e.key === 'ArrowLeft') { stopPlay(); stepIndex = Math.max(0, stepIndex - 1); updateAll(); }
+  else if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+});
+
+buildArchBoard();
+setMode('train_r3');
 </script>
 </body>
 </html>
