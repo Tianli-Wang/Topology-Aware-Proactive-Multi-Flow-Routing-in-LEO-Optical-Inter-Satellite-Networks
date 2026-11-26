@@ -1,0 +1,62 @@
+{
+  "scenario": {
+    "kind": "small_constellation",
+    "constellation": {
+      "planes": 6,
+      "satellites_per_plane": 12,
+      "altitude_km": 550.0,
+      "inclination_deg": 53.0,
+      "phase_factor": 1,
+      "max_isl_distance_km": 4500.0,
+      "use_j2": true,
+      "atmosphere_margin_km": 50.0
+    },
+    "geometry_step_seconds": 1.0,
+    "min_elevation_deg": 0.0,
+    "max_gsl_distance_km": 4500.0,
+    "ground_terminals": 1,
+    "gsl_pat_duration": 2.0,
+    "data_range_bits": [4000000.0, 12000000.0],
+    "rate_bps": 1000000.0
+  },
+  "environment": {
+    "delta_t": 1.0,
+    "pat_duration": 2.0,
+    "lookahead": 30.0,
+    "max_paths": 8,
+    "max_hops": 18,
+    "switch_protocol": "make_before_break",
+    "allow_rejection": false,
+    "event_driven": true,
+    "channel_slots": 4,
+    "relay_processing_s": 0.005,
+    "pat_mode": "fou",
+    "weights": {
+      "waiting": 1.0,
+      "interruption": 2.0,
+      "latency": 0.1,
+      "rejection": 0.0,
+      "switch": 0.0,
+      "pat_start": 0.0,
+      "invalid": 0.0
+    }
+  },
+  "training": {
+    "arch": "r3_hetero",
+    "order_mode": "random",
+    "order_seed": 17,
+    "discount_rate": 0.01,
+    "btrdr_candidates": true,
+    "rollout_steps": 16,
+    "updates": 4,
+    "epochs": 2,
+    "hidden_dim": 64,
+    "learning_rate": 0.0003,
+    "gae_lambda": 0.95,
+    "clip_epsilon": 0.2,
+    "clip_mode": "per_flow",
+    "normalize_advantage": true,
+    "use_lookahead": true,
+    "device": "cpu"
+  }
+}

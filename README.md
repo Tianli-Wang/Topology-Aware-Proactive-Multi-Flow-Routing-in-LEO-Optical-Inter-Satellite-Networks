@@ -1,8 +1,19 @@
 # 拓扑感知的主动多流路由研究框架
 
-这是新论文的第一版可运行研究原型，提供“可预测几何 → 随机到达 → 联合路由请求 → 终端/PAT 执行 → 数据交付 → 成本与统计 → 平均奖励图策略更新”的完整闭环。用于逐步落实模型和检查实现，不代表论文方法已经定型或实验结果已经验证。
+这是新论文的可运行研究框架，已对齐 [v12 研究大纲](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md) 完成连续时间 RL 训练环境与双通路异构图策略配置，提供“可预测几何（含可选 $J_2$ 摄动与大气余量）→ 随机到达 → BTRDR Top-8 候选 → FOU–PAT/终端/容量事件推进 → 双通路异构图 GNN–MAPPO 逐流选路 → 连续物理时间 GAE 与 PPO 更新”的完整闭环。
 
-**当前工作阶段先完善非学习基线。** 六种方案的文献依据、适配范围、公式与参数见 [docs/baselines.md](docs/baselines.md)，统一实验配置为 `configs/baselines.json`。现有学习原型保留，本轮不开展MAPPO训练实验。
+- **Gate 2 两流验收训练（$\delta=2\text{ s}, q=6\text{ s}, d=5\text{ s}$）**：
+  ```powershell
+  python -m leo_routing train --config configs/v12_gate2_two_flow.json --updates 4 --rollout-steps 16 --seed 7 --output outputs/v12_gate2_train
+  python -m leo_routing evaluate --checkpoint outputs/v12_gate2_train/checkpoint.pt --steps 20 --seed 7 --output outputs/v12_gate2_eval
+  ```
+- **72 星 + FOU–PAT + $J_2$ 双通路异构图 R3 训练与评估**：
+  ```powershell
+  python -m leo_routing train --config configs/v12_rl_small.json --updates 4 --rollout-steps 16 --seed 7 --output outputs/v12_rl_train
+  python -m leo_routing evaluate --checkpoint outputs/v12_rl_train/checkpoint.pt --steps 20 --seed 7 --output outputs/v12_rl_eval
+  ```
+
+非学习基线六种方案的文献依据、适配范围、公式与参数见 [docs/baselines.md](docs/baselines.md)，统一实验配置为 `configs/baselines.json`。现有学习原型已升级支持 `--arch {r3_hetero,r2_attention,legacy_homo}`、`--clip-mode {per_flow,joint}`、`--ablate-share`、`--ablate-port` 与 `--no-lookahead`。
 
 已新增 `hybrid_pool`：传播/PAT/有效寿命三类动态候选、节点与端口两级去重、虚拟资源预留及按需补路，使用固定PAT代理分数选择。设计与诊断见 [docs/candidate_pool.md](docs/candidate_pool.md)，配置为 `configs/hybrid_pool.json`。
 
@@ -54,6 +65,12 @@ python -m leo_routing evaluate --help
 
 当前场景为72星与十对城市，配置保存在 `configs/small_constellation.json`。使用相同随机种子可以重现实验输入；不同策略的对比应使用独立但同种子的环境。
 
+### v9 环境验收
+
+运行 `python -m pytest -q tests/test_environment_v9.py`，可复核并行建链、异向转向、共享槽位、同刻事件和 PAT 失败。环境配置设 `event_driven: true` 时，`delta_t` 表示全局心跳周期，`channel_slots` 缺省为每条边 4 槽。可用 `relay_processing_s: 0.005` 加入逐跳中继处理时延。按 v9 主实验计费时，将 `weights` 中的 `switch`、`pat_start`、`invalid`、`rejection` 置零，并设置 `allow_rejection: false`。
+
+事件模式的 `step` 返回实际持时 `duration_s` 和边界原因 `decision_triggers`。按共同物理时域比较时，从 Python 调用 `step(actions, until=观测终点)`，达到终点后结束，并比较 `summary()["cost_per_physical_second"]`。命令行的 `--steps` 仍表示决策次数，事件模式下相同步数可能对应不同物理时长。
+
 `shortest` 基线现在按完整当前几何图求总距离最短路，等价于传播时延最短；不受 Actor 的前 J 条候选截断。正在建立的目标持续保留，已服务流每步重算，等长时保持旧路。求解检查路径内部终端可行性，跨流占用仍由环境仲裁。此前的“保持路径、否则最少跳”策略保留为 `--policy keep_shortest_hops`。`proactive` 是简单几何寿命启发式。上述策略均不读取未来实际业务到达。
 
 | 主基线命令名 | 决策依据 | 对照目的 |
@@ -96,21 +113,24 @@ python -m leo_routing build-constellation --output outputs/constellation_small
 | 文件或目录 | 职责 |
 | --- | --- |
 | `src/leo_routing/core/models.py` | 终端对物理边、链路三态、任务、原始动作与独立状态快照 |
-| `src/leo_routing/core/config.py` | 决策间隔、PAT、切换协议、候选规模和成本权重 |
+| `src/leo_routing/core/config.py` | 决策间隔、PAT 模式（deterministic/fou）、切换协议、候选规模和成本权重 |
+| `src/leo_routing/core/pat.py` | 式(6)各向同性 FOU–PAT 统计模型、冻结描述符与因果条件后验估计 |
+| `src/leo_routing/core/candidates.py` | core 层统一 BTRDR Top-8 候选路径生成与路径窗口就绪特征（式(13)–(14)） |
 | `src/leo_routing/scenario/geometry.py` | 可替换的几何接口与确定性接触计划 |
-| `src/leo_routing/scenario/constellation.py` | 理想圆轨道位置与独立几何导出 |
-| `src/leo_routing/scenario/ground_access.py` | 城市端点、ECEF、GSL仰角/距离、ISL遮挡与采样几何 |
+| `src/leo_routing/scenario/constellation.py` | 解析 Walker 轨道（可选 $J_2$ 摄动与大气层安全余量）与几何导出 |
+| `src/leo_routing/scenario/ground_access.py` | 城市端点、ECEF、GSL仰角/距离、视线角速度 $\omega_e$ 与采样几何 |
+| `src/leo_routing/scenario/two_flow.py` | 论文第 I-B 节与 E0/E5a 两流异向争用/同边共享 Gate 2 验收场景 |
 | `src/leo_routing/scenario/traffic.py` | Poisson 到达与可复现的脚本业务输入 |
 | `src/leo_routing/core/routing.py` | 候选路径生成及显式终端绑定 |
 | `src/leo_routing/core/shortest_path.py` | 完整可见物理图上的传播最短路及距离候选 |
 | `src/leo_routing/baseline/baseline_search.py` | 完整图PAT混合max–sum路径搜索与路径分数 |
 | `src/leo_routing/baseline/candidate_pool.py` | 三类动态候选、路线/端口去重与多样性补充 |
 | `src/leo_routing/baseline/hybrid_policy.py` | 池上联合选择、虚拟资源预留和按需补路 |
-| `src/leo_routing/core/environment.py` | 原子仲裁、物理事件推进、数据交付、七项成本与统计 |
+| `src/leo_routing/core/environment.py` | 原子仲裁、物理事件推进、数据交付、利用率积分、七项成本与统计 |
 | `src/leo_routing/baseline/baselines.py` | 可解释的启发式参照策略 |
 | `src/leo_routing/experiment/experiments.py` | 配对种子批量对照、到达指纹校验、成本分解及CSV聚合 |
 | `src/leo_routing/scenario/scenario.py` | 组装星座、地面节点和业务参数 |
-| `src/leo_routing/learning/` | 关系图编码、共享 Actor、集中 Critic、连续 rollout 与平均奖励 PPO |
+| `src/leo_routing/learning/` | 四层异构图构建、R3 双通路 / R2 注意力模型、连续时间 GAE 与 MAPPO 训练器 |
 | `src/leo_routing/cli.py` | 仿真、训练和结果保存入口 |
 | `tests/` | 可手算的物理事件测试与学习更新测试 |
 | `outputs/` | 本地运行结果；不作为源代码或已确认论文结论 |

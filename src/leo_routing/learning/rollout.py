@@ -19,6 +19,40 @@ class Rollout:
     values: list[float] = field(default_factory=list)
     rewards: list[float] = field(default_factory=list)
     bootstrap_value: float = 0.0
+    durations: list[float] = field(default_factory=list)
+    flow_samples: list[list] = field(default_factory=list)
+    round_decode_ms: list[float] = field(default_factory=list)
+
+
+def continuous_time_gae(
+    rewards: torch.Tensor,
+    values: torch.Tensor,
+    durations: torch.Tensor,
+    bootstrap_value: float | torch.Tensor,
+    discount_rate: float,
+    gae_lambda: float = 0.95,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """按式(34)–(35)计算连续物理时间 TD 残差与广义优势估计（GAE）。
+
+    相邻事件间隔 Δt_n 异步变化时，使用物理时间连续折现因子 exp(-β Δt_n)，
+    保证在轨迹中插入纯观察心跳不会改变优化目标（步频时间一致性）。
+    返回的 targets = values + advantages 为未标准化物理回报拟合目标。
+    """
+    if rewards.ndim != 1 or rewards.shape != values.shape or rewards.shape != durations.shape or not rewards.numel():
+        raise ValueError("rewards、values 与 durations 必须是同形且非空的一维张量")
+    if not 0.0 <= gae_lambda <= 1.0:
+        raise ValueError("gae_lambda 必须在 [0,1] 内")
+    if discount_rate <= 0.0:
+        raise ValueError("discount_rate 必须为正数")
+    discounts = torch.exp(-discount_rate * durations.clamp_min(0.0))
+    next_values = torch.cat((values[1:], values.new_tensor([float(bootstrap_value)])))
+    deltas = rewards + discounts * next_values - values
+    advantages = torch.zeros_like(deltas)
+    trace = values.new_zeros(())
+    for index in reversed(range(len(deltas))):
+        trace = deltas[index] + discounts[index] * gae_lambda * trace
+        advantages[index] = trace
+    return advantages, values + advantages
 
 
 def average_reward_gae(

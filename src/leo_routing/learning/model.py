@@ -31,23 +31,36 @@ class GraphActorCritic(nn.Module):
     图编码器，避免 Critic 更新直接修改 Actor 的共享表示。
     """
 
-    def __init__(self, hidden_dim: int = 32, message_steps: int = 2):
+    def __init__(self, hidden_dim: int = 32, message_steps: int = 2, *, typed_critic: bool = False):
         super().__init__()
         if hidden_dim < 1 or message_steps < 0:
             raise ValueError("hidden_dim 必须为正，message_steps 必须非负")
         self.hidden_dim = hidden_dim
         self.message_steps = message_steps
+        self.typed_critic = typed_critic
         self.actor_encoder = GraphEncoder(hidden_dim, message_steps)
         self.critic_encoder = GraphEncoder(hidden_dim, message_steps)
         self.actor_head = nn.Sequential(nn.Linear(2 * hidden_dim, hidden_dim),
                                         nn.Tanh(), nn.Linear(hidden_dim, 1))
-        self.critic_head = nn.Sequential(nn.Linear(2 * hidden_dim, hidden_dim),
+        critic_width = 3 * hidden_dim + 3 if typed_critic else 2 * hidden_dim
+        self.critic_head = nn.Sequential(nn.Linear(critic_width, hidden_dim),
                                          nn.Tanh(), nn.Linear(hidden_dim, 1))
 
     def value(self, graph: GraphInput) -> torch.Tensor:
-        """输出未折扣、可相差任意常数的全网差分价值估计。"""
+        """用独立编码器评价轮首全网状态，兼容旧版差分价值权重。"""
         encoded = self.critic_encoder(graph)
-        pooled = torch.cat([encoded[0], encoded.mean(dim=0)])
+        if self.typed_critic:
+            flows = encoded[list(graph.flow_nodes)]
+            features = graph.features.to(encoded.device)
+            links = encoded[features[:, 3].bool()]
+            # 对空集合用零均值，同时保留全局节点提供的相位。
+            counts = encoded.new_tensor(graph.flow_counts)
+            pooled = torch.cat((encoded[0],
+                                flows.sum(dim=0) / max(1, len(flows)),
+                                links.sum(dim=0) / max(1, len(links)),
+                                counts.log1p()))
+        else:
+            pooled = torch.cat([encoded[0], encoded.mean(dim=0)])
         return self.critic_head(pooled).squeeze(-1)
 
     def distributions(self, graph: GraphInput) -> list[Categorical]:
@@ -59,6 +72,14 @@ class GraphActorCritic(nn.Module):
             logits = self.actor_head(torch.cat([flow_encoding, option_encoding], dim=1))
             distributions.append(Categorical(logits=logits.squeeze(-1)))
         return distributions
+
+    def masked_distribution(self, graph: GraphInput, flow_index: int, mask: torch.Tensor) -> Categorical:
+        """只对当前流的物理可行动作归一化；图仍保留其他流的候选上下文。"""
+        encoded = self.actor_encoder(graph)
+        options = encoded[list(graph.action_nodes[flow_index])]
+        flow = encoded[graph.flow_nodes[flow_index]].expand(len(options), -1)
+        logits = self.actor_head(torch.cat([flow, options], dim=1)).squeeze(-1)
+        return Categorical(logits=logits.masked_fill(~mask.to(logits.device), -torch.inf))
 
     def act(self, graph: GraphInput, deterministic: bool = False) -> PolicyDecision:
         """在一个同步快照上完成所有流的原始动作采样。"""
@@ -113,3 +134,27 @@ class GraphEncoder(nn.Module):
             aggregate = aggregate / degrees.clamp_min(1.0)
             hidden = hidden + torch.tanh(update_layer(torch.cat([hidden, aggregate], dim=1)))
         return hidden
+
+
+def build_actor_critic(
+    arch: str = "legacy_homo",
+    hidden_dim: int = 32,
+    message_steps: int = 2,
+    *,
+    typed_critic: bool = False,
+    ablate_share: bool = False,
+    ablate_port: bool = False,
+) -> nn.Module:
+    """统一模型工厂：按架构名创建 legacy 同构图、R3 双通路异构图或 R2 注意力图模型。"""
+    if arch == "legacy_homo":
+        return GraphActorCritic(hidden_dim, message_steps, typed_critic=typed_critic)
+    if arch in ("r3_hetero", "r2_attention"):
+        from .hetero_model import HeteroFlowActorCritic
+
+        return HeteroFlowActorCritic(
+            hidden_dim=hidden_dim,
+            arch=arch,
+            ablate_share=ablate_share,
+            ablate_port=ablate_port,
+        )
+    raise ValueError(f"未知模型架构：{arch}")

@@ -17,6 +17,7 @@ import sys
 from leo_routing.core.config import CostWeights, EnvConfig
 from leo_routing.core.environment import RoutingEnv
 from leo_routing.scenario.scenario import make_small_constellation
+from leo_routing.scenario.two_flow import make_two_flow_contention_scenario
 from leo_routing.baseline.baselines import BASELINE_NAMES, POLICY_REGISTRY, make_policy
 
 
@@ -26,6 +27,7 @@ def _positive_int(value: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError("必须是正整数")
     return number
+
 
 
 def _read_config(path: Path | None) -> dict:
@@ -43,17 +45,21 @@ def _read_config(path: Path | None) -> dict:
 
 
 def _make_environment(seed: int, raw: dict) -> RoutingEnv:
-    """构造小星座场景；替换真实星历时保持 RoutingEnv 接口即可。"""
+    """构造星座或两流验收场景；替换真实星历时保持 RoutingEnv 接口即可。"""
     scenario = raw.get('scenario', {'kind': 'small_constellation'})
     if not isinstance(scenario, dict):
         raise ValueError('scenario 必须为 JSON 对象')
-    if scenario.get('kind', 'small_constellation') != 'small_constellation':
-        raise ValueError('未知场景类型：当前仅支持 small_constellation')
-    default, geometry, traffic, scenario = make_small_constellation(seed, scenario)
+    kind = scenario.get('kind', 'small_constellation')
+    if kind == 'small_constellation':
+        default, geometry, traffic, resolved_scenario = make_small_constellation(seed, scenario)
+    elif kind == 'two_flow':
+        default, geometry, traffic, resolved_scenario = make_two_flow_contention_scenario(seed, scenario)
+    else:
+        raise ValueError('未知场景类型：当前支持 small_constellation 与 two_flow')
     config = {**asdict(default), **raw.get("environment", {})}
     config["weights"] = CostWeights(**config["weights"])
     env = RoutingEnv(EnvConfig(**config), geometry, traffic)
-    env.scenario_config = scenario
+    env.scenario_config = resolved_scenario
     return env
 
 
@@ -85,6 +91,7 @@ def _write_json(path: Path, value: dict) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="低轨光学网络主动多流路由研究框架（默认72星与十对城市）")
     commands = parser.add_subparsers(dest="command", required=True)
+    # 可视化只读取已完成的实验日志，不重跑随机业务，也不修改原实验文件。
     build = commands.add_parser("build-constellation", help="导出小星座的轨道位置与几何可见边")
     build.add_argument("--config", type=Path, default=Path("configs/constellation_small.json"))
     build.add_argument("--output", type=Path, default=None)
@@ -97,8 +104,8 @@ def main(argv: list[str] | None = None) -> None:
         else:
             command.add_argument("--seed", type=int, default=7, help="输入业务及策略的随机种子")
         command.add_argument("--config", type=Path, help="JSON 配置；命令行选项优先")
-        command.add_argument('--scenario', choices=('small_constellation',), default=None,
-                             help='72星地面接入场景（星座参数可通过配置调整）')
+        command.add_argument('--scenario', choices=('small_constellation', 'two_flow'), default=None,
+                             help='72星地面接入场景或两流 Gate 2 验收场景')
         command.add_argument("--output", type=Path, help="输出目录；默认 outputs/命令_时间戳")
         if name in ("simulate", "evaluate", 'compare'):
             command.add_argument("--steps", type=_positive_int, default=20 if name == 'compare' else 200)
@@ -108,9 +115,18 @@ def main(argv: list[str] | None = None) -> None:
                 command.add_argument('--policies', nargs='+', choices=BASELINE_NAMES + ('hybrid_pool',), default=list(BASELINE_NAMES))
             else:
                 command.add_argument("--checkpoint", type=Path, required=True)
+                command.add_argument("--order-seed", type=int, default=None)
         else:
             command.add_argument("--updates", type=_positive_int, default=None)
             command.add_argument("--rollout-steps", type=_positive_int, default=None)
+            command.add_argument("--order-mode", choices=("legacy", "random", "arrival", "reverse"))
+            command.add_argument("--order-seed", type=int, default=None)
+            command.add_argument("--arch", choices=("r3_hetero", "r2_attention", "legacy_homo"), default=None)
+            command.add_argument("--clip-mode", choices=("per_flow", "joint"), default=None)
+            command.add_argument("--ablate-share", action="store_true", help="消融同边共享消息 m^share")
+            command.add_argument("--ablate-port", action="store_true", help="消融端口争用消息 m^port")
+            command.add_argument("--no-lookahead", action="store_true", help="关闭路径级星历前瞻特征")
+            command.add_argument("--device", choices=("cpu", "cuda", "auto"), default=None)
     args = parser.parse_args(argv)
     try:
         # 星座导出是独立流程：读取专用星座配置并生成几何数据，
@@ -147,7 +163,8 @@ def main(argv: list[str] | None = None) -> None:
             # 评估默认复用训练时的物理参数和动作集，避免无意为策略新增
             # 未训练的 REJECT 动作。显式 --config 才覆盖这些研究设定。
             torch.set_num_threads(1)
-            policy = load_policy(args.checkpoint)
+            policy = (load_policy(args.checkpoint) if args.order_seed is None
+                      else load_policy(args.checkpoint, order_seed=args.order_seed))
             if args.config is None and policy.environment_config:
                 raw["environment"] = policy.environment_config
             if args.config is None and args.scenario is None:
@@ -202,7 +219,8 @@ def main(argv: list[str] | None = None) -> None:
                 snapshot = env.observe()
                 
                 for _ in range(args.steps):
-                    result = env.step(policy.select(snapshot))
+                    result = (policy.step(env, snapshot) if args.command == "evaluate"
+                              else env.step(policy.select(snapshot)))
                     snapshot = result.snapshot
                     row = {"step": env.step_index, "time": env.time, "cost": result.cost,
                            "reward": result.reward, "components": result.components,
@@ -230,6 +248,22 @@ def main(argv: list[str] | None = None) -> None:
                 parameters["updates"] = args.updates
             if args.rollout_steps is not None:
                 parameters["rollout_steps"] = args.rollout_steps
+            if args.order_mode is not None:
+                parameters["order_mode"] = args.order_mode
+            if args.order_seed is not None:
+                parameters["order_seed"] = args.order_seed
+            if args.arch is not None:
+                parameters["arch"] = args.arch
+            if args.clip_mode is not None:
+                parameters["clip_mode"] = args.clip_mode
+            if args.ablate_share:
+                parameters["ablate_share"] = True
+            if args.ablate_port:
+                parameters["ablate_port"] = True
+            if args.no_lookahead:
+                parameters["use_lookahead"] = False
+            if args.device is not None:
+                parameters["device"] = args.device
             training = TrainConfig(**parameters)
             resolved["training"] = asdict(training)
             _write_json(output / "config.json", resolved)
