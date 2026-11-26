@@ -42,6 +42,14 @@ class EnvConfig:
     weights: CostWeights = field(default_factory=CostWeights)
     # 六个主基线在完整图上求路，无需为Actor预建候选；其他观测信息不变。
     generate_candidates: bool = True
+    # 事件模式把 delta_t 用作全局心跳周期。固定模式保留已有基线的步长语义。
+    event_driven: bool = False
+    # 固定模式默认沿用历史的不限槽设置。事件模式缺省按 v9 取每边四槽。
+    channel_slots: int | None = None
+    relay_processing_s: float = 0.0
+    # 建链耗时模式：deterministic 沿用固定名义 PAT；fou 启用式(6)随机视场不确定度模型。
+    pat_mode: str = "deterministic"
+    fou_pat: dict | None = None
 
     def __post_init__(self) -> None:
         for name in ("delta_t", "lookahead", "latency_reference", "light_speed"):
@@ -58,5 +66,20 @@ class EnvConfig:
             raise ValueError("allow_rejection 必须是布尔值")
         if not isinstance(self.generate_candidates, bool):
             raise ValueError('generate_candidates 必须是布尔值')
+        if not isinstance(self.event_driven, bool):
+            raise ValueError("event_driven 必须是布尔值")
+        if self.channel_slots is not None and (
+            isinstance(self.channel_slots, bool) or not isinstance(self.channel_slots, int) or self.channel_slots < 1
+        ):
+            raise ValueError("channel_slots 必须为正整数")
+        if not math.isfinite(self.relay_processing_s) or self.relay_processing_s < 0:
+            raise ValueError("relay_processing_s 必须是非负有限数")
         if self.switch_protocol not in ("make_before_break", "break_before_make"):
             raise ValueError("切换协议只能选择 make_before_break 或 break_before_make")
+        if self.pat_mode not in ("deterministic", "fou"):
+            raise ValueError("pat_mode 只能选择 deterministic 或 fou")
+        if self.fou_pat is not None:
+            if not isinstance(self.fou_pat, dict):
+                raise ValueError("fou_pat 必须是配置字典")
+            from leo_routing.core.pat import FOUPATConfig
+            FOUPATConfig(**self.fou_pat)

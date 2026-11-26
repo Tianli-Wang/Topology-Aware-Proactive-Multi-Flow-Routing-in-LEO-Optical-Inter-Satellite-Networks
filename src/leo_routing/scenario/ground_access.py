@@ -156,6 +156,26 @@ class GroundAccessGeometry:
         positions = self.positions(time)
         return math.dist(positions[edge.i], positions[edge.j])
 
+    def angular_rate_rad_s(self, edge: Edge, time: float) -> float:
+        """计算物理边两端相对视线单位向量的瞬时转动角速度 omega_e（rad/s）。
+
+        使用中心/前向小步长 dt = 0.05 s 计算 ECEF 下单位视线向量的变化率，
+        用于式(6)中的动态伺服滞后误差项。
+        """
+        dt = 0.05
+        pos_0 = self.positions(time)
+        pos_1 = self.positions(time + dt)
+        vec_0 = tuple(b - a for a, b in zip(pos_0[edge.i], pos_0[edge.j]))
+        vec_1 = tuple(b - a for a, b in zip(pos_1[edge.i], pos_1[edge.j]))
+        len_0 = math.sqrt(sum(v * v for v in vec_0))
+        len_1 = math.sqrt(sum(v * v for v in vec_1))
+        if len_0 <= 1e-6 or len_1 <= 1e-6:
+            return 0.0
+        unit_0 = tuple(v / len_0 for v in vec_0)
+        unit_1 = tuple(v / len_1 for v in vec_1)
+        dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(unit_0, unit_1))))
+        return math.acos(dot) / dt
+
     def next_event(self, time):
         return (self._frame(time) + 1) * self.geometry_step_seconds
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 import math
+from typing import Any
 
 
 @dataclass(frozen=True, order=True)
@@ -91,6 +92,7 @@ class ActionKind(str, Enum):
     KEEP = "KEEP"
     ROUTE = "ROUTE"
     REJECT = "REJECT"
+    CANCEL = "CANCEL"
 
 
 @dataclass(frozen=True)
@@ -114,6 +116,11 @@ class Action:
     def reject(cls) -> Action:
         """请求拒绝当前任务，产生拒绝成本而非完成事件。"""
         return cls(ActionKind.REJECT)
+
+    @classmethod
+    def cancel(cls) -> Action:
+        """取消在建目标并保留当前服务路径。"""
+        return cls(ActionKind.CANCEL)
 
 
 @dataclass
@@ -147,3 +154,12 @@ class Snapshot:
     delta_t: float = 1.0
     switch_protocol: str = 'make_before_break'
     cost_weights: dict[str, float] = field(default_factory=dict)
+    # 同一流在同一边上的服务与目标引用合计只占一槽。
+    active_slots: dict[Edge, int] = field(default_factory=dict)
+    occupied_slots: dict[Edge, int] = field(default_factory=dict)
+    channel_slots: int | None = None
+    pat_elapsed_s: dict[Edge, float] = field(default_factory=dict)
+    # 以下三项为对齐 v12 物理层与因果观测边界的扩展字段，保留默认值以兼容历史快照。
+    angular_rate_rad_s: dict[Edge, float] = field(default_factory=dict)
+    pat_descriptors: dict[Edge, Any] = field(default_factory=dict)
+    relay_processing_s: float = 0.0

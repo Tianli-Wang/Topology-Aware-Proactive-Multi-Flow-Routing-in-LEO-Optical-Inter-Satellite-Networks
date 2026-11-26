@@ -1,18 +1,16 @@
-"""持续运行的多流路由环境：决策离散，物理事件在区间内连续发生。
-
-实现论文式 (3)—(17) 的最小闭环。执行器按任务编号升序进行确定性仲裁，
-每个请求采用原子事务：请求被拒绝时不释放旧路径，也不启动任何新链路。
-先拆后建意味着“通过可行性检查后提交拆旧建新”，不是失败也拆除旧连接。
-"""
+"""连续时间执行物理事件，可按固定间隔或 v9 的事件集合调用策略。"""
 
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from collections import Counter, deque
+from dataclasses import dataclass, replace
 import math
+import random
 
 from leo_routing.core.config import EnvConfig
 from leo_routing.core.models import Action, ActionKind, Edge, Flow, LinkState, LinkStatus, Path, Snapshot
+from leo_routing.core.pat import FOUPATConfig, FOUPATModel, PATDescriptor
 
 EPS = 1e-9
 
@@ -28,6 +26,9 @@ class StepResult:
     events: dict[str, int]
     terminated: bool = False
     truncated: bool = False
+    duration_s: float = 0.0
+    decision_triggers: tuple[str, ...] = ()
+    discounted_reward: float | None = None
 
 
 class RoutingEnv:
@@ -37,10 +38,21 @@ class RoutingEnv:
     单位统一为秒、米、bit、bit/s；终端和卫星编号在代码内从零开始。
     """
 
-    def __init__(self, config: EnvConfig, geometry, traffic):
+    def __init__(self, config: EnvConfig, geometry, traffic, *, sample_pat=None):
+        """可选采样器返回本次 PAT 的停止时长与成败，结果仅供环境结算。"""
         self.config = config
         self.geometry = geometry
         self.traffic = traffic
+        self.sample_pat = sample_pat
+        self._fou_model = (
+            FOUPATModel(FOUPATConfig(**(config.fou_pat or {})))
+            if (sample_pat is None and config.pat_mode == "fou")
+            else None
+        )
+        self._seed = 0
+        self.channel_slots = config.channel_slots
+        if self.channel_slots is None and config.event_driven:
+            self.channel_slots = 4
         self.reset()
 
     def reset(self, seed: int | None = None) -> Snapshot:
@@ -53,8 +65,17 @@ class RoutingEnv:
         self.flows: dict[int, Flow] = {}
         self._seen_ids: set[int] = set()
         self.traffic.reset(seed)
+        if seed is not None:
+            self._seed = seed
+        self._pat_attempts: Counter[Edge] = Counter()
+        self._pat_started: dict[Edge, float] = {}
+        self._pat_success: dict[Edge, bool] = {}
+        self._pat_descriptors: dict[Edge, PATDescriptor] = {}
+        self._heartbeat = 1
+        self._arrivals: deque[Flow] = deque()
         self.totals = {key: 0 for key in (
-            "arrivals", "completions", "rejections", "switches", "pat_starts", "invalid", "isl_starts", "gsl_starts"
+            "arrivals", "completions", "rejections", "switches", "pat_starts", "invalid",
+            "isl_starts", "gsl_starts", "pat_failures"
         )}
         self._pair_totals = {(p['source_node'], p['destination_node']):
                              {'arrivals': 0, 'completions': 0, 'rejections': 0, 'completion_time_sum': 0.0}
@@ -64,9 +85,16 @@ class RoutingEnv:
         self.delivered_data = 0.0
         self.service_seconds = 0.0
         self.latency_seconds_integral = 0.0
+        self.propagation_seconds_integral = 0.0
         self.waiting_seconds = 0.0
         self.interruption_seconds = 0.0
+        self.active_slot_seconds = 0.0
+        self.used_slot_seconds = 0.0
+        self.capacity_slot_seconds = 0.0
         self._events = dict.fromkeys(self.totals, 0)
+        if self.config.event_driven:
+            self._read_arrivals(0.0, self.config.delta_t)
+            self._register_arrivals()
         return self.observe()
 
     def add_flow(self, flow: Flow) -> None:
@@ -105,19 +133,57 @@ class RoutingEnv:
         edges = visible_provider(self.time) if visible_provider else self.links.keys()
         # 几何提供器可压缩不可见 OFF 边；所有正在占用的边仍必须保留。
         edges = set(edges) | self._occupied
+        slots = self._slot_counts()
+        distances = {e: self.geometry.distance(e, self.time) for e in edges}
+        angular_rates = {
+            e: getattr(self.geometry, 'angular_rate_rad_s', lambda edge, t: 0.0)(e, self.time)
+            for e in edges
+        }
+        ground_nodes = getattr(self.geometry, 'ground_nodes', frozenset())
+        pat_descriptors = {}
+        # 策略使用建链名义耗时和已用时间。随机采样得到的实际倒计时与成败
+        # 不放入快照；确定性 PAT 的剩余量可由当前时间和启动时刻精确计算。
+        nominal = {e: self._nominal_pat(e) for e in edges}
+        if self._fou_model is not None:
+            for e in edges:
+                if e in self._pat_descriptors:
+                    desc = self._pat_descriptors[e]
+                else:
+                    is_gsl = e.i in ground_nodes or e.j in ground_nodes
+                    desc = self._fou_model.descriptor(distances[e], angular_rates[e], is_gsl=is_gsl)
+                pat_descriptors[e] = desc
+                nominal[e] = desc.nominal_mean_s()
+        links = {e: deepcopy(self.links[e]) for e in sorted(edges)}
+        elapsed = {e: self.time - start for e, start in self._pat_started.items()}
+        if self._fou_model is not None:
+            for edge, age in elapsed.items():
+                if edge in links and links[edge].status == LinkStatus.PAT:
+                    # 因果边界：仅凭启动冻结描述符与已用时长估计条件剩余期望，不泄露内部倒计时。
+                    links[edge].remaining_pat = pat_descriptors[edge].conditional_stats(
+                        age, self.config.lookahead
+                    )[1]
+        elif self.sample_pat is not None:
+            for edge, age in elapsed.items():
+                links[edge].remaining_pat = max(0.0, nominal[edge] - age)
+        active = Counter(e for flow in self.flows.values() for e in (flow.service_path or ()))
         snapshot = Snapshot(
             time=self.time, step_index=self.step_index,
-            links={e: deepcopy(self.links[e]) for e in sorted(edges)}, flows=deepcopy(self.flows), candidates={},
+            links=links, flows=deepcopy(self.flows), candidates={},
             available={e: self.geometry.available(e, self.time) for e in edges},
             future_lifetime={e: self.geometry.lifetime(e, self.time, self.config.lookahead) for e in edges},
             horizon=self.config.lookahead, phase=self.geometry.phase(self.time),
-            distance_m={e: self.geometry.distance(e, self.time) for e in edges},
-            ground_nodes=getattr(self.geometry, 'ground_nodes', frozenset()),
+            distance_m=distances,
+            ground_nodes=ground_nodes,
             node_names=getattr(self.geometry, 'node_names', {}).copy(),
             exogenous_phases=getattr(self.geometry, 'phases', lambda t: ())(self.time),
-            pat_duration_s={e: getattr(self.geometry, 'pat_duration', lambda e, d: d)(e, self.config.pat_duration) for e in edges},
+            pat_duration_s=nominal,
             light_speed=self.config.light_speed, delta_t=self.config.delta_t,
             switch_protocol=self.config.switch_protocol, cost_weights=vars(self.config.weights).copy(),
+            active_slots=dict(active), occupied_slots=dict(slots), channel_slots=self.channel_slots,
+            pat_elapsed_s=elapsed,
+            angular_rate_rad_s=angular_rates,
+            pat_descriptors=pat_descriptors,
+            relay_processing_s=self.config.relay_processing_s,
         )
         cache = {}
         if not self.config.generate_candidates:
@@ -138,14 +204,19 @@ class RoutingEnv:
         self._events[name] += 1
         self.totals[name] += 1
 
-    def _required(self, replace_id=None, service=None, target=None) -> set[Edge]:
-        """按物理边并集求资源需求，共享链路只占用一对终端。"""
-        edges: set[Edge] = set()
+    def _nominal_pat(self, edge: Edge) -> float:
+        return getattr(self.geometry, 'pat_duration', lambda e, d: d)(edge, self.config.pat_duration)
+
+    def _slot_counts(self, replace_id=None, service=None, target=None) -> Counter[Edge]:
+        """同一流在同一边上的服务与目标引用取并集，不同流分别计槽。"""
+        counts: Counter[Edge] = Counter()
         for fid, flow in self.flows.items():
             srv, tar = (service, target) if fid == replace_id else (flow.service_path, flow.target_path)
-            edges.update(srv or ())
-            edges.update(tar or ())
-        return edges
+            counts.update(set(srv or ()).union(tar or ()))
+        return counts
+
+    def _required(self) -> set[Edge]:
+        return set(self._slot_counts())
 
     def _cleanup(self) -> None:
         """仅关闭已没有任何服务/目标路径引用的链路，包括无人使用的 PAT。"""
@@ -153,6 +224,9 @@ class RoutingEnv:
         for e in self._occupied - required:
             self.links[e].status = LinkStatus.OFF
             self.links[e].remaining_pat = 0.0
+            self._pat_started.pop(e, None)
+            self._pat_success.pop(e, None)
+            self._pat_descriptors.pop(e, None)
         self._occupied.intersection_update(required)
 
     def _valid_path(self, flow: Flow, path: Path | None) -> bool:
@@ -188,90 +262,175 @@ class RoutingEnv:
                 used.add(terminal)
         return True
 
-    def _execute(self, actions: dict[int, Action]) -> None:
-        # 升序任务编号是公开的仲裁规则。所有请求已由同一个快照产生，
-        # 这里的顺序仅影响资源批准结果，并不允许后一个 Actor 重算动作。
-        for fid, action in sorted(actions.items()):
-            flow = self.flows.get(fid)
-            if flow is None or not isinstance(action, Action):
-                self._count("invalid")
-                continue
-            if action.kind == ActionKind.KEEP:
-                continue
-            if action.kind == ActionKind.REJECT:
-                if not self.config.allow_rejection:
-                    self._count("invalid")
-                    continue
-                del self.flows[fid]
-                self._pair_record(flow)['rejections'] += 1
-                self._count("rejections")
-                self._cleanup()
-                continue
-            if action.kind != ActionKind.ROUTE or not self._valid_path(flow, action.path):
-                self._count("invalid")
-                continue
-            path = tuple(action.path)
-            if path == flow.target_path or (path == flow.service_path and flow.target_path is None):
-                continue
-            # MBB 保留旧服务路径；BBM 在请求通过后释放该流的旧服务引用。
-            # 旧边若仍被其他任务使用，则两种协议下都不能释放其物理终端。
-            service = flow.service_path if self.config.switch_protocol == "make_before_break" else None
-            required = self._required(fid, service, path)
-            if not self._fits(required):
-                self._count("invalid")
-                continue
-            # 式(16)只计仍有旧服务时接受的新路径请求；失效后的恢复接入
-            # 不属于主动切换，不能因ever_served为真而重复收费。
-            if flow.service_path is not None and path != flow.service_path:
-                self._count("switches")
-            flow.service_path = service
-            flow.target_path = path
+    def _sample_attempt(self, edge: Edge) -> tuple[float, bool]:
+        """以物理边及边内尝试序号配对随机数，避免其他边的调用顺序改变样本。"""
+        duration = self._nominal_pat(edge)
+        success = True
+        if self.sample_pat is not None:
+            attempt = self._pat_attempts[edge]
+            rng = random.Random(f"{self._seed}:{edge.i}:{edge.k}:{edge.j}:{edge.m}:{attempt}")
+            duration, success = self.sample_pat(edge, self.time, duration, rng)
+        elif self._fou_model is not None:
+            attempt = self._pat_attempts[edge]
+            rng = random.Random(f"{self._seed}:{edge.i}:{edge.k}:{edge.j}:{edge.m}:{attempt}")
+            distance_m = self.geometry.distance(edge, self.time)
+            angular_rate = getattr(self.geometry, 'angular_rate_rad_s', lambda e, t: 0.0)(edge, self.time)
+            is_gsl = any(n in getattr(self.geometry, 'ground_nodes', ()) for n in (edge.i, edge.j))
+            duration, success, _ = self._fou_model.sample_edge(distance_m, angular_rate, rng, is_gsl=is_gsl)
+        if not math.isfinite(duration) or duration < 0 or not isinstance(success, bool):
+            raise ValueError("PAT 采样器须返回非负有限耗时及布尔成败")
+        return duration, success
+
+    def _start_pat(self, edge: Edge, duration: float, success: bool) -> None:
+        """提交已验证的建链结果。同一物理边的并发流共用一次建链。"""
+        if self.sample_pat is not None or self._fou_model is not None:
+            self._pat_attempts[edge] += 1
+        if self._fou_model is not None:
+            distance_m = self.geometry.distance(edge, self.time)
+            angular_rate = getattr(self.geometry, 'angular_rate_rad_s', lambda e, t: 0.0)(edge, self.time)
+            is_gsl = any(n in getattr(self.geometry, 'ground_nodes', ()) for n in (edge.i, edge.j))
+            self._pat_descriptors[edge] = self._fou_model.descriptor(distance_m, angular_rate, is_gsl=is_gsl)
+        self._count("pat_starts")
+        self._count('gsl_starts' if any(n in getattr(self.geometry, 'ground_nodes', ())
+                                       for n in (edge.i, edge.j)) else 'isl_starts')
+        link = self.links[edge]
+        link.remaining_pat = duration
+        link.status = LinkStatus.PAT
+        self._pat_started[edge] = self.time
+        self._pat_success[edge] = success
+        self._occupied.add(edge)
+
+    def _try_action(self, flow: Flow, action: Action) -> bool:
+        """仅提交通过检查的选项。端口或容量冲突不会改变该流原有路径。"""
+        fid = flow.id
+        if action.kind == ActionKind.KEEP:
+            return True
+        if action.kind == ActionKind.CANCEL:
+            flow.target_path = None
             self._cleanup()
-            for edge in path:
-                link = self.links[edge]
-                if link.status == LinkStatus.OFF:
-                    self._count("pat_starts")
-                    self._count('gsl_starts' if any(n in getattr(self.geometry, 'ground_nodes', ())
-                                                   for n in (edge.i, edge.j)) else 'isl_starts')
-                    duration = getattr(self.geometry, 'pat_duration', lambda e, d: d)(edge, self.config.pat_duration)
-                    link.remaining_pat = duration
-                    link.status = LinkStatus.PAT if link.remaining_pat > EPS else LinkStatus.ACTIVE
-                    self._occupied.add(edge)
-            # 目标路径可能全由已建立共享边构成，此时无需等待下个事件。
+            return True
+        if action.kind == ActionKind.REJECT:
+            if not self.config.allow_rejection:
+                return False
+            del self.flows[fid]
+            self._pair_record(flow)['rejections'] += 1
+            self._count("rejections")
+            self._cleanup()
+            return True
+        if action.kind != ActionKind.ROUTE or not self._valid_path(flow, action.path):
+            return False
+        path = tuple(action.path)
+        if path == flow.target_path or (path == flow.service_path and flow.target_path is None):
+            return True
+
+        # 先建后拆期间，同一流的新旧路径共边时只占一个槽。先拆后建
+        # 在可行性检查通过后才更新服务引用，审批失败时原服务继续。
+        service = flow.service_path if self.config.switch_protocol == "make_before_break" else None
+        slots = self._slot_counts(fid, service, path)
+        if not self._fits(slots) or (
+            self.channel_slots is not None and any(used > self.channel_slots for used in slots.values())
+        ):
+            return False
+        # 同一方案需要的所有新尝试都先验证。提供器异常时，不留下半条
+        # 目标路、未分配完成的槽位或已递增的随机尝试编号。
+        attempts = {edge: self._sample_attempt(edge) for edge in path
+                    if self.links[edge].status == LinkStatus.OFF}
+        if flow.service_path is not None and path != flow.service_path:
+            self._count("switches")
+        flow.service_path = service
+        flow.target_path = path
+        self._cleanup()
+        for edge, (duration, success) in attempts.items():
+            self._start_pat(edge, duration, success)
+        return True
+
+    def _execute(self, actions: dict[int, Action | tuple[Action, ...]]) -> None:
+        """固定模式沿用流编号。事件模式执行 v9 的显式取消与顺位贪心。"""
+        proposals = {}
+        for fid, proposal in actions.items():
+            options = (proposal,) if isinstance(proposal, Action) else proposal
+            if fid not in self.flows or not isinstance(options, (tuple, list)) or not options or not all(
+                isinstance(action, Action) for action in options
+            ):
+                self._count("invalid")
+            else:
+                proposals[fid] = options
+
+        order = sorted(proposals)
+        if self.config.event_driven:
+            # 首项为显式取消时，先统一释放待建目标。其余流根据动作前的
+            # 可观测状态排序，防止本轮物理批准改变本轮流的优先级。
+            order.sort(key=lambda fid: (
+                2 if self.flows[fid].service_path else 0 if self.flows[fid].ever_served else 1,
+                self.flows[fid].arrival_time,
+                fid,
+            ))
+            for fid in order:
+                if proposals[fid][0].kind == ActionKind.CANCEL:
+                    self._try_action(self.flows[fid], proposals.pop(fid)[0])
+
+        for fid in order:
+            if fid not in proposals:
+                continue
+            if not any(self._try_action(self.flows[fid], action) for action in proposals[fid]):
+                self._count("invalid")
+            if not self.config.event_driven:
+                self._settle()
+        # 事件模式在联合提案批准后再统一结算零时长 PAT，避免后续流使用
+        # 同一决策尚未结束时旧路径本应保有的终端与槽位。
+        if self.config.event_driven:
             self._settle()
 
-    def _settle(self) -> None:
+    def _settle(self) -> bool:
         """处理当前时刻的零时长事件，然后恢复所有物理不变量。
 
         先记录刚完成的交付，再处理同时刻的几何失效：在失效前的半开区间
         已交付的数据不能被撤销。失效目标整体取消，不暗中改路或自动重建。
         """
+        # 只有中断、释放和失败能唤醒策略。PAT 成功但未释放资源时，
+        # 仍须在这个物理时刻更新路径并开始交付。
+        slots_before = sum(self._slot_counts().values()) if self.config.event_driven else 0
+        should_decide = False
         for fid, flow in list(self.flows.items()):
             if flow.remaining_data <= EPS:
+                should_decide = True
                 self._count("completions")
                 self.completion_time_sum += self.time - flow.arrival_time
                 pair = self._pair_record(flow)
                 pair['completions'] += 1
                 pair['completion_time_sum'] += self.time - flow.arrival_time
                 del self.flows[fid]
+        failed: set[Edge] = set()
         for edge in self._occupied:
             link = self.links[edge]
             if not self.geometry.available(edge, self.time):
                 link.status = LinkStatus.OFF
                 link.remaining_pat = 0.0
+                self._pat_descriptors.pop(edge, None)
             elif link.status == LinkStatus.PAT and link.remaining_pat <= EPS:
-                link.status = LinkStatus.ACTIVE
+                success = self._pat_success.pop(edge)
+                self._pat_started.pop(edge)
+                self._pat_descriptors.pop(edge, None)
+                link.status = LinkStatus.ACTIVE if success else LinkStatus.OFF
                 link.remaining_pat = 0.0
+                if not success:
+                    failed.add(edge)
+                    self._count("pat_failures")
         for flow in self.flows.values():
             if flow.service_path and any(self.links[e].status != LinkStatus.ACTIVE for e in flow.service_path):
                 flow.service_path = None
-            if flow.target_path and any(not self.geometry.available(e, self.time) for e in flow.target_path):
+                should_decide = True
+            if flow.target_path and any(
+                e in failed or not self.geometry.available(e, self.time) for e in flow.target_path
+            ):
                 flow.target_path = None
             if flow.target_path and all(self.links[e].status == LinkStatus.ACTIVE for e in flow.target_path):
                 flow.service_path = flow.target_path
                 flow.target_path = None
                 flow.ever_served = True
         self._cleanup()
+        released = self.config.event_driven and sum(self._slot_counts().values()) < slots_before
+        return should_decide or bool(failed) or released
 
     def _integrate(self, duration: float, integrals: dict[str, float]) -> None:
         """在没有离散事件的开区间内推进数据/PAT，并积分服务成本。
@@ -279,10 +438,19 @@ class RoutingEnv:
         内置 ContactPlan 距离分段常数，传播时延积分精确。自定义连续变化的
         distance 接口时采用区间中点求积，若要求更高精度需增加几何积分事件。
         """
+        if duration > 0:
+            active_slots = sum(len(flow.service_path) for flow in self.flows.values() if flow.service_path)
+            used_slots = sum(self._slot_counts().values())
+            self.active_slot_seconds += duration * active_slots
+            self.used_slot_seconds += duration * used_slots
+            if self.channel_slots is not None:
+                self.capacity_slot_seconds += duration * len(self._occupied) * self.channel_slots
         midpoint = self.time + duration / 2
         for flow in self.flows.values():
             if flow.service_path:
                 latency = sum(self.geometry.distance(e, midpoint) for e in flow.service_path) / self.config.light_speed
+                self.propagation_seconds_integral += duration * latency
+                latency += len(flow.service_path) * self.config.relay_processing_s
                 integrals["latency"] += duration * latency / self.config.latency_reference
                 self.service_seconds += duration
                 self.latency_seconds_integral += duration * latency
@@ -305,50 +473,183 @@ class RoutingEnv:
             if link.status == LinkStatus.PAT:
                 link.remaining_pat = max(0.0, link.remaining_pat - duration)
 
-    def step(self, actions: dict[int, Action]) -> StepResult:
-        """执行联合请求并推进一个固定决策区间；不会自动结束或重置。"""
+    def _read_arrivals(self, start: float, end: float) -> None:
+        """将外生业务缓存到下一心跳，尚未到达的项不会加入策略快照。"""
+        arrivals = sorted(self.traffic.arrivals(start, end), key=lambda f: (f.arrival_time, f.id))
+        if any(not start <= flow.arrival_time < end for flow in arrivals):
+            raise ValueError("业务生成器必须返回 [start,end) 内的到达")
+        self._arrivals.extend(arrivals)
+
+    def _register_arrivals(self) -> bool:
+        arrived = False
+        while self._arrivals and self._arrivals[0].arrival_time <= self.time:
+            self.add_flow(self._arrivals.popleft())
+            arrived = True
+        return arrived
+
+    def preview_action(self, snapshot: Snapshot, fid: int, action: Action) -> Snapshot | None:
+        """在独立轮内快照核验单流动作；保留旧服务引用且不抽样 PAT。"""
+        flow = snapshot.flows[fid]
+        if action.kind == ActionKind.KEEP:
+            return snapshot
+        if action.kind == ActionKind.CANCEL and flow.target_path is not None:
+            service, target = flow.service_path, None
+        elif action.kind == ActionKind.ROUTE and self._valid_path(flow, action.path):
+            if action.path == flow.target_path or (action.path == flow.service_path and flow.target_path is None):
+                return snapshot
+            service = flow.service_path if snapshot.switch_protocol == "make_before_break" else None
+            target = action.path
+        else:
+            return None
+        flows = dict(snapshot.flows)
+        flows[fid] = replace(flow, service_path=service, target_path=target)
+        # 按当前流引用的差集更新槽位。新旧路径重合时依旧只占一槽。
+        old_edges = set((flow.service_path or ()) + (flow.target_path or ()))
+        new_edges = set((service or ()) + (target or ()))
+        slots = Counter(snapshot.occupied_slots)
+        slots.subtract(old_edges - new_edges)
+        slots.update(new_edges - old_edges)
+        slots = +slots
+        if not self._fits(slots) or (snapshot.channel_slots is not None
+                                    and any(count > snapshot.channel_slots for count in slots.values())):
+            return None
+        # 尚未提交的建链只显示名义 PAT 时间。轮内取消后重新引用同一边时，
+        # 本轮初态已有的物理连接仍可延用，因为物理时间尚未推进。
+        links = dict(snapshot.links)
+        for edge in snapshot.occupied_slots.keys() - slots.keys():
+            links[edge] = LinkState(edge)
+        for edge in slots.keys() - snapshot.occupied_slots.keys():
+            original = self.links[edge]
+            if original.status == LinkStatus.OFF:
+                links[edge] = LinkState(edge, LinkStatus.PAT, snapshot.pat_duration_s[edge])
+            else:
+                age = snapshot.pat_elapsed_s.get(edge, 0.0)
+                if self._fou_model is not None and edge in snapshot.pat_descriptors and original.status == LinkStatus.PAT:
+                    remaining = snapshot.pat_descriptors[edge].conditional_stats(age, snapshot.horizon)[1]
+                else:
+                    remaining = (max(0.0, snapshot.pat_duration_s[edge] - age)
+                                 if (self.sample_pat is not None or self._fou_model is not None) else original.remaining_pat)
+                links[edge] = LinkState(edge, original.status, remaining)
+        active = Counter(snapshot.active_slots)
+        if service != flow.service_path:
+            active.subtract(flow.service_path or ())
+            active.update(service or ())
+            active = +active
+        return replace(snapshot, flows=flows, links=links, occupied_slots=dict(slots),
+                       active_slots=dict(active))
+
+    def _execute_ordered(self, actions, order) -> None:
+        """按采样顺序核验全批；按最终引用统一启动 PAT 和释放旧资源。"""
+        if len(order) != len(self.flows) or set(order) != self.flows.keys() or actions.keys() != set(order):
+            raise ValueError("轮内顺序与动作须完整覆盖当轮所有流")
+        snapshot = self.observe()
+        for fid in order:
+            snapshot = self.preview_action(snapshot, fid, actions[fid])
+            if snapshot is None:
+                raise ValueError(f"流 {fid} 的逐流动作违反物理掩码")
+        attempts = {edge: self._sample_attempt(edge) for edge in sorted(snapshot.occupied_slots)
+                    if self.links[edge].status == LinkStatus.OFF}
+        for fid, old in self.flows.items():
+            new = snapshot.flows[fid]
+            if (actions[fid].kind == ActionKind.ROUTE and old.service_path is not None
+                    and new.target_path != old.target_path and new.target_path != old.service_path):
+                self._count("switches")
+            old.service_path, old.target_path = new.service_path, new.target_path
+        self._cleanup()
+        for edge, (duration, success) in attempts.items():
+            self._start_pat(edge, duration, success)
+        self._settle()
+
+    def step(self, actions: dict[int, Action | tuple[Action, ...]], *, until: float | None = None,
+             order: tuple[int, ...] | None = None, discount_rate: float | None = None) -> StepResult:
+        """处理联合提案后，推进到下一决策边界或指定的物理观测终点。"""
+        if until is not None and (not math.isfinite(until) or until <= self.time):
+            raise ValueError("until 必须为晚于当前时刻的有限物理时间")
+        if discount_rate is not None and (not self.config.event_driven
+                                          or not math.isfinite(discount_rate) or discount_rate <= 0):
+            raise ValueError("物理时间折扣需要事件模式和有限正折扣率")
+        start = self.time
         self._events = dict.fromkeys(self.totals, 0)
         self._settle()
-        self._execute(actions)
-        end = self.time + self.config.delta_t
-        arrivals = sorted(self.traffic.arrivals(self.time, end), key=lambda f: (f.arrival_time, f.id))
-        if any(not self.time <= f.arrival_time < end for f in arrivals):
-            raise ValueError("业务生成器必须返回 [start,end) 内的到达")
-        index = 0
+        if order is None:
+            self._execute(actions)
+        else:
+            self._execute_ordered(actions, order)
+
+        event_mode = self.config.event_driven
+        # 事件返回可能落在两个心跳之间，心跳仍锚定在全局时间轴。
+        heartbeat = self._heartbeat * self.config.delta_t if event_mode else start + self.config.delta_t
+        if not event_mode:
+            self._read_arrivals(start, min(heartbeat, until) if until is not None else heartbeat)
+            self._register_arrivals()
         integrals = dict.fromkeys(("waiting", "interruption", "latency"), 0.0)
-        while self.time < end:
-            while index < len(arrivals) and arrivals[index].arrival_time <= self.time:
-                self.add_flow(arrivals[index])
-                index += 1
-            self._settle()
+        discounted_cost = 0.0
+        triggers: tuple[str, ...] = ()
+        while not triggers:
             next_geometry = self.geometry.next_event(self.time)
             if next_geometry <= self.time:
                 raise ValueError("geometry.next_event 必须严格晚于当前时刻")
-            times = [end, next_geometry]
-            if index < len(arrivals):
-                times.append(arrivals[index].arrival_time)
-            times.extend(self.time + self.links[e].remaining_pat for e in self._occupied if self.links[e].status == LinkStatus.PAT)
+            times = [heartbeat, next_geometry]
+            if until is not None:
+                times.append(until)
+            if self._arrivals:
+                times.append(self._arrivals[0].arrival_time)
+            times.extend(self.time + self.links[e].remaining_pat for e in self._occupied
+                         if self.links[e].status == LinkStatus.PAT)
             times.extend(self.time + f.remaining_data / f.rate for f in self.flows.values() if f.service_path)
             next_time = min(times)
-            self._integrate(next_time - self.time, integrals)
+            duration = next_time - self.time
+            before = integrals.copy() if discount_rate is not None else None
+            self._integrate(duration, integrals)
+            if before is not None and duration > 0:
+                # 在事件区间使用与服务积分同一中点成本率；分段常数时所得折扣积分精确。
+                x = discount_rate * duration
+                factor = math.exp(-discount_rate * (self.time - start)) * (-math.expm1(-x) / x if x else 1.0)
+                discounted_cost += factor * sum(
+                    (integrals[name] - before[name]) * getattr(self.config.weights, name)
+                    for name in integrals
+                )
             self.time = next_time
-            self._settle()
+
+            # 到边界时先结算半开区间中已经传完的流和同刻几何变化。随后
+            # 纳入恰好在心跳到达的请求，再基于同一个快照调用一次策略。
+            released_or_failed = self._settle()
+            at_heartbeat = self.time == heartbeat
+            if event_mode and at_heartbeat:
+                self._heartbeat += 1
+                self._read_arrivals(heartbeat, self._heartbeat * self.config.delta_t)
+            arrived = self._register_arrivals()
+            reasons = (
+                ("heartbeat" if event_mode else "fixed_step", at_heartbeat),
+                ("arrival", event_mode and arrived),
+                ("resource_change", event_mode and released_or_failed),
+                ("observation_end", self.time == until),
+            )
+            triggers = tuple(reason for reason, applies in reasons if applies)
         self.step_index += 1
         weights = self.config.weights
-        components = {name: value / self.config.delta_t * getattr(weights, name) for name, value in integrals.items()}
+        # v9 按真实物理秒累计成本。固定模式的等长区间沿用原有奖励尺度。
+        scale = 1.0 if event_mode else self.config.delta_t
+        components = {name: value / scale * getattr(weights, name) for name, value in integrals.items()}
         for name, event in (("rejection", "rejections"), ("switch", "switches"), ("pat_start", "pat_starts"), ("invalid", "invalid")):
             components[name] = getattr(weights, name) * self._events[event]
+            discounted_cost += components[name]
         cost = sum(components.values())
         self.total_cost += cost
         self.assert_invariants()
-        return StepResult(self.observe(), -cost, cost, components, self._events.copy())
+        return StepResult(self.observe(), -cost, cost, components, self._events.copy(),
+                          duration_s=self.time - start, decision_triggers=triggers,
+                          discounted_reward=-discounted_cost if discount_rate is not None else None)
 
     def assert_invariants(self) -> None:
         """可在测试/调试中调用：终端独占、几何合法、引用及剩余数据一致。"""
         occupied = {e for e, link in self.links.items() if link.status != LinkStatus.OFF}
         assert occupied == self._occupied, "占用索引与物理状态不一致"
         assert self._fits(occupied), "一个终端被不同物理边同时占用"
-        assert occupied == self._required(), "物理占用与路径引用不一致"
+        slots = self._slot_counts()
+        assert occupied == set(slots), "物理占用与路径引用不一致"
+        if self.channel_slots is not None:
+            assert all(count <= self.channel_slots for count in slots.values()), "链路并发槽位超限"
         for e in occupied:
             assert self.geometry.available(e, self.time), "不可见链路仍占用终端"
         for flow in self.flows.values():
@@ -380,9 +681,13 @@ class RoutingEnv:
             "completion_rate": completions / arrivals if arrivals else 0.0,
             "rejection_rate": self.totals["rejections"] / arrivals if arrivals else 0.0,
             "mean_completion_seconds": self.completion_time_sum / completions if completions else None,
-            "mean_propagation_seconds": self.latency_seconds_integral / self.service_seconds if self.service_seconds else None,
+            "mean_propagation_seconds": self.propagation_seconds_integral / self.service_seconds if self.service_seconds else None,
+            "mean_end_to_end_seconds": self.latency_seconds_integral / self.service_seconds if self.service_seconds else None,
+            "cost_per_physical_second": self.total_cost / self.time if self.config.event_driven and self.time else None,
             "delivered_bits": self.delivered_data,
             "waiting_flow_seconds": self.waiting_seconds,
             "interruption_flow_seconds": self.interruption_seconds,
+            "tx_utilization": self.active_slot_seconds / self.capacity_slot_seconds if self.capacity_slot_seconds > 0 else None,
+            "used_utilization": self.used_slot_seconds / self.capacity_slot_seconds if self.capacity_slot_seconds > 0 else None,
             'per_pair': per_pair,
         }

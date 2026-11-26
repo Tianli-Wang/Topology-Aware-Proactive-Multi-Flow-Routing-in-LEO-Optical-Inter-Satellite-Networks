@@ -30,13 +30,17 @@ class ShortestPathPolicy:
             if flow.target_path:
                 actions[fid] = Action.keep()
                 continue
+            
             pair = flow.source, flow.destination
+
             if pair not in cache:
                 cache[pair] = shortest_distance_path(snapshot, *pair)
             path = cache[pair]
+
             if path is None or path == flow.service_path:
                 actions[fid] = Action.keep()
                 continue
+
             if flow.service_path:
                 old_distance = sum(snapshot.distance_m[e] for e in flow.service_path)
                 new_distance = sum(snapshot.distance_m[e] for e in path)
