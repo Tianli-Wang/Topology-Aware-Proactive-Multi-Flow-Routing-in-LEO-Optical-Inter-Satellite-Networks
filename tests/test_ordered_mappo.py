@@ -1,0 +1,96 @@
+"""验证 v12 的轮内排列、物理掩码、回放与折扣训练入口。"""
+
+import math
+import random
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from leo_routing.core.models import Action, Edge
+from leo_routing.core.config import CostWeights, EnvConfig
+from leo_routing.core.environment import RoutingEnv
+from leo_routing.learning.model import GraphActorCritic
+from leo_routing.learning.trainer import TrainConfig, load_policy, sample_round, train
+from leo_routing.scenario.traffic import ScriptedTraffic
+from test_environment import TestGeometry, task
+
+
+def make_round_env(durations, *, flows, heartbeat, slots=4):
+    """提供确定性 PAT 小场景，便于独立复算轮内资源和成本。"""
+    config = EnvConfig(event_driven=True, delta_t=heartbeat, channel_slots=slots,
+                       weights=CostWeights(switch=0, pat_start=0, invalid=0, rejection=0),
+                       allow_rejection=False, generate_candidates=False)
+    return RoutingEnv(config, TestGeometry(durations), ScriptedTraffic(flows),
+                      sample_pat=lambda edge, time, nominal, rng: (durations[edge], True))
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_terminal_mask_under_either_order(order):
+    """先到轮次的流占用终端，另一个方向立即不可行。"""
+    edges = [Edge(0, 0, 1, 0), Edge(0, 0, 2, 0)]
+    env = make_round_env(dict.fromkeys(edges, 2), flows=[task(0), task(1, destination=2)], heartbeat=1)
+    first, second = order
+    snapshot = env.observe()
+    preview = env.preview_action(snapshot, first, Action.route((edges[first],)))
+    assert env.preview_action(preview, second, Action.route((edges[second],))) is None
+    assert snapshot.occupied_slots == {}
+    result = env.step({first: Action.route((edges[first],)), second: Action.keep()}, order=order)
+    assert result.events["invalid"] == 0
+    assert result.snapshot.occupied_slots == {edges[first]: 1}
+
+
+def test_cancel_releases_slot_and_discounted_wait():
+    """取消后可在同一轮重新绑定终端，同时保留真实物理秒计费。"""
+    current, other = Edge(0, 0, 1, 0), Edge(0, 0, 2, 0)
+    env = make_round_env({current: 8, other: 9}, flows=[task(0), task(1, destination=2)], heartbeat=1)
+    env.step({0: Action.route((current,)), 1: Action.keep()}, order=(0, 1))
+    result = env.step({0: Action.cancel(), 1: Action.route((other,))}, order=(0, 1), discount_rate=0.5)
+    assert result.events["invalid"] == 0
+    assert result.snapshot.occupied_slots == {other: 1}
+    assert result.discounted_reward == pytest.approx(-2 * (-math.expm1(-0.5)) / 0.5)
+
+
+def test_random_round_replay_and_training(tmp_path):
+    """排序种子独立于 Actor，存下的掩码可精确重放对应概率。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_round_env({edge: 1}, flows=[task(0), task(1)], heartbeat=1, slots=1)
+    snapshot = env.observe()
+    snapshot.candidates = {0: [(edge,)], 1: [(edge,)]}
+    model = GraphActorCritic(8, 1)
+    with torch.no_grad():
+        order, actions, samples = sample_round(env, model, snapshot, random.Random(3), "random")
+        assert order == tuple(random.Random(3).sample([0, 1], 2))
+        for sample in samples:
+            distribution = model.masked_distribution(sample.graph, sample.flow_index, sample.mask)
+            assert float(distribution.log_prob(torch.tensor(sample.action_index))) == pytest.approx(
+                sample.old_log_prob
+            )
+    assert env.step(actions, order=order).events["invalid"] == 0
+    # 测试环境不自动生成候选，显式挂接候选以覆盖 Actor 和 Critic 的梯度路径。
+    observe = env.observe
+
+    def observe_with_candidates():
+        state = observe()
+        state.candidates = {fid: [(edge,)] for fid in state.flows}
+        return state
+
+    env.observe = observe_with_candidates
+    summary = train(env, TrainConfig(rollout_steps=4, updates=1, epochs=1, hidden_dim=8,
+                                     order_mode="random", order_seed=3), tmp_path)
+    assert math.isfinite(summary["last_update"]["loss"])
+    policy = load_policy(tmp_path / "checkpoint.pt", order_seed=9)
+    assert policy.step(env, env.observe()).events["invalid"] == 0
+
+
+def test_random_order_respects_shared_slot_capacity():
+    """两流共享一条边时，先行动者占用唯一槽位，另一流留在等待态。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_round_env({edge: 2}, flows=[task(0), task(1)], heartbeat=1, slots=1)
+    order = tuple(random.Random(4).sample([0, 1], 2))
+    first, second = order
+    preview = env.preview_action(env.observe(), first, Action.route((edge,)))
+    assert env.preview_action(preview, second, Action.route((edge,))) is None
+    result = env.step({first: Action.route((edge,)), second: Action.keep()}, order=order)
+    assert result.snapshot.occupied_slots == {edge: 1}
+    assert result.events["invalid"] == 0

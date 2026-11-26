@@ -8,8 +8,8 @@ from leo_routing.cli import _make_environment, main
 
 
 def test_removed_scenario_is_rejected():
-    """旧配置不能被误认为当前小星座场景。"""
-    with pytest.raises(ValueError, match='仅支持 small_constellation'):
+    """旧配置不能被误认为当前支持的场景。"""
+    with pytest.raises(ValueError, match='未知场景类型'):
         _make_environment(7, {'scenario': {'kind': 'demo'}})
 
 
