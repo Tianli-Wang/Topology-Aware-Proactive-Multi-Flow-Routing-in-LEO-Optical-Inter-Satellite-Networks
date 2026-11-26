@@ -4,9 +4,15 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .pytest_tmp/
+.pytest_tmp*/
 .test_tmp/
 .venv/
+.vscode/
 # 实验输出由命令生成；配置和源码仍保留在项目中。
 outputs/
 build/
 dist/
+# 本地参考文献、草稿目录与未引用原图不纳入版本库。
+myPapers/
+workingPaper/
+docs/figures/Gemini_Generated_Image_*.jpg
