@@ -23,9 +23,11 @@ import torch
 
 from leo_routing.core.candidates import btrdr_candidate_snapshot
 from leo_routing.core.models import ActionKind
-from .graph import build_graph, build_hetero_graph
+from .graph import HETERO_FLOW_DIM, build_graph, build_hetero_graph
 from .model import GraphActorCritic, build_actor_critic
 from .rollout import Rollout, average_reward_gae, continuous_time_gae, joint_probability_ratio
+
+LEGACY_HETERO_FLOW_DIM = 10
 
 if TYPE_CHECKING:
     from leo_routing.core.environment import RoutingEnv
@@ -215,7 +217,9 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
             snapshot = env.observe()
             if ordered and use_btrdr:
                 snapshot = btrdr_candidate_snapshot(
-                    snapshot, processing_s=env.config.relay_processing_s
+                    snapshot,
+                    processing_s=env.config.relay_processing_s,
+                    use_lookahead=use_lookahead,
                 )
             graph = _build_policy_graph(
                 snapshot,
@@ -256,7 +260,9 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
         last_snapshot = env.observe()
         if ordered and use_btrdr:
             last_snapshot = btrdr_candidate_snapshot(
-                last_snapshot, processing_s=env.config.relay_processing_s
+                last_snapshot,
+                processing_s=env.config.relay_processing_s,
+                use_lookahead=use_lookahead,
             )
         last_graph = _build_policy_graph(
             last_snapshot,
@@ -592,7 +598,9 @@ class LoadedPolicy:
             return env.step(self.select(snapshot))
         if self.btrdr_candidates:
             snapshot = btrdr_candidate_snapshot(
-                snapshot, processing_s=env.config.relay_processing_s
+                snapshot,
+                processing_s=env.config.relay_processing_s,
+                use_lookahead=self.use_lookahead,
             )
         with torch.no_grad():
             order, actions, _ = sample_round(
@@ -617,6 +625,30 @@ class LoadedPolicy:
             ).actions
 
 
+def _migrate_legacy_hetero_state(
+    state_dict: dict[str, torch.Tensor], hidden_dim: int
+) -> dict[str, torch.Tensor]:
+    """将旧版 10 维流特征异构检查点（R3/R2）的首层权重无损迁移至当前流特征维度。
+
+    旧版 phi_f 输入拼接为 [x_flow(10), pooled_paths(H)]；新版为 [x_flow(15), pooled_paths(H)]。
+    迁移时保留前 10 列、在中间 [10:15] 补零，并将旧路径池化列顺移至 [15:]，保持前向数值严格等价。
+    """
+    if HETERO_FLOW_DIM == LEGACY_HETERO_FLOW_DIM:
+        return state_dict
+    migrated = dict(state_dict)
+    legacy_cols = LEGACY_HETERO_FLOW_DIM + hidden_dim
+    target_cols = HETERO_FLOW_DIM + hidden_dim
+    for key in ("actor_encoder.phi_f.0.weight", "critic_encoder.phi_f.0.weight"):
+        weight = migrated.get(key)
+        if weight is None or weight.shape != (hidden_dim, legacy_cols):
+            continue
+        padded = weight.new_zeros((hidden_dim, target_cols))
+        padded[:, :LEGACY_HETERO_FLOW_DIM] = weight[:, :LEGACY_HETERO_FLOW_DIM]
+        padded[:, HETERO_FLOW_DIM:] = weight[:, LEGACY_HETERO_FLOW_DIM:]
+        migrated[key] = padded
+    return migrated
+
+
 def load_policy(
     checkpoint: Path | str,
     allow_rejection: bool | None = None,
@@ -625,7 +657,7 @@ def load_policy(
     *,
     device: str = "cpu",
 ) -> LoadedPolicy:
-    """读取本框架生成的权重，兼容历史同构检查点与 v12 异构双通路检查点。"""
+    """读取本框架生成的权重，兼容历史同构检查点、旧 10 维异构检查点与当前 v12 异构双通路检查点。"""
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     config = TrainConfig(**saved["config"])
     typed_critic = False
@@ -633,6 +665,9 @@ def load_policy(
         typed_critic = (
             saved["model_state"]["critic_head.0.weight"].shape[1] == 3 * config.hidden_dim + 3
         )
+    state_dict = saved["model_state"]
+    if config.arch in ("r3_hetero", "r2_attention"):
+        state_dict = _migrate_legacy_hetero_state(state_dict, config.hidden_dim)
     target_device = _resolve_device(device)
     model = build_actor_critic(
         arch=config.arch,
@@ -642,7 +677,7 @@ def load_policy(
         ablate_share=config.ablate_share,
         ablate_port=config.ablate_port,
     ).to(target_device)
-    model.load_state_dict(saved["model_state"])
+    model.load_state_dict(state_dict)
     if allow_rejection is None:
         allow_rejection = saved.get("allow_rejection", True)
     return LoadedPolicy(

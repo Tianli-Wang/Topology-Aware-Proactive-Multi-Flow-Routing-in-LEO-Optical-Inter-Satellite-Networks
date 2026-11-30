@@ -11,6 +11,7 @@ import math
 
 from leo_routing.baseline.baseline_search import _ranked_routes, setup_seconds
 from leo_routing.core.models import LinkStatus, Path, Snapshot
+from leo_routing.core.pat import ConditionalRemCDF, joint_max_mean_and_quantile
 
 
 def btrdr_candidate_snapshot(
@@ -19,12 +20,15 @@ def btrdr_candidate_snapshot(
     processing_s: float | None = None,
     capture_probabilities=None,
     max_paths: int = 8,
+    use_lookahead: bool = True,
 ) -> Snapshot:
     """从轮首状态生成每流前 max_paths 条新路径，保留潜在跨流竞争路径。
 
     优先读取 snapshot.relay_processing_s（当 processing_s 为 None 时）以及
     snapshot.pat_descriptors 中的可观测一轮捕获概率与条件期望建链时长；
     当尚未提供 FOU 描述符时，自动退化为名义 PAT 与零捕获风险惩罚。
+    当 use_lookahead=False（用于 E5b 星历前瞻消融）时，完全屏蔽 future_lifetime，
+    仅依据当前可用性与当前建链进度排序生成候选池。
     """
     if not snapshot.flows:
         return replace(snapshot, candidates={})
@@ -33,8 +37,8 @@ def btrdr_candidate_snapshot(
     for edge, state in snapshot.links.items():
         if not snapshot.available.get(edge, False):
             continue
-        lifetime = snapshot.future_lifetime.get(edge, 0.0)
-        if lifetime <= 0:
+        lifetime = snapshot.future_lifetime.get(edge, 0.0) if use_lookahead else None
+        if lifetime is not None and lifetime <= 0:
             continue
         desc = snapshot.pat_descriptors.get(edge)
         if state.status == LinkStatus.ACTIVE:
@@ -47,7 +51,7 @@ def btrdr_candidate_snapshot(
             probability = desc.scan_success_prob
             if state.status == LinkStatus.PAT:
                 age = snapshot.pat_elapsed_s.get(edge, 0.0)
-                _, setup_s, _ = desc.conditional_stats(age, lifetime)
+                setup_s = desc.conditional_rem_cdf(age).mean()
             else:
                 setup_s = desc.nominal_mean_s()
         else:
@@ -58,9 +62,10 @@ def btrdr_candidate_snapshot(
         if probability == 0:
             continue
         distance = snapshot.distance_m[edge]
+        stability_penalty = (1.0 / lifetime) if lifetime is not None else 0.0
         costs[edge] = (
             distance / snapshot.light_speed + proc_s - math.log(probability),
-            setup_s + 1.0 / lifetime,
+            setup_s + stability_penalty,
         )
     candidates = {}
     cache = {}
@@ -102,8 +107,7 @@ def path_readiness_features(
     min_lifetime = min(snapshot.future_lifetime.get(e, 0.0) for e in path)
     window_s = min_lifetime if use_lookahead else 0.0
     ready_prob = 1.0
-    expected_ready = 0.0
-    p90_ready = 0.0
+    hop_cdfs: list[ConditionalRemCDF] = []
     for edge in path:
         state = snapshot.links[edge]
         if state.status == LinkStatus.ACTIVE:
@@ -111,7 +115,8 @@ def path_readiness_features(
         desc = snapshot.pat_descriptors.get(edge)
         age = snapshot.pat_elapsed_s.get(edge, 0.0) if state.status == LinkStatus.PAT else 0.0
         if desc is not None:
-            prob_e, mean_e, p90_e = desc.conditional_stats(age, window_s)
+            hop_cdf = desc.conditional_rem_cdf(age)
+            prob_e = hop_cdf.window_ready_prob(window_s)
         else:
             # 确定性或名义 PAT 模式下的等价就绪判断。
             rem_e = (
@@ -119,13 +124,14 @@ def path_readiness_features(
                 if state.status == LinkStatus.PAT
                 else snapshot.pat_duration_s.get(edge, 0.0)
             )
-            mean_e = max(0.0, rem_e)
-            p90_e = mean_e
-            prob_e = 1.0 if (not use_lookahead or mean_e < window_s) else 0.0
+            hop_cdf = ConditionalRemCDF.deterministic(rem_e)
+            prob_e = 1.0 if (not use_lookahead or hop_cdf.point_rem < window_s) else 0.0
         ready_prob *= prob_e if use_lookahead else 1.0
-        # 多跳并行建链：整条路径的期望/P90 就绪时长由瓶颈跳支配。
-        expected_ready = max(expected_ready, mean_e)
-        p90_ready = max(p90_ready, p90_e)
+        hop_cdfs.append(hop_cdf)
+    # 多跳并行建链：必须依据各非激活跳的条件联合 CDF 乘积 F_P(t) = prod_e F_e(t)
+    # 精确求路径最大就绪时长 T_P^ready = max_e T_e^rem 的条件期望与 P90 分位数，
+    # 而非对逐跳期望或逐跳 P90 直接取最大值。
+    expected_ready, p90_ready = joint_max_mean_and_quantile(hop_cdfs, 0.9)
     return {
         "min_lifetime_s": min_lifetime if use_lookahead else 0.0,
         "ready_prob": ready_prob if use_lookahead else 0.0,

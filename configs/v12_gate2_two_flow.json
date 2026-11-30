@@ -6,7 +6,7 @@
     "delta_s": 2.0,
     "hold_q_s": 6.0,
     "backup_d_s": 5.0,
-    "horizon_s": 1000.0,
+    "horizon_s": null,
     "channel_slots": 4,
     "repeat_interval_s": 15.0
   },

@@ -154,33 +154,45 @@ class HeteroDualPathEncoder(nn.Module):
             # 仅单流经过该边时严格置零，避免浮点减法残留微小误差。
             m_share = m_share * (edge_counts[d_edge] > 1.5).to(m_share.dtype)
 
-        # 3b) 式(29)第 2 行：异向端口争用通路 m^port_{f,e}（按终端容斥精确排除 e'=e 与 g=f）
+        # 3b) 式(29)第 2 行：异向端口争用通路 m^port_{f,e}
+        # 物理边按 0 <= i < j 规范存储，edge_terms[:, 0] 与 edge_terms[:, 1] 仅是下标顺序。
+        # 为保证对卫星编号重排严格不变，必须将每条需求的两端展开为长度 2U 的统一终端关联表，
+        # 跨两端点统一按终端聚合，再按 (edge, side) 与 (flow, terminal) 做容斥扣除自身与同流。
         if self.ablate_port or num_terms == 0:
             m_port = z_demand.new_zeros((num_demands, self.hidden_dim))
         else:
-            m_port = z_demand.new_zeros((num_demands, self.hidden_dim))
-            ones_u = z_demand.new_ones((num_demands, 1))
-            for side in (0, 1):
-                # 需求端对应的端终端 t_u，以及整个物理边表的端终端 t_all
-                t_edge_all = edge_terms[:, side]
-                t_u = t_edge_all[d_edge]
-                c_msg = self.phi_c(torch.cat([z_demand, x_edge[d_edge], x_term[t_u]], dim=-1))
+            t0 = edge_terms[d_edge, 0]
+            t1 = edge_terms[d_edge, 1]
+            t_both = torch.cat([t0, t1], dim=0)
+            f_both = torch.cat([d_flow, d_flow], dim=0)
+            e_both = torch.cat([d_edge, d_edge], dim=0)
+            # 同一条边的两端对应不同终端特征 x_term[t]，必须按 (edge, side) 区分扣除，
+            # 避免将边 e 在另一端点的 phi_c 消息误计入本端的同边扣除项。
+            es_idx = torch.cat([d_edge * 2, d_edge * 2 + 1], dim=0)
+            ft_idx = f_both * num_terms + t_both
+            z_both = torch.cat([z_demand, z_demand], dim=0)
 
-                term_sum = _scatter_sum(c_msg, t_u, num_terms)
-                term_cnt = _scatter_sum(ones_u, t_u, num_terms)
+            c_both = self.phi_c(
+                torch.cat([z_both, x_edge[e_both], x_term[t_both]], dim=-1)
+            )
+            ones_both = c_both.new_ones((2 * num_demands, 1))
 
-                edge_sum = _scatter_sum(c_msg, d_edge, num_edges)
-                edge_cnt = _scatter_sum(ones_u, d_edge, num_edges)
+            term_sum = _scatter_sum(c_both, t_both, num_terms)
+            term_cnt = _scatter_sum(ones_both, t_both, num_terms)
 
-                ft_idx = d_flow * num_terms + t_u
-                ft_size = num_flows * num_terms
-                ft_sum = _scatter_sum(c_msg, ft_idx, ft_size)
-                ft_cnt = _scatter_sum(ones_u, ft_idx, ft_size)
+            es_sum = _scatter_sum(c_both, es_idx, 2 * num_edges)
+            es_cnt = _scatter_sum(ones_both, es_idx, 2 * num_edges)
 
-                # 容斥原理：sum_{e'!=e, g!=f} = sum_term - sum_edge(e) - sum_{flow,term}(f,t) + self(f,e)
-                side_msg = term_sum[t_u] - edge_sum[d_edge] - ft_sum[ft_idx] + c_msg
-                side_cnt = term_cnt[t_u] - edge_cnt[d_edge] - ft_cnt[ft_idx] + 1.0
-                m_port = m_port + side_msg * (side_cnt > 0.5).to(side_msg.dtype)
+            ft_size = num_flows * num_terms
+            ft_sum = _scatter_sum(c_both, ft_idx, ft_size)
+            ft_cnt = _scatter_sum(ones_both, ft_idx, ft_size)
+
+            # 容斥原理：sum_{e'!=e, g!=f} = sum_term - sum_{edge,side}(e,s) - sum_{flow,term}(f,t) + self(f,e,s)
+            # 因 Edge 强制 i < j，单条边两端终端严格不同，故 (f, e) 在同一终端至多出现一次。
+            inc_msg = term_sum[t_both] - es_sum[es_idx] - ft_sum[ft_idx] + c_both
+            inc_cnt = term_cnt[t_both] - es_cnt[es_idx] - ft_cnt[ft_idx] + 1.0
+            inc_msg = inc_msg * (inc_cnt > 0.5).to(inc_msg.dtype)
+            m_port = inc_msg[:num_demands] + inc_msg[num_demands:]
 
         # 4) 式(30)第 3 行：回融至每条候选路径表征 h_{fP}
         edge_ctx = self.phi_r(
