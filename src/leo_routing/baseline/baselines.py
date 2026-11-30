@@ -51,21 +51,6 @@ class ShortestPathPolicy:
         return actions
 
 
-class KeepShortestPolicy:
-    """有服务或待建目标便保持，否则请求最少跳候选（不是最小传播时延）。"""
-
-    def select(self, snapshot: Snapshot) -> dict[int, Action]:
-        """候选集合按跳数生成；无可用候选时 KEEP 表示继续等待。"""
-        result: dict[int, Action] = {}
-        for fid, flow in sorted(snapshot.flows.items()):
-            paths = snapshot.candidates.get(fid, [])
-            if flow.service_path or flow.target_path or not paths:
-                result[fid] = Action.keep()
-            else:
-                result[fid] = Action.route(min(paths, key=lambda path: (len(path), path)))
-        return result
-
-
 class PersistentShortestPolicy:
     """ILPR式适配：有效服务路一直保持，失效后才按传播最短重新接入。"""
 
@@ -283,58 +268,12 @@ class CentralizedGreedyPolicy(PATAwarePolicy):
         return result
 
 
-@dataclass
-class ProactivePolicy:
-    """考虑几何剩余寿命和建链复用的演示启发式，并非已完成的论文算法。
-
-    当前路径即将失效且存在几何更持久的候选时尝试切换；没有建链可行性
-    保证。阈值、候选评分与滞回均可供后续基线设计替换。
-    """
-
-    switch_threshold: float = 4.0
-    switch_margin: float = 1.0
-
-    @staticmethod
-    def _lifetime(snapshot: Snapshot, path: Path) -> float:
-        """整条路径的连续可用寿命由最早失效的一跳决定。"""
-        return min((snapshot.future_lifetime[edge] for edge in path), default=0.0)
-
-    def _score(self, snapshot: Snapshot, path: Path) -> tuple[float, int, int, Path]:
-        """先偏好寿命，再偏好复用 ACTIVE/PAT 的边，最后偏好少跳。"""
-        new_edges = sum(snapshot.links[e].status == LinkStatus.OFF for e in path)
-        return (-self._lifetime(snapshot, path), new_edges, len(path), path)
-
-    def select(self, snapshot: Snapshot) -> dict[int, Action]:
-        """待建目标持续保留，避免每一步都取消 PAT 而永久无法完成建链。"""
-        result: dict[int, Action] = {}
-        for fid, flow in sorted(snapshot.flows.items()):
-            paths = snapshot.candidates.get(fid, [])
-            if flow.target_path or not paths:
-                result[fid] = Action.keep()
-                continue
-            best = min(paths, key=lambda path: self._score(snapshot, path))
-            if not flow.service_path:
-                result[fid] = Action.route(best)
-                continue
-            current_life = self._lifetime(snapshot, flow.service_path)
-            best_life = self._lifetime(snapshot, best)
-            should_switch = (
-                best != flow.service_path
-                and current_life < self.switch_threshold
-                and best_life > current_life + self.switch_margin
-            )
-            result[fid] = Action.route(best) if should_switch else Action.keep()
-        return result
-
-
-# 核心比较组包含六种信息/协调层次。旧演示策略保留别名，避免改写历史结果。
+# 核心比较组包含六种信息/协调层次。
 BASELINE_NAMES = ('shortest', 'persistent_shortest', 'delay_bounded', 'pat_aware',
                   'geometry_aware', 'centralized_greedy')
 POLICY_REGISTRY = dict(zip(BASELINE_NAMES, (ShortestPathPolicy, PersistentShortestPolicy,
                                           DelayBoundedPolicy, PATAwarePolicy,
                                           GeometryAwarePolicy, CentralizedGreedyPolicy)))
-POLICY_REGISTRY.update(keep_shortest_hops=KeepShortestPolicy, proactive=ProactivePolicy)
-POLICY_REGISTRY['hybrid_pool'] = None  # 延迟导入，避免联合选择器继承带来的循环。
 
 
 def make_policy(name: str, parameters: dict | None = None):
@@ -344,9 +283,6 @@ def make_policy(name: str, parameters: dict | None = None):
     if parameters is not None and not isinstance(parameters, dict):
         raise ValueError('基线参数必须为字典')
     try:
-        if name == 'hybrid_pool':
-            from leo_routing.baseline.hybrid_policy import HybridPoolPolicy
-            return HybridPoolPolicy(**(parameters or {}))
         return POLICY_REGISTRY[name](**(parameters or {}))
     except TypeError as error:
         raise ValueError(f'{name} 参数错误：{error}') from error

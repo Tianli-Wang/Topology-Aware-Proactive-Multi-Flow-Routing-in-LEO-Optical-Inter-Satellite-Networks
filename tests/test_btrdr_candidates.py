@@ -1,6 +1,6 @@
 """验证 BTRDR 候选预算、物理绑定和 max–sum 排序。"""
 
-from leo_routing.baseline.btrdr_candidates import btrdr_candidate_snapshot
+from leo_routing.core.candidates import btrdr_candidate_snapshot
 from leo_routing.core.models import Edge, Flow, LinkState, Snapshot
 
 

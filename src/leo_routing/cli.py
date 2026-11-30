@@ -112,7 +112,7 @@ def main(argv: list[str] | None = None) -> None:
             if name == "simulate":
                 command.add_argument("--policy", choices=tuple(POLICY_REGISTRY), default="shortest")
             elif name == 'compare':
-                command.add_argument('--policies', nargs='+', choices=BASELINE_NAMES + ('hybrid_pool',), default=list(BASELINE_NAMES))
+                command.add_argument('--policies', nargs='+', choices=BASELINE_NAMES, default=list(BASELINE_NAMES))
             else:
                 command.add_argument("--checkpoint", type=Path, required=True)
                 command.add_argument("--order-seed", type=int, default=None)
@@ -181,10 +181,6 @@ def main(argv: list[str] | None = None) -> None:
         env = _make_environment(args.seed, raw)
 
 
-        # 这两个旧演示策略读取预生成的候选路径，关闭候选生成时无法正常工作。
-        if (args.command == 'simulate' and args.policy in ('keep_shortest_hops', 'proactive')
-                and not env.config.generate_candidates):
-            raise ValueError('旧演示策略依赖预建候选，请设置 generate_candidates=true')
         # 显式配置覆盖检查点中的环境设定时，使加载策略使用环境实际的拒绝动作开关。
         if policy is not None and args.config is not None:
             policy.allow_rejection = env.config.allow_rejection

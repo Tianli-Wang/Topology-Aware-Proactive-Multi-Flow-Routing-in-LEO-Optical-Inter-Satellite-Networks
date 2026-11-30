@@ -164,14 +164,13 @@ def test_centralized_greedy_reserves_terminals_and_does_not_mutate_snapshot():
     assert coordinated_env.step(actions).events["invalid"] == 0
 
 
-@pytest.mark.parametrize('policy_name', ['centralized_greedy', 'hybrid_pool'])
-def test_centralized_greedy_shares_one_pat_instead_of_reserving_edge_twice(policy_name):
+def test_centralized_greedy_shares_one_pat_instead_of_reserving_edge_twice():
     edge = Edge(0, 0, 1, 0)
     geometry = ContactPlan((0, 1), (Contact(edge),))
     env = RoutingEnv(EnvConfig(delta_t=1, pat_duration=2), geometry, ScriptedTraffic())
     for fid in (0, 1):
         env.add_flow(Flow(fid, 0, 1, 0., 100., 100., 1.))
-    actions = make_policy(policy_name).select(env.observe())
+    actions = make_policy('centralized_greedy').select(env.observe())
     assert actions[0].path == (edge,) and actions[1].path == (edge,)
     result = env.step(actions)
     assert result.events["pat_starts"] == 1
@@ -179,8 +178,7 @@ def test_centralized_greedy_shares_one_pat_instead_of_reserving_edge_twice(polic
 
 
 @pytest.mark.parametrize("protocol,expected_switch", [("make_before_break", False), ("break_before_make", True)])
-@pytest.mark.parametrize('policy_name', ['centralized_greedy', 'hybrid_pool'])
-def test_coordinated_access_switch_honors_current_protocol(protocol, expected_switch, policy_name):
+def test_coordinated_access_switch_honors_current_protocol(protocol, expected_switch):
     """只有一个地面端口时，MBB不能释放旧接入；BBM可在获批后释放。"""
     old = (Edge(0, 4, 2, 0), Edge(0, 0, 1, 0), Edge(1, 4, 3, 0))
     new = (Edge(1, 4, 2, 0), old[1], Edge(0, 4, 3, 0))
@@ -192,7 +190,7 @@ def test_coordinated_access_switch_honors_current_protocol(protocol, expected_sw
     env = RoutingEnv(EnvConfig(delta_t=2, pat_duration=1, light_speed=1, switch_protocol=protocol), geometry, ScriptedTraffic())
     env.add_flow(Flow(0, 2, 3, 0., 1000., 1000., 1.))
     env.step({0: Action.route(old)})
-    action = make_policy(policy_name).select(env.observe())[0]
+    action = make_policy('centralized_greedy').select(env.observe())[0]
     if expected_switch:
         assert action.path == new
     else:
