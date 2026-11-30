@@ -1,4 +1,4 @@
-"""验证平均奖励数学边界、联合采样和连续训练，不以损失下降冒充收敛。"""
+"""验证 GAE 数学边界、异构图特征输入、连续训练状态不重置及策略加载。"""
 
 from copy import deepcopy
 import math
@@ -8,11 +8,11 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from leo_routing.learning.graph import build_graph
-from leo_routing.learning.model import GraphActorCritic
+from leo_routing.learning.graph import build_hetero_graph
+from leo_routing.learning.hetero_model import HeteroFlowActorCritic
 from leo_routing.learning.rollout import average_reward_gae, joint_probability_ratio
 from leo_routing.learning.trainer import TrainConfig, collect_rollout, load_policy, train
-from leo_routing.core.models import Edge, Flow, LinkState, Snapshot
+from leo_routing.core.models import Action, Edge, Flow, LinkState, Snapshot
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -25,14 +25,14 @@ def small_graph_threads():
 
 
 def example_snapshot(with_flows=True):
-    """构造两条流共享同一候选物理边，动作仍由独立分类分布采样。"""
+    """构造两条流共享同一候选物理边，用于验证异构图构图与逐流采样重放。"""
     edge = Edge(0, 0, 1, 0)
     flows = {fid: Flow(fid, 0, 1, 0.0, 10.0, 10.0, 2.0) for fid in (1, 2)}
     if not with_flows:
         flows = {}
     return Snapshot(0.0, 0, {edge: LinkState(edge)}, flows,
                     {fid: [(edge,)] for fid in flows}, {edge: True}, {edge: 12.0},
-                    12.0, 0.0)
+                    12.0, 0.0, distance_m={edge: 1_000_000.0}, pat_duration_s={edge: 2.0})
 
 
 def test_lambda_one_retains_continuing_bootstrap():
@@ -64,14 +64,14 @@ def test_joint_ratio_is_product_over_flows():
 
 def test_original_sample_log_probability_is_replayable():
     torch.manual_seed(42)
-    graph = build_graph(example_snapshot(), allow_rejection=False)
-    model = GraphActorCritic(hidden_dim=8, message_steps=1)
-    decision = model.act(graph)
-    replay_log, replay_value, _ = model.evaluate(graph, decision.action_indices)
-    # 原始请求尚未经环境仲裁，重算其概率必须与采样时严格一致。
-    torch.testing.assert_close(decision.joint_log_prob, replay_log)
-    torch.testing.assert_close(decision.value, replay_value)
-    assert len(decision.actions) == 2
+    graph = build_hetero_graph(example_snapshot(), allow_cancel=True)
+    model = HeteroFlowActorCritic(hidden_dim=8, arch="r3_hetero")
+    mask = torch.tensor([True, True])
+    dist = model.masked_distribution(graph, 0, mask)
+    choice = dist.sample()
+    replay_dist = model.masked_distribution(graph, 0, mask)
+    torch.testing.assert_close(dist.log_prob(choice), replay_dist.log_prob(choice))
+    assert len(graph.actions) == 2
     assert all(len(actions) == 2 for actions in graph.actions)  # KEEP + 一条路径。
 
 
@@ -82,18 +82,18 @@ def test_graph_exposes_physical_distance_to_policy():
     edge = next(iter(short.links))
     short.distance_m[edge] = 1_000_000.0
     long.distance_m[edge] = 2_000_000.0
-    assert not torch.equal(build_graph(short).features, build_graph(long).features)
+    g_short = build_hetero_graph(short)
+    g_long = build_hetero_graph(long)
+    assert not torch.equal(g_short.edge_features, g_long.edge_features)
+    assert not torch.equal(g_short.path_features, g_long.path_features)
 
 
 def test_empty_flow_set_has_unit_joint_probability_and_trainable_critic():
-    graph = build_graph(example_snapshot(with_flows=False))
-    model = GraphActorCritic(hidden_dim=8, message_steps=1)
-    decision = model.act(graph)
-    assert decision.actions == {}
-    assert decision.action_indices == ()
-    assert float(decision.joint_log_prob) == 0.0
-    assert float(decision.entropy) == 0.0
-    decision.value.backward()
+    graph = build_hetero_graph(example_snapshot(with_flows=False))
+    model = HeteroFlowActorCritic(hidden_dim=8, arch="r3_hetero")
+    value = model.value(graph)
+    assert graph.flow_ids == ()
+    value.backward()
     assert any(parameter.grad is not None for parameter in model.critic_head.parameters())
 
 
@@ -104,7 +104,11 @@ class ContinuingTestEnv:
         self.time = 0.0
         self.step_index = 0
         self.reset_count = 0
-        self.config = SimpleNamespace(allow_rejection=False)
+        self.config = SimpleNamespace(
+            allow_rejection=False,
+            event_driven=True,
+            relay_processing_s=0.0,
+        )
 
     def reset(self, seed=None):
         self.reset_count += 1
@@ -119,29 +123,51 @@ class ContinuingTestEnv:
         snapshot.phase = (self.time % 12) / 12
         return snapshot
 
-    def step(self, actions):
+    def preview_action(self, snapshot, fid: int, action: Action):
+        return snapshot
+
+    def step(self, actions, *, order=None, discount_rate=None):
+        del order, discount_rate
         self.time += 1.0
         self.step_index += 1
-        return SimpleNamespace(reward=math.sin(self.time) - len(actions),
-                               terminated=False, truncated=False)
+        return SimpleNamespace(
+            discounted_reward=math.sin(self.time) - len(actions),
+            duration_s=1.0,
+            terminated=False,
+            truncated=False,
+        )
 
 
 def test_adjacent_rollouts_do_not_reset_or_zero_bootstrap():
     env = ContinuingTestEnv()
-    model = GraphActorCritic(hidden_dim=8, message_steps=1)
-    first = collect_rollout(env, model, 3)
+    model = HeteroFlowActorCritic(hidden_dim=8, arch="r3_hetero")
+    config = TrainConfig(
+        rollout_steps=3,
+        hidden_dim=8,
+        btrdr_candidates=False,
+        arch="r3_hetero",
+        order_mode="random",
+    )
+    first = collect_rollout(env, model, 3, config)
     with torch.no_grad():
-        actual_value = float(model.value(build_graph(env.observe(), False)))
+        actual_value = float(model.value(build_hetero_graph(env.observe(), allow_cancel=True)))
     assert first.bootstrap_value == pytest.approx(actual_value)
-    collect_rollout(env, model, 4)
+    collect_rollout(env, model, 4, config)
     assert env.time == 7.0
     assert env.reset_count == 0
 
 
 def test_training_updates_parameters_and_loads_policy(tmp_path):
     env = ContinuingTestEnv()
-    config = TrainConfig(rollout_steps=3, updates=2, epochs=2,
-                         hidden_dim=8, message_steps=1)
+    config = TrainConfig(
+        rollout_steps=3,
+        updates=2,
+        epochs=2,
+        hidden_dim=8,
+        btrdr_candidates=False,
+        arch="r3_hetero",
+        order_mode="random",
+    )
     summary = train(env, config, tmp_path)
     assert env.reset_count == 0
     assert summary["final_environment_time"] == 6.0
@@ -149,8 +175,13 @@ def test_training_updates_parameters_and_loads_policy(tmp_path):
     assert summary["parameter_l2_change"] > 0
     assert summary["actor_parameter_l2_change"] > 0
     policy = load_policy(tmp_path / "checkpoint.pt", allow_rejection=False)
-    assert policy.environment_config == {"allow_rejection": False}
-    assert set(policy.select(env.observe())) == {1, 2}
+    assert policy.environment_config == {
+        "allow_rejection": False,
+        "event_driven": True,
+        "relay_processing_s": 0.0,
+    }
+    step_res = policy.step(env, env.observe())
+    assert step_res.duration_s == 1.0
     assert len((tmp_path / "training.jsonl").read_text(encoding="utf-8").splitlines()) == 2
     with pytest.raises(FileExistsError):
         train(env, config, tmp_path)

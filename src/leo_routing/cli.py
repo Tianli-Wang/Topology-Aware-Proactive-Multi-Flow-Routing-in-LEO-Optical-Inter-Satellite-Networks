@@ -96,7 +96,7 @@ def main(argv: list[str] | None = None) -> None:
     build.add_argument("--config", type=Path, default=Path("configs/constellation_small.json"))
     build.add_argument("--output", type=Path, default=None)
     for name, help_text in (("simulate", "运行非学习基线"), ('compare', '按相同种子批量比较六种基线'),
-                            ("train", "运行最小平均奖励图策略训练"),
+                            ("train", "运行连续物理时间异构图 GNN–MAPPO 训练"),
                             ("evaluate", "加载训练权重并在独立场景上评估")):
         command = commands.add_parser(name, help=help_text)
         if name == 'compare':
@@ -119,9 +119,9 @@ def main(argv: list[str] | None = None) -> None:
         else:
             command.add_argument("--updates", type=_positive_int, default=None)
             command.add_argument("--rollout-steps", type=_positive_int, default=None)
-            command.add_argument("--order-mode", choices=("legacy", "random", "arrival", "reverse"))
+            command.add_argument("--order-mode", choices=("random", "arrival", "reverse"))
             command.add_argument("--order-seed", type=int, default=None)
-            command.add_argument("--arch", choices=("r3_hetero", "r2_attention", "legacy_homo"), default=None)
+            command.add_argument("--arch", choices=("r3_hetero", "r2_attention"), default=None)
             command.add_argument("--clip-mode", choices=("per_flow", "joint"), default=None)
             command.add_argument("--ablate-share", action="store_true", help="消融同边共享消息 m^share")
             command.add_argument("--ablate-port", action="store_true", help="消融端口争用消息 m^port")

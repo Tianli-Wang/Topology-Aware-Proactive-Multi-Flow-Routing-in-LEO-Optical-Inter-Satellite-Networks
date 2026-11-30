@@ -387,3 +387,21 @@ class HeteroFlowActorCritic(nn.Module):
 
         logits = torch.cat(logit_parts, dim=0)
         return Categorical(logits=logits.masked_fill(~mask.to(device), -torch.inf))
+
+
+def build_actor_critic(
+    arch: str = "r3_hetero",
+    hidden_dim: int = 64,
+    *,
+    ablate_share: bool = False,
+    ablate_port: bool = False,
+) -> HeteroFlowActorCritic:
+    """统一模型工厂：按架构名创建 R3 双通路异构图或 R2 无关系注意力图模型。"""
+    if arch not in ("r3_hetero", "r2_attention"):
+        raise ValueError(f"未知模型架构：{arch}")
+    return HeteroFlowActorCritic(
+        hidden_dim=hidden_dim,
+        arch=arch,
+        ablate_share=ablate_share,
+        ablate_port=ablate_port,
+    )

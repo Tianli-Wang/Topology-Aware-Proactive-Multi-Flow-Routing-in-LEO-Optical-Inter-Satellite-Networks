@@ -10,7 +10,7 @@ torch = pytest.importorskip("torch")
 from leo_routing.core.models import Action, Edge
 from leo_routing.core.config import CostWeights, EnvConfig
 from leo_routing.core.environment import RoutingEnv
-from leo_routing.learning.model import GraphActorCritic
+from leo_routing.learning.hetero_model import HeteroFlowActorCritic
 from leo_routing.learning.trainer import TrainConfig, load_policy, sample_round, train
 from leo_routing.scenario.traffic import ScriptedTraffic
 from test_environment import TestGeometry, task
@@ -57,9 +57,11 @@ def test_random_round_replay_and_training(tmp_path):
     env = make_round_env({edge: 1}, flows=[task(0), task(1)], heartbeat=1, slots=1)
     snapshot = env.observe()
     snapshot.candidates = {0: [(edge,)], 1: [(edge,)]}
-    model = GraphActorCritic(8, 1)
+    model = HeteroFlowActorCritic(8, arch="r3_hetero")
     with torch.no_grad():
-        order, actions, samples = sample_round(env, model, snapshot, random.Random(3), "random")
+        order, actions, samples = sample_round(
+            env, model, snapshot, random.Random(3), "random", arch="r3_hetero"
+        )
         assert order == tuple(random.Random(3).sample([0, 1], 2))
         for sample in samples:
             distribution = model.masked_distribution(sample.graph, sample.flow_index, sample.mask)
@@ -76,8 +78,20 @@ def test_random_round_replay_and_training(tmp_path):
         return state
 
     env.observe = observe_with_candidates
-    summary = train(env, TrainConfig(rollout_steps=4, updates=1, epochs=1, hidden_dim=8,
-                                     order_mode="random", order_seed=3), tmp_path)
+    summary = train(
+        env,
+        TrainConfig(
+            rollout_steps=4,
+            updates=1,
+            epochs=1,
+            hidden_dim=8,
+            order_mode="random",
+            order_seed=3,
+            btrdr_candidates=False,
+            arch="r3_hetero",
+        ),
+        tmp_path,
+    )
     assert math.isfinite(summary["last_update"]["loss"])
     policy = load_policy(tmp_path / "checkpoint.pt", order_seed=9)
     assert policy.step(env, env.observe()).events["invalid"] == 0

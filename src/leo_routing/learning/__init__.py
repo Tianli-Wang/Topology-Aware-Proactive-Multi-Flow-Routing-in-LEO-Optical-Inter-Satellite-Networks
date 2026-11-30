@@ -1,4 +1,4 @@
-"""平均奖励图策略原型；导入基础仿真包时不强制加载 PyTorch。"""
+"""连续物理时间异构图 GNN–MAPPO 学习模块；导入基础仿真包时不强制加载 PyTorch。"""
 
 from .trainer import TrainConfig, load_policy, train
 

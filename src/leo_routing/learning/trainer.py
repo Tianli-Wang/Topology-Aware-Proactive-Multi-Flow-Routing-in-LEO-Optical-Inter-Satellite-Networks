@@ -1,11 +1,10 @@
-"""连续物理时间图多智能体 PPO（GNN–MAPPO）及平均奖励对照训练器。
+"""连续物理时间异构图多智能体 PPO（GNN–MAPPO）训练与评估器。
 
 对齐论文 v12 第 IV–V 节：
-1. 支持三种模型架构：r3_hetero（双通路异构图主方法）、r2_attention（无关系注意力对照）、
-   legacy_homo（历史同构图兼容原型）；
+1. 支持两种异构图架构：r3_hetero（双通路异构图主方法）与 r2_attention（无关系注意力对照）；
 2. 逐流顺序采样与临时资源核验：支持随机排列 / 到达顺序 / 逆序，严保 0 物理违例；
 3. 连续物理时间 GAE（式(34)–(35)）：Critic 拟合未标准化团队回报，Actor 支持优势标准化、
-   逐流裁剪（式(37)）与整轮联合概率比裁剪（E4 对照），并输出完整机制诊断指标。
+   逐流裁剪（式(37)）与整轮联合概率比裁剪（Proto-Order 对照），并输出完整机制诊断指标。
 """
 
 from __future__ import annotations
@@ -23,9 +22,9 @@ import torch
 
 from leo_routing.core.candidates import btrdr_candidate_snapshot
 from leo_routing.core.models import ActionKind
-from .graph import HETERO_FLOW_DIM, build_graph, build_hetero_graph
-from .model import GraphActorCritic, build_actor_critic
-from .rollout import Rollout, average_reward_gae, continuous_time_gae, joint_probability_ratio
+from .graph import HETERO_FLOW_DIM, build_hetero_graph
+from .hetero_model import build_actor_critic
+from .rollout import Rollout, continuous_time_gae
 
 LEGACY_HETERO_FLOW_DIM = 10
 
@@ -35,14 +34,13 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class TrainConfig:
-    """GNN–MAPPO 训练超参数配置；默认值兼容冒烟测试与历史检查点。"""
+    """论文 v12 连续物理时间异构图 GNN–MAPPO 训练超参数配置。"""
 
     rollout_steps: int = 32
     updates: int = 2
     epochs: int = 2
     learning_rate: float = 3e-4
     hidden_dim: int = 32
-    message_steps: int = 2
     gae_lambda: float = 0.95
     clip_epsilon: float = 0.2
     entropy_coefficient: float = 0.01
@@ -50,12 +48,11 @@ class TrainConfig:
     max_grad_norm: float = 0.5
     seed: int = 7
     torch_num_threads: int = 1
-    order_mode: str = "legacy"
+    order_mode: str = "random"
     order_seed: int = 17
     discount_rate: float = 0.01
     btrdr_candidates: bool = True
-    # 以下字段对应论文 v12 异构双通路主线及 E4/E5 消融开关，保留默认值确保向后兼容。
-    arch: str = "legacy_homo"
+    arch: str = "r3_hetero"
     ablate_share: bool = False
     ablate_port: bool = False
     use_lookahead: bool = True
@@ -64,12 +61,10 @@ class TrainConfig:
     device: str = "cpu"
 
     def __post_init__(self):
-        if self.order_mode not in ("legacy", "random", "arrival", "reverse"):
-            raise ValueError("未知轮内排序模式")
-        if self.arch not in ("legacy_homo", "r3_hetero", "r2_attention"):
-            raise ValueError("arch 必须是 legacy_homo、r3_hetero 或 r2_attention")
-        if self.arch != "legacy_homo" and self.order_mode == "legacy":
-            raise ValueError("异构图架构 r3_hetero/r2_attention 须搭配逐流顺序模式（如 random/arrival）")
+        if self.order_mode not in ("random", "arrival", "reverse"):
+            raise ValueError("未知轮内排序模式：须为 random、arrival 或 reverse")
+        if self.arch not in ("r3_hetero", "r2_attention"):
+            raise ValueError("arch 必须是 r3_hetero 或 r2_attention")
         if self.clip_mode not in ("per_flow", "joint"):
             raise ValueError("clip_mode 必须是 per_flow 或 joint")
         if self.device not in ("cpu", "cuda", "auto"):
@@ -80,8 +75,6 @@ class TrainConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} 必须是正整数")
-        if self.message_steps < 0 or not isinstance(self.message_steps, int):
-            raise ValueError("message_steps 必须是非负整数")
         if not 0 <= self.gae_lambda <= 1 or not 0 < self.clip_epsilon < 1:
             raise ValueError("gae_lambda 或 clip_epsilon 超出有效范围")
         for name in ("learning_rate", "max_grad_norm"):
@@ -116,20 +109,6 @@ def _resolve_device(device_spec: str) -> torch.device:
     return torch.device(device_spec)
 
 
-def _build_policy_graph(
-    snapshot,
-    *,
-    allow_rejection: bool,
-    ordered: bool,
-    arch: str,
-    use_lookahead: bool,
-):
-    """按模型架构选择构造四层异构图或兼容同构图。"""
-    if arch in ("r3_hetero", "r2_attention"):
-        return build_hetero_graph(snapshot, allow_cancel=ordered, use_lookahead=use_lookahead)
-    return build_graph(snapshot, allow_rejection and not ordered, allow_cancel=ordered)
-
-
 def sample_round(
     env,
     model,
@@ -138,10 +117,11 @@ def sample_round(
     order_mode,
     deterministic: bool = False,
     *,
-    arch: str = "legacy_homo",
+    arch: str = "r3_hetero",
     use_lookahead: bool = True,
 ):
     """按给定轮内顺位逐流生成动作，每步后立即刷新临时资源记录与图消息。"""
+    del arch
     flow_ids = sorted(snapshot.flows)
     if order_mode == "random":
         order = tuple(order_rng.sample(flow_ids, len(flow_ids)))
@@ -155,13 +135,7 @@ def sample_round(
         )
     actions, samples = {}, []
     for fid in order:
-        graph = _build_policy_graph(
-            snapshot,
-            allow_rejection=False,
-            ordered=True,
-            arch=arch,
-            use_lookahead=use_lookahead,
-        )
+        graph = build_hetero_graph(snapshot, allow_cancel=True, use_lookahead=use_lookahead)
         index = graph.flow_ids.index(fid)
         options = graph.actions[index]
         previews = [env.preview_action(snapshot, fid, option) for option in options]
@@ -207,130 +181,55 @@ def sample_round(
 def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rollout:
     """从当前物理状态继续采样；不 reset，也不因单流完成而截断网络过程。"""
     rollout = Rollout()
-    allow_rejection = env.config.allow_rejection
-    ordered = config is not None and config.order_mode != "legacy"
-    arch = config.arch if config is not None else "legacy_homo"
-    use_lookahead = config.use_lookahead if config is not None else True
-    use_btrdr = config.btrdr_candidates if config is not None else True
+    cfg = config or TrainConfig()
+    if order_rng is None:
+        order_rng = random.Random(cfg.order_seed)
     with torch.no_grad():
         for _ in range(length):
             snapshot = env.observe()
-            if ordered and use_btrdr:
+            if cfg.btrdr_candidates:
                 snapshot = btrdr_candidate_snapshot(
                     snapshot,
                     processing_s=env.config.relay_processing_s,
-                    use_lookahead=use_lookahead,
+                    use_lookahead=cfg.use_lookahead,
                 )
-            graph = _build_policy_graph(
+            graph = build_hetero_graph(snapshot, allow_cancel=True, use_lookahead=cfg.use_lookahead)
+            # 集中 Critic 在抽取排列前读取轮首全网图，自然对均匀排列取期望。
+            rollout.values.append(float(model.value(graph)))
+            t_start = perf_counter()
+            order, actions, samples = sample_round(
+                env,
+                model,
                 snapshot,
-                allow_rejection=allow_rejection,
-                ordered=ordered,
-                arch=arch,
-                use_lookahead=use_lookahead,
+                order_rng,
+                cfg.order_mode,
+                arch=cfg.arch,
+                use_lookahead=cfg.use_lookahead,
             )
-            if ordered:
-                # 集中 Critic 在抽取排列前读取轮首全网图，自然对均匀排列取期望。
-                rollout.values.append(float(model.value(graph)))
-                t_start = perf_counter()
-                order, actions, samples = sample_round(
-                    env,
-                    model,
-                    snapshot,
-                    order_rng,
-                    config.order_mode,
-                    arch=arch,
-                    use_lookahead=use_lookahead,
-                )
-                rollout.round_decode_ms.append((perf_counter() - t_start) * 1000.0)
-                result = env.step(actions, order=order, discount_rate=config.discount_rate)
-                rollout.flow_samples.append(samples)
-                rollout.rewards.append(result.discounted_reward)
-                rollout.durations.append(result.duration_s)
-            else:
-                decision = model.act(graph)
-                result = env.step(decision.actions)
-                rollout.action_indices.append(decision.action_indices)
-                rollout.log_probabilities.append(float(decision.joint_log_prob))
-                rollout.values.append(float(decision.value))
-                rollout.rewards.append(float(result.reward))
+            rollout.round_decode_ms.append((perf_counter() - t_start) * 1000.0)
+            result = env.step(actions, order=order, discount_rate=cfg.discount_rate)
+            rollout.flow_samples.append(samples)
+            rollout.rewards.append(result.discounted_reward)
+            rollout.durations.append(result.duration_s)
             if result.terminated or result.truncated:
                 raise RuntimeError("持续运行训练器要求环境不在 rollout 内终止或截断")
             rollout.graphs.append(graph)
         # 片段截断时利用末端真实下一状态的 Critic 估值补全后续回报（Bootstrap）。
         last_snapshot = env.observe()
-        if ordered and use_btrdr:
+        if cfg.btrdr_candidates:
             last_snapshot = btrdr_candidate_snapshot(
                 last_snapshot,
                 processing_s=env.config.relay_processing_s,
-                use_lookahead=use_lookahead,
+                use_lookahead=cfg.use_lookahead,
             )
-        last_graph = _build_policy_graph(
-            last_snapshot,
-            allow_rejection=allow_rejection,
-            ordered=ordered,
-            arch=arch,
-            use_lookahead=use_lookahead,
+        last_graph = build_hetero_graph(
+            last_snapshot, allow_cancel=True, use_lookahead=cfg.use_lookahead
         )
         rollout.bootstrap_value = float(model.value(last_graph))
     return rollout
 
 
 def _update(model, optimizer, rollout: Rollout, config: TrainConfig) -> dict:
-    if config.order_mode != "legacy":
-        return _update_ordered(model, optimizer, rollout, config)
-    device = next(model.parameters()).device
-    rewards = torch.tensor(rollout.rewards, dtype=torch.float32, device=device)
-    old_values = torch.tensor(rollout.values, dtype=torch.float32, device=device)
-    old_logs = torch.tensor(rollout.log_probabilities, dtype=torch.float32, device=device)
-    reward_baseline = float(rewards.mean())
-    advantages, targets = average_reward_gae(
-        rewards, old_values, rollout.bootstrap_value, reward_baseline, config.gae_lambda
-    )
-    # 平均奖励分支：固定此批次目标均值为零，仅消除全局常数平移自由度，不改优势。
-    targets = (targets - targets.mean()).detach()
-    advantages = advantages.detach()
-    diagnostics = {}
-    for _ in range(config.epochs):
-        evaluated = [
-            model.evaluate(graph, actions)
-            for graph, actions in zip(rollout.graphs, rollout.action_indices)
-        ]
-        new_logs = torch.stack([item[0] for item in evaluated])
-        values = torch.stack([item[1] for item in evaluated])
-        entropy = torch.stack([item[2] for item in evaluated]).mean()
-        ratio = joint_probability_ratio(new_logs, old_logs)
-        unclipped = ratio * advantages
-        clipped = ratio.clamp(1 - config.clip_epsilon, 1 + config.clip_epsilon) * advantages
-        actor_loss = -torch.minimum(unclipped, clipped).mean()
-        value_loss = (values - targets).square().mean()
-        loss = (
-            actor_loss
-            + config.value_coefficient * value_loss
-            - config.entropy_coefficient * entropy
-        )
-        if not torch.isfinite(loss):
-            raise FloatingPointError("PPO 损失出现非有限值，请减小更新幅度并检查联合概率比")
-        optimizer.zero_grad()
-        loss.backward()
-        gradient_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
-        if not torch.isfinite(gradient_norm):
-            raise FloatingPointError("PPO 梯度出现非有限值")
-        optimizer.step()
-        diagnostics = {
-            "loss": float(loss.detach()),
-            "actor_loss": float(actor_loss.detach()),
-            "value_loss": float(value_loss.detach()),
-            "entropy": float(entropy.detach()),
-            "gradient_norm": float(gradient_norm),
-            "joint_ratio_min": float(ratio.min().detach()),
-            "joint_ratio_max": float(ratio.max().detach()),
-            "mean_reward": reward_baseline,
-            "bootstrap_value": rollout.bootstrap_value,
-        }
-    return diagnostics
-
-
-def _update_ordered(model, optimizer, rollout: Rollout, config: TrainConfig) -> dict:
     """基于连续物理时间 GAE 更新逐流 MAPPO（支持逐流裁剪与整轮联合裁剪对照）。"""
     device = next(model.parameters()).device
     rewards = torch.tensor(rollout.rewards, dtype=torch.float32, device=device)
@@ -471,8 +370,8 @@ def _update_ordered(model, optimizer, rollout: Rollout, config: TrainConfig) -> 
 
 def train(env, config: TrainConfig, output_dir: Path | str) -> dict:
     """训练当前环境并保存 checkpoint；调用方决定何时显式 reset。"""
-    if config.order_mode != "legacy" and not env.config.event_driven:
-        raise ValueError("逐流 MAPPO 训练需要启用 event_driven")
+    if not env.config.event_driven:
+        raise ValueError("逐流异构图 MAPPO 训练需要启用 event_driven")
     order_rng = random.Random(config.order_seed)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -488,8 +387,6 @@ def train(env, config: TrainConfig, output_dir: Path | str) -> dict:
         model = build_actor_critic(
             arch=config.arch,
             hidden_dim=config.hidden_dim,
-            message_steps=config.message_steps,
-            typed_critic=(config.order_mode != "legacy"),
             ablate_share=config.ablate_share,
             ablate_port=config.ablate_port,
         ).to(device)
@@ -520,11 +417,7 @@ def train(env, config: TrainConfig, output_dir: Path | str) -> dict:
             for name, p in model.named_parameters()
             if name.startswith("actor_")
         ])
-        algo_name = (
-            "average_reward_graph_joint_ppo_prototype"
-            if config.order_mode == "legacy"
-            else f"continuous_time_sequential_{config.arch}_mappo"
-        )
+        algo_name = f"continuous_time_sequential_{config.arch}_mappo"
         summary = {
             "algorithm": algo_name,
             "config": asdict(config),
@@ -574,11 +467,11 @@ class LoadedPolicy:
         deterministic: bool,
         environment_config: dict | None = None,
         scenario_config: dict | None = None,
-        order_mode: str = "legacy",
+        order_mode: str = "random",
         order_seed: int = 17,
-        btrdr_candidates: bool = False,
+        btrdr_candidates: bool = True,
         *,
-        arch: str = "legacy_homo",
+        arch: str = "r3_hetero",
         use_lookahead: bool = True,
     ):
         self.model = model.eval()
@@ -593,9 +486,7 @@ class LoadedPolicy:
         self.use_lookahead = use_lookahead
 
     def step(self, env, snapshot):
-        """按权重对应的执行协议推进环境，避免顺序策略落到旧仲裁器。"""
-        if self.order_mode == "legacy":
-            return env.step(self.select(snapshot))
+        """按检查点对应的逐流顺序执行协议推进环境。"""
         if self.btrdr_candidates:
             snapshot = btrdr_candidate_snapshot(
                 snapshot,
@@ -614,15 +505,6 @@ class LoadedPolicy:
                 use_lookahead=self.use_lookahead,
             )
         return env.step(actions, order=order)
-
-    def select(self, snapshot):
-        if self.order_mode != "legacy":
-            raise ValueError("逐流策略需要调用 step(env, snapshot) 以核验轮内资源")
-        with torch.no_grad():
-            return self.model.act(
-                build_graph(snapshot, self.allow_rejection),
-                deterministic=self.deterministic,
-            ).actions
 
 
 def _migrate_legacy_hetero_state(
@@ -657,29 +539,21 @@ def load_policy(
     *,
     device: str = "cpu",
 ) -> LoadedPolicy:
-    """读取本框架生成的权重，兼容历史同构检查点、旧 10 维异构检查点与当前 v12 异构双通路检查点。"""
+    """读取 v12 异构图检查点（兼容旧 10 维流特征检查点迁移）。"""
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    config = TrainConfig(**saved["config"])
-    typed_critic = False
-    if config.arch == "legacy_homo":
-        typed_critic = (
-            saved["model_state"]["critic_head.0.weight"].shape[1] == 3 * config.hidden_dim + 3
-        )
-    state_dict = saved["model_state"]
-    if config.arch in ("r3_hetero", "r2_attention"):
-        state_dict = _migrate_legacy_hetero_state(state_dict, config.hidden_dim)
+    raw_cfg = {k: v for k, v in saved["config"].items() if k != "message_steps"}
+    config = TrainConfig(**raw_cfg)
+    state_dict = _migrate_legacy_hetero_state(saved["model_state"], config.hidden_dim)
     target_device = _resolve_device(device)
     model = build_actor_critic(
         arch=config.arch,
         hidden_dim=config.hidden_dim,
-        message_steps=config.message_steps,
-        typed_critic=typed_critic,
         ablate_share=config.ablate_share,
         ablate_port=config.ablate_port,
     ).to(target_device)
     model.load_state_dict(state_dict)
     if allow_rejection is None:
-        allow_rejection = saved.get("allow_rejection", True)
+        allow_rejection = saved.get("allow_rejection", False)
     return LoadedPolicy(
         model,
         allow_rejection,
@@ -688,7 +562,7 @@ def load_policy(
         saved.get("scenario_config"),
         config.order_mode,
         config.order_seed if order_seed is None else order_seed,
-        saved["config"].get("btrdr_candidates", False),
+        saved["config"].get("btrdr_candidates", True),
         arch=config.arch,
         use_lookahead=config.use_lookahead,
     )

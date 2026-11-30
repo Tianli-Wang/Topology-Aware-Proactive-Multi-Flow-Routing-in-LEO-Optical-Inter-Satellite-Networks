@@ -1,8 +1,7 @@
-"""将同一决策快照转换为流—动作路径—物理链路—终端关系图。
+"""将同一决策快照转换为论文 v12 四层结构化异构拓扑信息图。
 
-本模块只读取当前状态与可预测几何，不读取未来实际业务到达。
-为先验证学习闭环，所有 Actor 共享完整图；这尚不是通信受限的局部
-执行实现。后续可在此处加入每条流的可见子图与消息传播范围约束。
+显式构建业务流、候选绑定路径、物理边与激光终端四类实体张量及其关联索引；
+仅读取当前状态与（开启前瞻时的）可预测星历窗口，不读取未来业务到达。
 """
 
 from __future__ import annotations
@@ -15,19 +14,6 @@ import torch
 from leo_routing.core.candidates import path_readiness_features
 from leo_routing.core.models import Action, LinkStatus, Snapshot
 
-
-FEATURE_DIM = 20
-"""同构/统一注意力图节点特征总维度（共 20 维）。
-
-- `[0..4]` 节点类型独热编码（`0` 全局、`1` 流、`2` 动作、`3` 链路、`4` 终端）
-- `[5..14]` 各节点类型的物理特征槽位（不足部分补 `0.0`）：
-  - 全局(`0`)：`[5..6]` 主周期 `sin/cos`、`[7]` `log1p(horizon)`、`[8]` `log1p(流数)`、`[9]` `log1p(链路数)`、`[10..13]` 前 2 个外生相位 `sin/cos`
-  - 流(`1`)：`[5]` `log1p(剩余数据)/20`、`[6]` `log1p(速率)/20`、`[7]` `log1p(已等待时长)`、`[8]` `log1p(理想剩余传输时长)`、`[9]` `ever_served`、`[10]` 存在 `service_path`、`[11]` 存在 `target_path`
-  - 动作(`2`)：`[5]` `is_keep`、`[6]` `is_reject`、`[7]` 含路径动作标志、`[8]` 跳数`/10`、`[9]` `ACTIVE` 占比、`[10]` `PAT` 占比、`[11]` 最大剩余 `PAT/horizon`、`[12]` 最小剩余寿命`/horizon`、`[13]` 总距离`/1e7`、`[14]` `is_cancel`
-  - 链路(`3`)：`[5..7]` `OFF/PAT/ACTIVE` 独热、`[8]` 剩余 `PAT/horizon`（截断至 10）、`[9]` 可用标志、`[10]` 剩余寿命`/horizon`、`[11]` 距离`/1e7`、`[12]` 含地面站标志、`[13]` `log1p(已占槽位)`、`[14]` `log1p(剩余槽位)`
-  - 终端(`4`)：`[5]` 被非 `OFF` 链路占用、`[6]` 属于地面站、`[7]` 卫星 GSL 专用 4 号终端
-- `[15..19]` 预留补零位（固定为 `0.0`）
-"""
 
 HETERO_FLOW_DIM = 15
 """异构图业务流节点特征维度 `x_f`（共 15 维）。
@@ -120,165 +106,6 @@ HETERO_GLOBAL_DIM = 10
 - `[8]` 初次等待流数量对数 `log1p(W(t_n))`
 - `[9]` 中断等待流数量对数 `log1p(O(t_n))`
 """
-
-
-@dataclass
-class GraphInput:
-    """一个时刻的变长图及动作索引；不使用固定最大流数进行填充。"""
-
-    features: torch.Tensor
-    """节点特征矩阵，形状 `(N_nodes, 20)`。
-
-    - `[0..4]` 节点类型独热编码（全局/流/动作/链路/终端）
-    - `[5..14]` 各类型对应的物理属性槽位（详见 `FEATURE_DIM`）
-    - `[15..19]` 预留补零位
-    """
-    edge_index: torch.Tensor
-    """双向消息传递边索引，形状 `(2, E_arcs)`。"""
-    flow_ids: tuple[int, ...]
-    """按节点顺序排列的活跃流 ID 元组。"""
-    flow_nodes: tuple[int, ...]
-    """各活跃流对应的图节点索引元组。"""
-    action_nodes: tuple[tuple[int, ...], ...]
-    """各流可选动作对应的图节点索引嵌套元组。"""
-    actions: tuple[tuple[Action, ...], ...]
-    """与 `action_nodes` 对齐的原始 `Action` 动作对象。"""
-    flow_counts: tuple[int, int, int]
-    """拥塞规模三元组 `(在网总流数, 初次等待流数, 中断等待流数)`。"""
-
-
-def build_graph(snapshot: Snapshot, allow_rejection: bool = True, *, allow_cancel: bool = False) -> GraphInput:
-    """构图并绑定每个分类动作对应的原始请求。
-
-    五种节点类型采用 one-hot 编码：全局相位、流、动作、链路、终端。
-    对很大的数据量和持续时间用 log1p 压缩；几何寿命与 PAT 剩余时间
-    按预测窗口归一化。索引仅用于连边，不将流 ID 当作可学习特征。够呢
-    Z洒水大叔大婶的阿萨德阿萨德阿萨按时打算打算打死打伤大师的阿萨德大师阿萨德大师阿萨德咱仨实打实的的阿萨德阿萨德
-    KEEP 始终存在，因此任何流的分类分布都至少含一个有效动作。
-
-    节点特征 `features` 布局（共 `FEATURE_DIM = 20` 维）：
-    - `[0..4]` 类型独热：`0` 全局、`1` 流、`2` 动作、`3` 链路、`4` 终端
-    - `[5..14]` 物理特征槽位（不同类型含义不同，未用位补 `0.0`，详见 `FEATURE_DIM`）
-    - `[15..19]` 预留补零位
-    """
-    values: list[list[float]] = []
-    arcs: set[tuple[int, int]] = set()
-    horizon = max(snapshot.horizon, 1e-6)
-
-    def node(kind: int, numbers: list[float]) -> int:
-        row = [0.0] * FEATURE_DIM
-        row[kind] = 1.0
-        row[5 : 5 + len(numbers)] = numbers
-        values.append(row)
-        return len(values) - 1
-
-    def connect(left: int, right: int) -> None:
-        # 关系边双向传播：路径请求影响资源，资源状态也影响路径选择。
-        if left != right:
-            arcs.add((left, right))
-            arcs.add((right, left))
-
-    node(0, [math.sin(2 * math.pi * snapshot.phase),
-             math.cos(2 * math.pi * snapshot.phase), math.log1p(horizon),
-             math.log1p(len(snapshot.flows)), math.log1p(len(snapshot.links))]
-         + [v for phase in snapshot.exogenous_phases[:2]
-            for v in (math.sin(2 * math.pi * phase), math.cos(2 * math.pi * phase))])
-    terminal_nodes: dict[tuple[int, int], int] = {}
-    occupied: set[tuple[int, int]] = set()
-    for edge, state in snapshot.links.items():
-        if state.status != LinkStatus.OFF:
-            occupied.update(edge.endpoints)
-    for terminal in sorted({t for e in snapshot.links for t in e.endpoints}):
-        terminal_nodes[terminal] = node(4, [float(terminal in occupied),
-                                           float(terminal[0] in snapshot.ground_nodes),
-                                           float(bool(snapshot.ground_nodes) and terminal[0] not in snapshot.ground_nodes and terminal[1] == 4)])
-
-    link_nodes = {}
-    for edge, state in sorted(snapshot.links.items()):
-        link_nodes[edge] = node(3, [
-            float(state.status == LinkStatus.OFF),
-            float(state.status == LinkStatus.PAT),
-            float(state.status == LinkStatus.ACTIVE),
-            min(state.remaining_pat / horizon, 10.0),
-            float(snapshot.available.get(edge, False)),
-            min(snapshot.future_lifetime.get(edge, 0.0) / horizon, 1.0),
-            snapshot.distance_m.get(edge, 0.0) / 1e7,
-            float(edge.i in snapshot.ground_nodes or edge.j in snapshot.ground_nodes),
-            math.log1p(snapshot.occupied_slots.get(edge, 0)) if allow_cancel else 0.0,
-            math.log1p(max(0, snapshot.channel_slots - snapshot.occupied_slots.get(edge, 0)))
-            if allow_cancel and snapshot.channel_slots is not None else 0.0,
-        ])
-        for terminal in edge.endpoints:
-            connect(link_nodes[edge], terminal_nodes[terminal])
-
-    flow_ids, flow_nodes, action_nodes, action_lists = [], [], [], []
-    for flow_id, flow in sorted(snapshot.flows.items()):
-        flow_node = node(1, [
-            math.log1p(max(flow.remaining_data, 0.0)) / 20.0,
-            math.log1p(flow.rate) / 20.0,
-            math.log1p(max(snapshot.time - flow.arrival_time, 0.0)),
-            math.log1p(max(flow.remaining_data / flow.rate, 0.0)),
-            float(flow.ever_served), float(flow.service_path is not None),
-            float(flow.target_path is not None),
-        ])
-        options = [Action.keep()]
-        if allow_rejection:
-            options.append(Action.reject())
-        if allow_cancel and flow.target_path is not None:
-            options.append(Action.cancel())
-        # 候选集本身是几何可行性 mask；联合终端冲突由执行层仲裁。
-        unique_paths = dict.fromkeys(snapshot.candidates.get(flow_id, []))
-        paths = [p for p in unique_paths
-                 if p and all(snapshot.available.get(e, False) for e in p)
-                 and (not allow_cancel or (p != flow.target_path
-                      and (p != flow.service_path or flow.target_path is not None)))]
-        options.extend(Action.route(path) for path in paths)
-        indices = []
-        for option_index, option in enumerate(options):
-            is_keep = option_index == 0
-            is_reject = allow_rejection and option_index == 1
-            # KEEP 节点关联当前及尚未完成的目标资源，避免将其编码为空路径。
-            resources = tuple(dict.fromkeys(
-                (flow.service_path or ()) + (flow.target_path or ())
-            )) if is_keep else (option.path or ())
-            states = [snapshot.links[e] for e in resources]
-            count = max(len(resources), 1)
-            action_node = node(2, [
-                float(is_keep), float(is_reject), float(option.path is not None),
-                len(resources) / 10.0,
-                sum(s.status == LinkStatus.ACTIVE for s in states) / count,
-                sum(s.status == LinkStatus.PAT for s in states) / count,
-                max((s.remaining_pat / horizon for s in states), default=0.0),
-                min((snapshot.future_lifetime.get(e, 0.0) / horizon
-                     for e in resources), default=0.0),
-                sum(snapshot.distance_m.get(e, 0.0) for e in resources) / 1e7,
-                float(option == Action.cancel()),
-            ])
-            connect(flow_node, action_node)
-            for resource in resources:
-                connect(action_node, link_nodes[resource])
-            indices.append(action_node)
-        # 源宿身份通过与源宿终端的关系表达，不依赖任意卫星编号的数值大小。
-        for terminal, terminal_node in terminal_nodes.items():
-            if terminal[0] in (flow.source, flow.destination):
-                connect(flow_node, terminal_node)
-        flow_ids.append(flow_id)
-        flow_nodes.append(flow_node)
-        action_nodes.append(tuple(indices))
-        action_lists.append(tuple(options))
-
-    # 全局节点提供相位，并使空流时仍能输出网络差分价值。
-    for index in range(1, len(values)):
-        connect(0, index)
-    ordered_arcs = sorted(arcs)
-    edge_index = (torch.tensor(ordered_arcs, dtype=torch.long).T.contiguous()
-                  if ordered_arcs else torch.empty((2, 0), dtype=torch.long))
-    # 直接从会话状态提取规模信息，Critic 无需依赖节点特征的列位置。
-    waiting = sum(flow.service_path is None and not flow.ever_served for flow in snapshot.flows.values())
-    interrupted = sum(flow.service_path is None and flow.ever_served for flow in snapshot.flows.values())
-    return GraphInput(torch.tensor(values, dtype=torch.float32), edge_index,
-                      tuple(flow_ids), tuple(flow_nodes), tuple(action_nodes),
-                      tuple(action_lists), (len(flow_ids), waiting, interrupted))
 
 
 @dataclass

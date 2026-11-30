@@ -1,4 +1,4 @@
-"""连续运行轨迹的存储与平均奖励优势估计，不引入折扣系数。"""
+"""连续物理时间轨迹存储与 GAE 优势估计（含连续折扣与平均奖励对比算子）。"""
 
 from __future__ import annotations
 
@@ -6,16 +6,14 @@ from dataclasses import dataclass, field
 
 import torch
 
-from .graph import GraphInput
+from .graph import HeteroGraphInput
 
 
 @dataclass
 class Rollout:
-    """保存请求动作而非环境仲裁结果；最后状态的价值单独 bootstrap。"""
+    """保存请求动作与连续物理时间采样轨迹；最后状态的价值单独 bootstrap。"""
 
-    graphs: list[GraphInput] = field(default_factory=list)
-    action_indices: list[tuple[int, ...]] = field(default_factory=list)
-    log_probabilities: list[float] = field(default_factory=list)
+    graphs: list[HeteroGraphInput] = field(default_factory=list)
     values: list[float] = field(default_factory=list)
     rewards: list[float] = field(default_factory=list)
     bootstrap_value: float = 0.0
