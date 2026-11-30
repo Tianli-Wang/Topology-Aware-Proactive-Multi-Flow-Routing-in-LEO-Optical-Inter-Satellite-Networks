@@ -20,6 +20,7 @@ class Rollout:
     durations: list[float] = field(default_factory=list)
     flow_samples: list[list] = field(default_factory=list)
     round_decode_ms: list[float] = field(default_factory=list)
+    candidate_gen_ms: list[float] = field(default_factory=list)
 
 
 def continuous_time_gae(

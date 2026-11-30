@@ -68,6 +68,8 @@ class RoutingEnv:
         if seed is not None:
             self._seed = seed
         self._pat_attempts: Counter[Edge] = Counter()
+        # 逐物理边统计 PAT 启动次数（含确定性与随机 PAT），不改变全网 totals["pat_starts"] 口径。
+        self.edge_pat_starts: Counter[Edge] = Counter()
         self._pat_started: dict[Edge, float] = {}
         self._pat_success: dict[Edge, bool] = {}
         self._pat_descriptors: dict[Edge, PATDescriptor] = {}
@@ -290,6 +292,7 @@ class RoutingEnv:
             angular_rate = getattr(self.geometry, 'angular_rate_rad_s', lambda e, t: 0.0)(edge, self.time)
             is_gsl = any(n in getattr(self.geometry, 'ground_nodes', ()) for n in (edge.i, edge.j))
             self._pat_descriptors[edge] = self._fou_model.descriptor(distance_m, angular_rate, is_gsl=is_gsl)
+        self.edge_pat_starts[edge] += 1
         self._count("pat_starts")
         self._count('gsl_starts' if any(n in getattr(self.geometry, 'ground_nodes', ())
                                        for n in (edge.i, edge.j)) else 'isl_starts')

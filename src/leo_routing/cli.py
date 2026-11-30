@@ -16,6 +16,7 @@ import sys
 
 from leo_routing.core.config import CostWeights, EnvConfig
 from leo_routing.core.environment import RoutingEnv
+from leo_routing.core.progress import make_progress
 from leo_routing.scenario.scenario import make_small_constellation
 from leo_routing.scenario.two_flow import make_two_flow_contention_scenario
 from leo_routing.baseline.baselines import BASELINE_NAMES, POLICY_REGISTRY, make_policy
@@ -107,6 +108,7 @@ def main(argv: list[str] | None = None) -> None:
         command.add_argument('--scenario', choices=('small_constellation', 'two_flow'), default=None,
                              help='72星地面接入场景或两流 Gate 2 验收场景')
         command.add_argument("--output", type=Path, help="输出目录；默认 outputs/命令_时间戳")
+        command.add_argument("--no-progress", action="store_true", help="关闭实时进度条显示")
         if name in ("simulate", "evaluate", 'compare'):
             command.add_argument("--steps", type=_positive_int, default=20 if name == 'compare' else 200)
             if name == "simulate":
@@ -148,7 +150,14 @@ def main(argv: list[str] | None = None) -> None:
             if args.scenario is not None and raw.get('scenario', {}).get('kind') != args.scenario:
                 raw['scenario'] = {'kind': args.scenario}
             output = args.output or Path('outputs') / f'baseline_compare_{datetime.now():%Y%m%d_%H%M%S_%f}'
-            result = run_comparison(raw, args.policies, args.seeds, args.steps, output)
+            result = run_comparison(
+                raw,
+                args.policies,
+                args.seeds,
+                args.steps,
+                output,
+                show_progress=not args.no_progress,
+            )
             print(json.dumps({'output': str(output.resolve()), 'status': result['status'],
                               'runs': result['run_count'], 'paired_arrivals_verified': result['paired_arrivals_verified']},
                              ensure_ascii=False, indent=2))
@@ -211,26 +220,35 @@ def main(argv: list[str] | None = None) -> None:
 
 
             # 每行记录一个真实决策区间，既可事后绘图，也可核对成本分解。
+            policy_label = args.policy if args.command == "simulate" else "evaluate"
             with (output / "steps.jsonl").open("w", encoding="utf-8") as stream:
                 snapshot = env.observe()
-                
-                for _ in range(args.steps):
-                    result = (policy.step(env, snapshot) if args.command == "evaluate"
-                              else env.step(policy.select(snapshot)))
-                    snapshot = result.snapshot
-                    row = {"step": env.step_index, "time": env.time, "cost": result.cost,
-                           "reward": result.reward, "components": result.components,
-                           "events": result.events, "unfinished": len(env.flows)}
-                    # 路径仍用终端对表示，配合 nodes.csv 可还原“城市—卫星—城市”。
-                    row['flows'] = [{'id': f.id, 'source_node': f.source, 'destination_node': f.destination,
-                                     'remaining_bits': f.remaining_data,
-                                     'service_path': [[e.i, e.k, e.j, e.m] for e in f.service_path or ()],
-                                     'target_path': [[e.i, e.k, e.j, e.m] for e in f.target_path or ()]}
-                                    for f in env.flows.values()]
-                    stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
-                    if hasattr(policy, 'last_diagnostics'):
-                        with (output / 'candidates.jsonl').open('a', encoding='utf-8') as diagnostics:
-                            diagnostics.write(json.dumps({'step': env.step_index, 'flows': policy.last_diagnostics}, ensure_ascii=False) + '\n')
+
+                with make_progress(
+                    range(args.steps),
+                    total=args.steps,
+                    desc=f"{args.command}({policy_label})",
+                    unit="step",
+                    enabled=not args.no_progress,
+                ) as pbar:
+                    for _ in pbar:
+                        result = (policy.step(env, snapshot) if args.command == "evaluate"
+                                  else env.step(policy.select(snapshot)))
+                        snapshot = result.snapshot
+                        pbar.set_postfix(t=f"{env.time:.1f}s", flows=len(env.flows))
+                        row = {"step": env.step_index, "time": env.time, "cost": result.cost,
+                               "reward": result.reward, "components": result.components,
+                               "events": result.events, "unfinished": len(env.flows)}
+                        # 路径仍用终端对表示，配合 nodes.csv 可还原“城市—卫星—城市”。
+                        row['flows'] = [{'id': f.id, 'source_node': f.source, 'destination_node': f.destination,
+                                         'remaining_bits': f.remaining_data,
+                                         'service_path': [[e.i, e.k, e.j, e.m] for e in f.service_path or ()],
+                                         'target_path': [[e.i, e.k, e.j, e.m] for e in f.target_path or ()]}
+                                        for f in env.flows.values()]
+                        stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+                        if hasattr(policy, 'last_diagnostics'):
+                            with (output / 'candidates.jsonl').open('a', encoding='utf-8') as diagnostics:
+                                diagnostics.write(json.dumps({'step': env.step_index, 'flows': policy.last_diagnostics}, ensure_ascii=False) + '\n')
             summary = env.summary()
             _write_json(output / "summary.json", summary)
         else:
@@ -263,7 +281,7 @@ def main(argv: list[str] | None = None) -> None:
             training = TrainConfig(**parameters)
             resolved["training"] = asdict(training)
             _write_json(output / "config.json", resolved)
-            summary = train(env, training, output)
+            summary = train(env, training, output, show_progress=not args.no_progress)
         # 完整配置和逐城市统计写入文件；终端只打印概要，避免城市表淹没结果。
         brief = {k: v for k, v in summary.items() if k not in
                  ('per_pair', 'config', 'environment_config', 'scenario_config')}

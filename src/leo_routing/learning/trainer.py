@@ -20,8 +20,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from leo_routing.core.candidates import btrdr_candidate_snapshot
+from leo_routing.core.candidates import btrdr_candidate_snapshot, path_node_sequence
 from leo_routing.core.models import ActionKind
+from leo_routing.core.progress import make_progress
 from .graph import HETERO_FLOW_DIM, build_hetero_graph
 from .hetero_model import build_actor_critic
 from .rollout import Rollout, continuous_time_gae
@@ -40,6 +41,7 @@ class TrainConfig:
     updates: int = 2
     epochs: int = 2
     learning_rate: float = 3e-4
+    critic_learning_rate: float | None = None
     hidden_dim: int = 32
     gae_lambda: float = 0.95
     clip_epsilon: float = 0.2
@@ -80,9 +82,34 @@ class TrainConfig:
         for name in ("learning_rate", "max_grad_norm"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} 必须是有限正数")
+        if self.critic_learning_rate is not None and (
+            not math.isfinite(self.critic_learning_rate) or self.critic_learning_rate <= 0
+        ):
+            raise ValueError("critic_learning_rate 必须是 None 或有限正数")
         for name in ("entropy_coefficient", "value_coefficient"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} 必须是有限非负数")
+
+
+def split_actor_critic_params(
+    model: torch.nn.Module,
+) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]:
+    """按参数名前缀严格拆分 Actor 与 Critic 参数组，供独立优化与独立梯度裁剪使用。"""
+    actor_params: list[torch.nn.Parameter] = []
+    critic_params: list[torch.nn.Parameter] = []
+    unassigned: list[str] = []
+    for name, param in model.named_parameters():
+        if name.startswith("actor_"):
+            actor_params.append(param)
+        elif name.startswith("critic_"):
+            critic_params.append(param)
+        else:
+            unassigned.append(name)
+    if unassigned:
+        raise ValueError(f"存在未归属 Actor/Critic 的模型参数：{unassigned}")
+    if not actor_params or not critic_params:
+        raise ValueError("Actor 或 Critic 参数组为空，无法解耦优化")
+    return actor_params, critic_params
 
 
 @dataclass
@@ -96,8 +123,10 @@ class FlowSample:
     action_index: int
     old_log_prob: float
     only_keep: bool = False
+    only_keep_or_cancel: bool = False
     masked_candidates: int = 0
     total_candidates: int = 0
+    distinct_node_sequences: int = 0
 
 
 def _resolve_device(device_spec: str) -> torch.device:
@@ -149,11 +178,20 @@ def sample_round(
         masked_cand = sum(
             1 for opt, ok in zip(options, valid_flags) if opt.kind == ActionKind.ROUTE and not ok
         )
+        flow_source = snapshot.flows[fid].source
+        distinct_seqs = len({
+            path_node_sequence(flow_source, opt.path)
+            for opt in options
+            if opt.kind == ActionKind.ROUTE and opt.path
+        })
         only_keep = (
             sum(1 for ok in valid_flags if ok) == 1
             and bool(options)
             and options[0].kind == ActionKind.KEEP
             and valid_flags[0]
+        )
+        only_keep_or_cancel = not any(
+            ok for opt, ok in zip(options, valid_flags) if opt.kind == ActionKind.ROUTE
         )
         samples.append(
             FlowSample(
@@ -164,8 +202,10 @@ def sample_round(
                 action_index=action_index,
                 old_log_prob=float(distribution.log_prob(choice)),
                 only_keep=only_keep,
+                only_keep_or_cancel=only_keep_or_cancel,
                 masked_candidates=masked_cand,
                 total_candidates=total_cand,
+                distinct_node_sequences=distinct_seqs,
             )
         )
         actions[fid] = options[action_index]
@@ -188,11 +228,15 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
         for _ in range(length):
             snapshot = env.observe()
             if cfg.btrdr_candidates:
+                t_cand = perf_counter()
                 snapshot = btrdr_candidate_snapshot(
                     snapshot,
                     processing_s=env.config.relay_processing_s,
                     use_lookahead=cfg.use_lookahead,
                 )
+                rollout.candidate_gen_ms.append((perf_counter() - t_cand) * 1000.0)
+            else:
+                rollout.candidate_gen_ms.append(0.0)
             graph = build_hetero_graph(snapshot, allow_cancel=True, use_lookahead=cfg.use_lookahead)
             # 集中 Critic 在抽取排列前读取轮首全网图，自然对均匀排列取期望。
             rollout.values.append(float(model.value(graph)))
@@ -229,8 +273,16 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
     return rollout
 
 
-def _update(model, optimizer, rollout: Rollout, config: TrainConfig) -> dict:
-    """基于连续物理时间 GAE 更新逐流 MAPPO（支持逐流裁剪与整轮联合裁剪对照）。"""
+def _update(
+    model,
+    actor_optimizer: torch.optim.Optimizer,
+    critic_optimizer: torch.optim.Optimizer,
+    actor_params: list[torch.nn.Parameter],
+    critic_params: list[torch.nn.Parameter],
+    rollout: Rollout,
+    config: TrainConfig,
+) -> dict:
+    """基于连续物理时间 GAE 更新逐流 MAPPO（Actor 与 Critic 独立裁剪与优化）。"""
     device = next(model.parameters()).device
     rewards = torch.tensor(rollout.rewards, dtype=torch.float32, device=device)
     old_values = torch.tensor(rollout.values, dtype=torch.float32, device=device)
@@ -323,12 +375,18 @@ def _update(model, optimizer, rollout: Rollout, config: TrainConfig) -> dict:
         )
         if not torch.isfinite(loss):
             raise FloatingPointError("逐流 MAPPO 损失出现非有限值")
-        optimizer.zero_grad()
+        actor_optimizer.zero_grad()
+        critic_optimizer.zero_grad()
         loss.backward()
-        norm = torch.nn.utils.clip_grad_norm_(
-            model.parameters(), config.max_grad_norm, error_if_nonfinite=True
+        # 独立裁剪 Actor 与 Critic 梯度，防止 Critic 初期回归误差压制策略梯度。
+        actor_norm = torch.nn.utils.clip_grad_norm_(
+            actor_params, config.max_grad_norm, error_if_nonfinite=True
         )
-        optimizer.step()
+        critic_norm = torch.nn.utils.clip_grad_norm_(
+            critic_params, config.max_grad_norm, error_if_nonfinite=True
+        )
+        actor_optimizer.step()
+        critic_optimizer.step()
 
         denom_clip = total_flows if config.clip_mode == "per_flow" else non_empty_events
         last_diag = {
@@ -336,7 +394,9 @@ def _update(model, optimizer, rollout: Rollout, config: TrainConfig) -> dict:
             "actor_loss": float(actor_loss.detach()),
             "value_loss": float(value_loss.detach()),
             "entropy": float(entropy.detach()),
-            "gradient_norm": float(norm),
+            "gradient_norm": math.hypot(float(actor_norm), float(critic_norm)),
+            "actor_gradient_norm": float(actor_norm),
+            "critic_gradient_norm": float(critic_norm),
             "mean_reward": float(rewards.mean()),
             "bootstrap_value": rollout.bootstrap_value,
             "explained_variance": explained_var,
@@ -350,15 +410,25 @@ def _update(model, optimizer, rollout: Rollout, config: TrainConfig) -> dict:
             ),
         }
 
-    # 汇总本轮采样的轮内静态统计量（只保持比例、候选被掩码屏蔽比例、平均流数与解码耗时）
+    # 汇总本轮采样的轮内静态统计量（只保持比例、仅保持/取消比例、候选多样性、被掩码比例、平均流数与两类耗时）
     all_samples = [s for event_samples in rollout.flow_samples for s in event_samples]
     total_cand = sum(s.total_candidates for s in all_samples)
     masked_cand = sum(s.masked_candidates for s in all_samples)
     only_keep_cnt = sum(1 for s in all_samples if s.only_keep)
+    only_kc_cnt = sum(1 for s in all_samples if s.only_keep_or_cancel)
+    seq_sum = sum(s.distinct_node_sequences for s in all_samples)
     last_diag.update(
         mean_k_flows=(len(all_samples) / len(rollout.flow_samples)) if rollout.flow_samples else 0.0,
+        mean_candidates_per_flow=(total_cand / len(all_samples)) if all_samples else 0.0,
+        mean_distinct_node_sequences=(seq_sum / len(all_samples)) if all_samples else 0.0,
         only_keep_ratio=(only_keep_cnt / len(all_samples)) if all_samples else 0.0,
+        only_keep_or_cancel_ratio=(only_kc_cnt / len(all_samples)) if all_samples else 0.0,
         masked_candidate_ratio=(masked_cand / total_cand) if total_cand > 0 else 0.0,
+        mean_candidate_gen_ms=(
+            sum(rollout.candidate_gen_ms) / len(rollout.candidate_gen_ms)
+            if rollout.candidate_gen_ms
+            else 0.0
+        ),
         mean_round_decode_ms=(
             sum(rollout.round_decode_ms) / len(rollout.round_decode_ms)
             if rollout.round_decode_ms
@@ -368,7 +438,13 @@ def _update(model, optimizer, rollout: Rollout, config: TrainConfig) -> dict:
     return last_diag
 
 
-def train(env, config: TrainConfig, output_dir: Path | str) -> dict:
+def train(
+    env,
+    config: TrainConfig,
+    output_dir: Path | str,
+    *,
+    show_progress: bool = False,
+) -> dict:
     """训练当前环境并保存 checkpoint；调用方决定何时显式 reset。"""
     if not env.config.event_driven:
         raise ValueError("逐流异构图 MAPPO 训练需要启用 event_driven")
@@ -390,19 +466,35 @@ def train(env, config: TrainConfig, output_dir: Path | str) -> dict:
             ablate_share=config.ablate_share,
             ablate_port=config.ablate_port,
         ).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
+        actor_params, critic_params = split_actor_critic_params(model)
+        critic_lr = (
+            config.critic_learning_rate
+            if config.critic_learning_rate is not None
+            else config.learning_rate
+        )
+        actor_optimizer = torch.optim.Adam(actor_params, lr=config.learning_rate)
+        critic_optimizer = torch.optim.Adam(critic_params, lr=critic_lr)
         initial = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
-        initial_actor = torch.cat([
-            p.detach().flatten().clone()
-            for name, p in model.named_parameters()
-            if name.startswith("actor_")
-        ])
+        initial_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
         initial_time = env.time
         history = []
-        with artifacts[1].open("x", encoding="utf-8") as log_file:
+        with artifacts[1].open("x", encoding="utf-8") as log_file, make_progress(
+            total=config.updates,
+            desc=f"train({config.arch})",
+            unit="upd",
+            enabled=show_progress,
+        ) as pbar:
             for update_index in range(config.updates):
                 rollout = collect_rollout(env, model, config.rollout_steps, config, order_rng)
-                metrics = _update(model, optimizer, rollout, config)
+                metrics = _update(
+                    model,
+                    actor_optimizer,
+                    critic_optimizer,
+                    actor_params,
+                    critic_params,
+                    rollout,
+                    config,
+                )
                 metrics.update(
                     update=update_index + 1,
                     environment_time=env.time,
@@ -411,12 +503,15 @@ def train(env, config: TrainConfig, output_dir: Path | str) -> dict:
                 history.append(metrics)
                 log_file.write(json.dumps(metrics, ensure_ascii=False, allow_nan=False) + "\n")
                 log_file.flush()
+                pbar.update(1)
+                pbar.set_postfix(
+                    ev=f"{metrics['explained_variance']:.2f}",
+                    v_loss=f"{metrics['value_loss']:.2f}",
+                    ent=f"{metrics['entropy']:.2f}",
+                    t=f"{env.time:.0f}s",
+                )
         final = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
-        final_actor = torch.cat([
-            p.detach().flatten().clone()
-            for name, p in model.named_parameters()
-            if name.startswith("actor_")
-        ])
+        final_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
         algo_name = f"continuous_time_sequential_{config.arch}_mappo"
         summary = {
             "algorithm": algo_name,
@@ -439,7 +534,10 @@ def train(env, config: TrainConfig, output_dir: Path | str) -> dict:
         torch.save(
             {
                 "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                "optimizer_state": optimizer.state_dict(),
+                "optimizer_state": {
+                    "actor": actor_optimizer.state_dict(),
+                    "critic": critic_optimizer.state_dict(),
+                },
                 "config": asdict(config),
                 "environment_config": environment_config,
                 "scenario_config": scenario_config,

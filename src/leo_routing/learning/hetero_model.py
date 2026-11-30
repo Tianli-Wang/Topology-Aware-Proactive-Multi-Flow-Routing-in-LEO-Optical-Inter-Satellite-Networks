@@ -27,12 +27,20 @@ from .graph import (
 
 
 def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
-    """构造两层 Tanh 激活投影网络。"""
+    """构造带 Kaiming 初始化的两层 LeakyReLU 投影网络，保持深层异构消息传递的梯度与信号幅值。
+
+    索引 0 保持为首层 Linear，确保与旧版 10 维流特征检查点权重迁移逻辑兼容。
+    """
+    layer1 = nn.Linear(in_dim, hidden_dim)
+    layer2 = nn.Linear(hidden_dim, out_dim)
+    nn.init.kaiming_normal_(layer1.weight, a=0.1, nonlinearity="leaky_relu")
+    nn.init.zeros_(layer1.bias)
+    nn.init.kaiming_normal_(layer2.weight, a=0.1, nonlinearity="leaky_relu")
+    nn.init.zeros_(layer2.bias)
     return nn.Sequential(
-        nn.Linear(in_dim, hidden_dim),
-        nn.Tanh(),
-        nn.Linear(hidden_dim, out_dim),
-        nn.Tanh(),
+        layer1,
+        nn.LeakyReLU(0.1),
+        layer2,
     )
 
 
@@ -335,16 +343,16 @@ class HeteroFlowActorCritic(nn.Module):
         self.actor_score = nn.Linear(hidden_dim, 1, bias=False)
         # 保持现状 (KEEP) 与取消在建目标 (CANCEL) 的独立输出头
         self.actor_keep_head = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim), nn.Tanh(), nn.Linear(hidden_dim, 1)
+            nn.Linear(hidden_dim, hidden_dim), nn.LeakyReLU(0.1), nn.Linear(hidden_dim, 1)
         )
         self.actor_cancel_head = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim), nn.Tanh(), nn.Linear(hidden_dim, 1)
+            nn.Linear(hidden_dim, hidden_dim), nn.LeakyReLU(0.1), nn.Linear(hidden_dim, 1)
         )
 
         # 第 IV-F 节集中式 Critic：流均值池化 + 物理边均值池化 + 全局相位与对数负载统计量
         self.critic_head = nn.Sequential(
             nn.Linear(2 * hidden_dim + HETERO_GLOBAL_DIM, hidden_dim),
-            nn.Tanh(),
+            nn.LeakyReLU(0.1),
             nn.Linear(hidden_dim, 1),
         )
 

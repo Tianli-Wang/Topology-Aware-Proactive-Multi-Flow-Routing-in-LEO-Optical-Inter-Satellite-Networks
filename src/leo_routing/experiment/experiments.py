@@ -19,6 +19,8 @@ import re
 from statistics import mean, stdev
 from time import perf_counter
 
+from leo_routing.core.progress import make_progress
+
 
 # 分项名称与环境成本分解保持一致，额外事件只影响其原有环境成本。
 _COMPONENTS = ('waiting', 'interruption', 'latency', 'rejection', 'switch', 'pat_start', 'invalid')
@@ -79,7 +81,7 @@ def _aggregate(rows: list[dict]) -> list[dict]:
 
 
 def run_comparison(raw_config: dict, policies: list[str], seeds: list[int], steps: int,
-                   output_dir: Path) -> dict:
+                   output_dir: Path, *, show_progress: bool = False) -> dict:
     """执行公平的多策略、多种子有限窗对照，不重置片段或暗中加预热。
 
     参数在创建输出目录前验证。输出目录非空则拒绝，防止覆盖已完成或
@@ -127,75 +129,84 @@ def run_comparison(raw_config: dict, policies: list[str], seeds: list[int], step
     }
     _write_json(output_dir / 'comparison.json', manifest)
     fingerprints = {}
+    total_steps = len(policies) * len(seeds) * steps
     try:
-        for name in policies:
-            for seed in seeds:
-                env = _make_environment(seed, deepcopy(raw_config))
-                policy = make_policy(name, deepcopy(baseline_parameters.get(name)))
-                run_dir = output_dir / name / f'seed_{seed}'
-                run_dir.mkdir(parents=True)
-                _write_network_tables(env, run_dir)
-                parameters = asdict(policy) if is_dataclass(policy) else baseline_parameters.get(name, {}) or {}
-                _write_json(run_dir / 'config.json', {
-                    'scenario': env.scenario_config, 'environment': asdict(env.config),
-                    'policy': name, 'policy_class': type(policy).__name__, 'baseline_parameters': parameters,
-                    'seed': seed, 'steps': steps,
-                })
-                component_totals = dict.fromkeys(_COMPONENTS, 0.0)
-                observed = {}
-                snapshot = env.observe()
-                _remember_arrivals(snapshot, observed)
-                start = perf_counter()
-                with (run_dir / 'steps.jsonl').open('w', encoding='utf-8') as stream:
-                    for _ in range(steps):
-                        actions = policy.select(snapshot)
-                        result = env.step(actions)
-                        if result.terminated or result.truncated:
-                            raise RuntimeError('基线比较需要持续运行环境，不允许中途终止')
-                        snapshot = result.snapshot
-                        _remember_arrivals(snapshot, observed)
-                        for component in _COMPONENTS:
-                            component_totals[component] += result.components.get(component, 0.0)
-                        row = {'step': snapshot.step_index, 'time': snapshot.time,
-                               'cost': result.cost, 'reward': result.reward,
-                               'components': result.components, 'events': result.events,
-                               'unfinished': len(snapshot.flows),
-                               'requests': [{'flow_id': fid, 'kind': action.kind.value,
-                                             'path': [[e.i, e.k, e.j, e.m] for e in action.path or ()]}
-                                            for fid, action in sorted(actions.items())]}
-                        # 请求和执行后的状态并列，不能把请求路径误当成已服务路。
-                        row['flows_after'] = [
-                            {'id': flow.id, 'source_node': flow.source, 'destination_node': flow.destination,
-                             'remaining_bits': flow.remaining_data,
-                             'service_path': [[e.i, e.k, e.j, e.m] for e in flow.service_path or ()],
-                             'target_path': [[e.i, e.k, e.j, e.m] for e in flow.target_path or ()]}
-                            for flow in snapshot.flows.values()]
-                        stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
-                        if hasattr(policy, 'last_diagnostics'):
-                            with (run_dir / 'candidates.jsonl').open('a', encoding='utf-8') as diagnostics:
-                                diagnostics.write(json.dumps({'step': snapshot.step_index, 'flows': policy.last_diagnostics}, ensure_ascii=False) + '\n')
-                elapsed = perf_counter() - start
-                arrival_rows = sorted(observed.values(), key=lambda row: (row[3], row[0]))
-                fingerprint = hashlib.sha256(json.dumps(arrival_rows, separators=(',', ':'),
-                                                       allow_nan=False).encode('utf-8')).hexdigest()
-                if seed in fingerprints and fingerprints[seed] != fingerprint:
-                    raise RuntimeError(f'同种子的实际到达序列不同，不能配对比较：seed={seed}')
-                fingerprints[seed] = fingerprint
-                summary = env.summary()
-                summary.update(policy=name, seed=seed, elapsed_seconds=elapsed,
-                               total_cost=sum(component_totals.values()),
-                               actual_arrivals_sha256=fingerprint,
-                               cost_component_totals=component_totals,
-                               mean_cost_components={key: value / steps for key, value in component_totals.items()})
-                _write_json(run_dir / 'summary.json', summary)
-                # CSV 只保留标量；逐城市指标和成本字典仍完整保留于该运行的 JSON。
-                flat = {'policy': name, 'seed': seed,
-                        **{key: value for key, value in summary.items()
-                           if key not in ('policy', 'seed') and isinstance(value, (int, float, str, type(None)))},
-                        **{'mean_cost_' + key: value / steps for key, value in component_totals.items()}}
-                manifest['runs'].append(flat)
-                _write_csv(output_dir / 'runs.csv', manifest['runs'])
-                _write_json(output_dir / 'comparison.json', manifest)
+        with make_progress(
+            total=total_steps,
+            desc="compare",
+            unit="step",
+            enabled=show_progress,
+        ) as pbar:
+            for name in policies:
+                for seed in seeds:
+                    pbar.set_postfix(policy=name, seed=seed)
+                    env = _make_environment(seed, deepcopy(raw_config))
+                    policy = make_policy(name, deepcopy(baseline_parameters.get(name)))
+                    run_dir = output_dir / name / f'seed_{seed}'
+                    run_dir.mkdir(parents=True)
+                    _write_network_tables(env, run_dir)
+                    parameters = asdict(policy) if is_dataclass(policy) else baseline_parameters.get(name, {}) or {}
+                    _write_json(run_dir / 'config.json', {
+                        'scenario': env.scenario_config, 'environment': asdict(env.config),
+                        'policy': name, 'policy_class': type(policy).__name__, 'baseline_parameters': parameters,
+                        'seed': seed, 'steps': steps,
+                    })
+                    component_totals = dict.fromkeys(_COMPONENTS, 0.0)
+                    observed = {}
+                    snapshot = env.observe()
+                    _remember_arrivals(snapshot, observed)
+                    start = perf_counter()
+                    with (run_dir / 'steps.jsonl').open('w', encoding='utf-8') as stream:
+                        for _ in range(steps):
+                            actions = policy.select(snapshot)
+                            result = env.step(actions)
+                            if result.terminated or result.truncated:
+                                raise RuntimeError('基线比较需要持续运行环境，不允许中途终止')
+                            snapshot = result.snapshot
+                            _remember_arrivals(snapshot, observed)
+                            pbar.update(1)
+                            for component in _COMPONENTS:
+                                component_totals[component] += result.components.get(component, 0.0)
+                            row = {'step': snapshot.step_index, 'time': snapshot.time,
+                                   'cost': result.cost, 'reward': result.reward,
+                                   'components': result.components, 'events': result.events,
+                                   'unfinished': len(snapshot.flows),
+                                   'requests': [{'flow_id': fid, 'kind': action.kind.value,
+                                                 'path': [[e.i, e.k, e.j, e.m] for e in action.path or ()]}
+                                                for fid, action in sorted(actions.items())]}
+                            # 请求和执行后的状态并列，不能把请求路径误当成已服务路。
+                            row['flows_after'] = [
+                                {'id': flow.id, 'source_node': flow.source, 'destination_node': flow.destination,
+                                 'remaining_bits': flow.remaining_data,
+                                 'service_path': [[e.i, e.k, e.j, e.m] for e in flow.service_path or ()],
+                                 'target_path': [[e.i, e.k, e.j, e.m] for e in flow.target_path or ()]}
+                                for flow in snapshot.flows.values()]
+                            stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+                            if hasattr(policy, 'last_diagnostics'):
+                                with (run_dir / 'candidates.jsonl').open('a', encoding='utf-8') as diagnostics:
+                                    diagnostics.write(json.dumps({'step': snapshot.step_index, 'flows': policy.last_diagnostics}, ensure_ascii=False) + '\n')
+                    elapsed = perf_counter() - start
+                    arrival_rows = sorted(observed.values(), key=lambda row: (row[3], row[0]))
+                    fingerprint = hashlib.sha256(json.dumps(arrival_rows, separators=(',', ':'),
+                                                           allow_nan=False).encode('utf-8')).hexdigest()
+                    if seed in fingerprints and fingerprints[seed] != fingerprint:
+                        raise RuntimeError(f'同种子的实际到达序列不同，不能配对比较：seed={seed}')
+                    fingerprints[seed] = fingerprint
+                    summary = env.summary()
+                    summary.update(policy=name, seed=seed, elapsed_seconds=elapsed,
+                                   total_cost=sum(component_totals.values()),
+                                   actual_arrivals_sha256=fingerprint,
+                                   cost_component_totals=component_totals,
+                                   mean_cost_components={key: value / steps for key, value in component_totals.items()})
+                    _write_json(run_dir / 'summary.json', summary)
+                    # CSV 只保留标量；逐城市指标和成本字典仍完整保留于该运行的 JSON。
+                    flat = {'policy': name, 'seed': seed,
+                            **{key: value for key, value in summary.items()
+                               if key not in ('policy', 'seed') and isinstance(value, (int, float, str, type(None)))},
+                            **{'mean_cost_' + key: value / steps for key, value in component_totals.items()}}
+                    manifest['runs'].append(flat)
+                    _write_csv(output_dir / 'runs.csv', manifest['runs'])
+                    _write_json(output_dir / 'comparison.json', manifest)
         aggregates = _aggregate(manifest['runs'])
         _write_csv(output_dir / 'aggregate.csv', aggregates)
         manifest.update(status='complete', run_count=len(manifest['runs']), aggregate=aggregates,

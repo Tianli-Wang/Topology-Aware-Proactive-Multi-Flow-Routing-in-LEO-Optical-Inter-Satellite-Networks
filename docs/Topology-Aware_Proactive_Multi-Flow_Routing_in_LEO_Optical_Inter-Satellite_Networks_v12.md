@@ -4,6 +4,8 @@
 
 > **技术实施方案—** 本研究以连续时间事件驱动仿真器为底座，结合含 $J_2$ 摄动的解析星历传播与各向同性视场不确定度（FOU）随机 PAT 模型，在统一物理约束（终端异向互斥、链路并发容量预留与先建后拆并集占用）下推进多流并发演化。每轮事件结算后，先通过 BTRDR 混合 max–sum 状态扩展 A* 为各活跃流生成前 8 条端口绑定候选路径，并由多跳独立条件分布乘积 $F_P(t)=\prod_{e\in\mathcal B_P}F_e(t)$ 精确计算路径就绪概率、期望就绪时长与 P90 分位数；随后将流、候选路径、物理边与终端组织为四层异构图，经“同边共享 $m^{\rm share}$”与跨端点对称聚合的“端口争用 $m^{\rm port}$”双通路消息编码跨流上下文（Hetero-MAPPO）。在线推理阶段，共享参数 Actor 按每轮均匀随机抽取的流顺位逐流在物理可行性掩码内选择新路径、保持或取消，并实时刷新临时资源记录，全部选完后整批核验提交以确保零物理违例；训练阶段由独立编码轮首全网图的集中式 Critic 配合连续物理时间指数折扣回报、连续时间 GAE 与逐流裁剪 PPO 完成优化，并按“最小仿真记账核验 → 两流解析边界与消息消融验收 → 全星座多基线配对对比”分阶段验证。
 
+![](data:image/svg+xml;charset=utf-8,%3Csvg%20font-family%3D%22-apple-system-body%2C%20ui-sans-serif%2C%20-apple-system%2C%20system-ui%2C%20%26quot%3BSegoe%20UI%26quot%3B%2C%20Helvetica%2C%20%26quot%3BApple%20Color%20Emoji%26quot%3B%2C%20Arial%2C%20sans-serif%2C%20%26quot%3BSegoe%20UI%20Emoji%26quot%3B%2C%20%26quot%3BSegoe%20UI%20Symbol%26quot%3B%22%20font-weight%3D%22400%22%20data-d-component%3D%22svg%22%20fill%3D%22currentColor%22%20style%3D%22color%3Argb\(13%2C%2013%2C%2013\)%22%20viewBox%3D%220%200%20340%20558%22%20width%3D%22100%25%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Crect%20x%3D%228%22%20y%3D%228%22%20width%3D%22324%22%20height%3D%2276%22%20rx%3D%227%22%20fill%3D%22%2364748b%22%20fill-opacity%3D%22.08%22%20stroke%3D%22%2364748b%22%20stroke-opacity%3D%22.6%22%2F%3E%3Ctext%20x%3D%22170%22%20y%3D%2225%22%20text-anchor%3D%22middle%22%20font-size%3D%2212%22%20font-weight%3D%22bold%22%20fill%3D%22currentColor%22%3E%E5%A4%96%E7%94%9F%E7%89%A9%E7%90%86%E7%8E%AF%E5%A2%83%3C%2Ftext%3E%3Crect%20x%3D%2217%22%20y%3D%2237%22%20width%3D%2296%22%20height%3D%2233%22%20rx%3D%224%22%20fill%3D%22%2364748b%22%20fill-opacity%3D%22.12%22%2F%3E%3Ctext%20x%3D%2265%22%20y%3D%2257%22%20font-size%3D%2210%22%20text-anchor%3D%22middle%22%20fill%3D%22currentColor%22%3EJ%E2%82%82%20%E6%98%9F%E5%8E%86%E4%BC%A0%E6%92%AD%3C%2Ftext%3E%3Crect%20x%3D%22122%22%20y%3D%2237%22%20width%3D%2296%22%20height%3D%2233%22%20rx%3D%224%22%20fill%3D%22%2364748b%22%20fill-opacity%3D%22.12%22%2F%3E%3Ctext%20x%3D%22170%22%20y%3D%2257%22%20font-size%3D%2210%22%20text-anchor%3D%22middle%22%20fill%3D%22currentColor%22%3E%E9%9A%8F%E6%9C%BA%E4%B8%9A%E5%8A%A1%E5%88%B0%E8%BE%BE%3C%2Ftext%3E%3Crect%20x%3D%22227%22%20y%3D%2237%22%20width%3D%2296%22%20height%3D%2233%22%20rx%3D%224%22%20fill%3D%22%2364748b%22%20fill-opacity%3D%22.12%22%2F%3E%3Ctext%20x%3D%22275%22%20y%3D%2257%22%20font-size%3D%2210%22%20text-anchor%3D%22middle%22%20fill%3D%22currentColor%22%3EFOU%E2%80%93PAT%3C%2Ftext%3E%3Cpath%20d%3D%22M170%2084%20V100%22%20stroke%3D%22currentColor%22%20opacity%3D%22.5%22%2F%3E%3Cpath%20d%3D%22M166%2096%20L170%20102%20L174%2096%22%20fill%3D%22none%22%20stroke%3D%22currentColor%22%20opacity%3D%22.5%22%2F%3E%3Crect%20x%3D%2230%22%20y%3D%22103%22%20width%3D%22280%22%20height%3D%2254%22%20rx%3D%226%22%20fill%3D%22%230d9488%22%20fill-opacity%3D%22.1%22%20stroke%3D%22%230d9488%22%2F%3E%3Ctext%20x%3D%22170%22%20y%3D%22124%22%20font-size%3D%2212%22%20font-weight%3D%22bold%22%20text-anchor%3D%22middle%22%20fill%3D%22currentColor%22%3E%E8%BF%9E%E7%BB%AD%E6%97%B6%E9%97%B4%E4%BA%8B%E4%BB%B6%E9%A9%B1%E5%8A%A8%E4%BB%BF%E7%9C%9F%E5%99%A8%3C%2Ftext%3E%3Ctext%20x%3D%22170%22%20y%3D%22143%22%20font-size%3D%2210%22%20text-anchor%3D%22middle%22%20fill%3D%22currentColor%22%3E%E7%BB%88%E7%AB%AF%E4%BA%92%E6%96%A5%20%C2%B7%20%E5%AE%B9%E9%87%8F%E9%A2%84%E7%95%99%20%C2%B7%20MBB%20%C2%B7%20%E7%8A%B6%E6%80%81%E7%BB%93%E7%AE%97%3C%2Ftext%3E%3Cpath%20d%3D%22M170%20157%20V175%20M166%20170%20L170%20176%20L174%20170%22%20stroke%3D%22currentColor%22%20opacity%3D%22.5%22%20fill%3D%22none%22%2F%3E%3Crect%20x%3D%2230%22%20y%3D%22178%22%20width%3D%22280%22%20height%3D%2248%22%20rx%3D%226%22%20fill%3D%22%2364748b%22%20fill-opacity%3D%22.08%22%20stroke%3D%22%2364748b%22%2F%3E%3Ctext%20x%3D%22170%22%20y%3D%22197%22%20text-anchor%3D%22middle%22%20font-weight%3D%22bold%22%20font-size%3D%2212%22%20fill%3D%22currentColor%22%3EBTRDR%20%E7%8A%B6%E6%80%81%E6%89%A9%E5%B1%95%20A*%3C%2Ftext%3E%3Ctext%20x%3D%22170%22%20y%3D%22214%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3ETop-8%20%E7%AB%AF%E5%8F%A3%E7%BB%91%E5%AE%9A%E5%80%99%E9%80%89%E8%B7%AF%E5%BE%84%3C%2Ftext%3E%3Cpath%20d%3D%22M170%20226%20V243%20M166%20238%20L170%20244%20L174%20238%22%20stroke%3D%22currentColor%22%20opacity%3D%22.5%22%20fill%3D%22none%22%2F%3E%3Crect%20x%3D%228%22%20y%3D%22246%22%20width%3D%22324%22%20height%3D%22139%22%20rx%3D%227%22%20fill%3D%22%236366f1%22%20fill-opacity%3D%22.06%22%20stroke%3D%22%23818cf8%22%2F%3E%3Ctext%20x%3D%22170%22%20y%3D%22264%22%20text-anchor%3D%22middle%22%20font-size%3D%2212%22%20font-weight%3D%22bold%22%20fill%3D%22currentColor%22%3EHetero-MAPPO%20%E5%BC%82%E6%9E%84%E5%9B%BE%E7%BC%96%E7%A0%81%3C%2Ftext%3E%3Crect%20x%3D%2217%22%20y%3D%22277%22%20width%3D%2272%22%20height%3D%2228%22%20rx%3D%224%22%20fill%3D%22%23818cf8%22%20fill-opacity%3D%22.18%22%2F%3E%3Ctext%20x%3D%2253%22%20y%3D%22295%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E4%B8%9A%E5%8A%A1%E6%B5%81%3C%2Ftext%3E%3Cpath%20d%3D%22M89%20291%20H95%22%20stroke%3D%22%23818cf8%22%2F%3E%3Crect%20x%3D%2295%22%20y%3D%22277%22%20width%3D%2272%22%20height%3D%2228%22%20rx%3D%224%22%20fill%3D%22%23818cf8%22%20fill-opacity%3D%22.18%22%2F%3E%3Ctext%20x%3D%22131%22%20y%3D%22295%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E5%80%99%E9%80%89%E8%B7%AF%E5%BE%84%3C%2Ftext%3E%3Cpath%20d%3D%22M167%20291%20H173%22%20stroke%3D%22%23818cf8%22%2F%3E%3Crect%20x%3D%22173%22%20y%3D%22277%22%20width%3D%2272%22%20height%3D%2228%22%20rx%3D%224%22%20fill%3D%22%23818cf8%22%20fill-opacity%3D%22.18%22%2F%3E%3Ctext%20x%3D%22209%22%20y%3D%22295%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E7%89%A9%E7%90%86%E8%BE%B9%3C%2Ftext%3E%3Cpath%20d%3D%22M245%20291%20H251%22%20stroke%3D%22%23818cf8%22%2F%3E%3Crect%20x%3D%22251%22%20y%3D%22277%22%20width%3D%2272%22%20height%3D%2228%22%20rx%3D%224%22%20fill%3D%22%23818cf8%22%20fill-opacity%3D%22.18%22%2F%3E%3Ctext%20x%3D%22287%22%20y%3D%22295%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E6%BF%80%E5%85%89%E7%BB%88%E7%AB%AF%3C%2Ftext%3E%3Cpath%20d%3D%22M170%20306%20V317%20H91%20V325%20M170%20317%20H249%20V325%22%20fill%3D%22none%22%20stroke%3D%22%23818cf8%22%2F%3E%3Crect%20x%3D%2220%22%20y%3D%22325%22%20width%3D%22142%22%20height%3D%2247%22%20rx%3D%225%22%20fill%3D%22%2316a34a%22%20fill-opacity%3D%22.1%22%20stroke%3D%22%2316a34a%22%20stroke-opacity%3D%22.7%22%2F%3E%3Ctext%20x%3D%2291%22%20y%3D%22344%22%20text-anchor%3D%22middle%22%20font-size%3D%2211%22%20font-weight%3D%22bold%22%20fill%3D%22%2316a34a%22%3E%E5%90%8C%E8%BE%B9%E5%85%B1%E4%BA%AB%E6%B6%88%E6%81%AF%3C%2Ftext%3E%3Ctext%20x%3D%2291%22%20y%3D%22360%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3EPAT%20%E5%A4%8D%E7%94%A8%E4%B8%8E%E5%AE%B9%E9%87%8F%E9%9C%80%E6%B1%82%3C%2Ftext%3E%3Crect%20x%3D%22178%22%20y%3D%22325%22%20width%3D%22142%22%20height%3D%2247%22%20rx%3D%225%22%20fill%3D%22%23ea580c%22%20fill-opacity%3D%22.1%22%20stroke%3D%22%23ea580c%22%20stroke-opacity%3D%22.7%22%2F%3E%3Ctext%20x%3D%22249%22%20y%3D%22344%22%20text-anchor%3D%22middle%22%20font-size%3D%2211%22%20font-weight%3D%22bold%22%20fill%3D%22%23ea580c%22%3E%E7%AB%AF%E5%8F%A3%E4%BA%89%E7%94%A8%E6%B6%88%E6%81%AF%3C%2Ftext%3E%3Ctext%20x%3D%22249%22%20y%3D%22360%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E5%BC%82%E5%90%91%E4%BA%92%E6%96%A5%E4%B8%8E%E5%A4%87%E8%B7%AF%E4%BB%A3%E4%BB%B7%3C%2Ftext%3E%3Cpath%20d%3D%22M91%20372%20V394%20H249%20V372%20M91%20394%20V409%20M249%20394%20V409%22%20fill%3D%22none%22%20stroke%3D%22currentColor%22%20opacity%3D%22.45%22%2F%3E%3Crect%20x%3D%228%22%20y%3D%22409%22%20width%3D%22157%22%20height%3D%2272%22%20rx%3D%226%22%20stroke%3D%22%230d9488%22%20fill%3D%22%230d9488%22%20fill-opacity%3D%22.08%22%2F%3E%3Ctext%20x%3D%2286%22%20y%3D%22428%22%20text-anchor%3D%22middle%22%20font-size%3D%2212%22%20font-weight%3D%22bold%22%20fill%3D%22currentColor%22%3E%E5%85%B1%E4%BA%AB%20Actor%3C%2Ftext%3E%3Ctext%20x%3D%2286%22%20y%3D%22447%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E9%9A%8F%E6%9C%BA%E6%8E%92%E5%88%97%20%C2%B7%20%E9%80%90%E6%B5%81%E9%80%89%E8%B7%AF%3C%2Ftext%3E%3Ctext%20x%3D%2286%22%20y%3D%22464%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E7%89%A9%E7%90%86%E6%8E%A9%E7%A0%81%20%C2%B7%20%E4%B8%B4%E6%97%B6%E8%B5%84%E6%BA%90%E5%88%B7%E6%96%B0%3C%2Ftext%3E%3Crect%20x%3D%22175%22%20y%3D%22409%22%20width%3D%22157%22%20height%3D%2272%22%20rx%3D%226%22%20stroke%3D%22%23818cf8%22%20fill%3D%22%23818cf8%22%20fill-opacity%3D%22.08%22%2F%3E%3Ctext%20x%3D%22253%22%20y%3D%22428%22%20text-anchor%3D%22middle%22%20font-size%3D%2212%22%20font-weight%3D%22bold%22%20fill%3D%22currentColor%22%3E%E9%9B%86%E4%B8%AD%E5%BC%8F%20Critic%3C%2Ftext%3E%3Ctext%20x%3D%22253%22%20y%3D%22447%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E8%BF%9E%E7%BB%AD%E6%97%B6%E9%97%B4%E6%8A%98%E6%89%A3%E4%B8%8E%20GAE%3C%2Ftext%3E%3Ctext%20x%3D%22253%22%20y%3D%22464%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E5%9B%A2%E9%98%9F%E4%BC%98%E5%8A%BF%20%C2%B7%20PPO%20%E6%9B%B4%E6%96%B0%3C%2Ftext%3E%3Cpath%20d%3D%22M86%20481%20V501%20M82%20496%20L86%20502%20L90%20496%22%20stroke%3D%22currentColor%22%20opacity%3D%22.5%22%20fill%3D%22none%22%2F%3E%3Crect%20x%3D%228%22%20y%3D%22504%22%20width%3D%22157%22%20height%3D%2243%22%20rx%3D%225%22%20fill%3D%22%230d9488%22%20fill-opacity%3D%22.12%22%20stroke%3D%22%230d9488%22%2F%3E%3Ctext%20x%3D%2286%22%20y%3D%22522%22%20text-anchor%3D%22middle%22%20font-size%3D%2211%22%20font-weight%3D%22bold%22%20fill%3D%22currentColor%22%3E%E8%81%94%E5%90%88%E6%A0%B8%E9%AA%8C%E4%B8%8E%E6%95%B4%E6%89%B9%E6%8F%90%E4%BA%A4%3C%2Ftext%3E%3Ctext%20x%3D%2286%22%20y%3D%22537%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E5%B9%B6%E8%A1%8C%20PAT%20%2F%20%E8%B7%AF%E5%BE%84%E5%88%87%E6%8D%A2%3C%2Ftext%3E%3Cpath%20d%3D%22M253%20481%20V525%20H169%20M174%20521%20L168%20525%20L174%20529%22%20stroke%3D%22%23818cf8%22%20stroke-dasharray%3D%224%203%22%20fill%3D%22none%22%2F%3E%3Ctext%20x%3D%22253%22%20y%3D%22516%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E8%AE%AD%E7%BB%83%E5%8F%8D%E9%A6%88%3C%2Ftext%3E%3Cpath%20d%3D%22M8%20525%20H2%20V130%20H27%22%20stroke%3D%22%230d9488%22%20stroke-dasharray%3D%224%203%22%20fill%3D%22none%22%2F%3E%3Cpath%20d%3D%22M23%20126%20L28%20130%20L23%20134%22%20stroke%3D%22%230d9488%22%20fill%3D%22none%22%2F%3E%3C%2Fsvg%3E)
+
 **摘要—** 低轨光学星间链路的几何可见窗口可由轨道星历提前推演，而随机到达的业务流会持续重塑多流对激光终端与链路并发容量的竞争格局。为此，本文建立连续时间事件驱动多流路由模型，统一刻画激光终端异向互斥、星内光电光（OEO）中继、链路并发容量与“先建后拆（MBB）”主动切换机制，并从解析层面推导同边复用改善端到端路径就绪以及终端争用诱发选路翻转的边界条件。在此基础上，提出基于异构图的流级多智能体近端策略优化方法（GNN–MAPPO）：通过“同边共享”与“端口争用”两条解耦消息通路分别表征正向容量复用与负向异向冲突；在线执行阶段，共享参数策略在每轮均匀随机抽取的行动排列下，综合候选路径星历窗口、邻域消息与轮内临时资源占用依次选路，并由环境核验全部物理约束后整批提交；训练阶段则采用集中式价值网络基于全网团队回报在连续物理时间尺度上评估长期价值。仿真评估方案在配对随机业务轨迹下系统对比全网综合成本率、接入等待、服务中断与传输时延，并通过两流决策翻转曲线与消息消融实验检验策略的复用协同及主动让路行为。
 
 **索引词—** 图神经网络（graph neural networks），多智能体强化学习（multi-agent reinforcement learning），低轨卫星网络（low Earth orbit satellite networks），光学星间链路（optical inter-satellite links），主动多流路由（proactive multi-flow routing）。
@@ -966,181 +968,160 @@ OD 构成迁移对照采用相同的到达时刻与会话大小抽样，仅按�
 
 ## 参考文献
 
-[1] S. Zhang and K. L. Yeung, “Scalable routing in low-earth orbit satellite constellations: Architecture and algorithms,” *Comput. Commun.*, vol. 188, pp. 26–38, 2022. [doi: 10.1016/j.comcom.2022.02.015](https://doi.org/10.1016/j.comcom.2022.02.015)
+- **[1]** S. Zhang and K. L. Yeung, “Scalable routing in low-earth orbit satellite constellations: Architecture and algorithms,” *Comput. Commun.*, vol. 188, pp. 26–38, 2022. [doi: 10.1016/j.comcom.2022.02.015](https://doi.org/10.1016/j.comcom.2022.02.015)
+- **[2]** D. Bhattacharjee *et al.*, “On-demand routing in LEO mega-constellations with dynamic laser inter-satellite links,” *IEEE Trans. Aerosp. Electron. Syst.*, vol. 60, no. 5, pp. 7089–7105, Oct. 2024. [doi: 10.1109/TAES.2024.3415571](https://doi.org/10.1109/TAES.2024.3415571)
+- **[3]** T. Wang, F. Yu, K. Zhang, R. Li, and Z. Yao, “Risk-aware routing for end-to-end delay QoS in on-demand laser inter-satellite link networks,” manuscript submitted for publication.
+- **[4]** Z. Gu, J. Choi, T. Q. S. Quek, and J. Park, “Duality-guided graph learning for real-time joint connectivity and routing in LEO mega-constellations,” arXiv:2601.21921, 2026. [Online](https://arxiv.org/abs/2601.21921)
+- **[5]** Y. Ran, Y. Ding, S. Chen, J. Lei, and J. Luo, “Fully-distributed dynamic packet routing for LEO satellite networks: A GNN-enhanced multi-agent reinforcement learning approach,” *IEEE Trans. Veh. Technol.*, vol. 74, no. 3, pp. 5229–5234, 2025. [IEEE](https://doi.org/10.1109/TVT.2024.3499933)
+- **[6]** Adekambi *et al.*, “Graph neural networks and multi-agent reinforcement learning for joint computing and routing in LEO satellite networks,” in *Proc. ICCWAMTIP*, 2026. [IEEE](https://doi.org/10.1109/ICCWAMTIP72078.2026.11769220)
+- **[7]** C. Yu, A. Velu, E. Vinitsky, J. Gao, Y. Wang, A. Bayen, and Y. Wu, “The surprising effectiveness of PPO in cooperative multi-agent games,” in *Adv. Neural Inf. Process. Syst.*, vol. 35, 2022. [Proceedings](https://proceedings.neurips.cc/paper/2022/hash/9c1535a02f0ce079433344e14d910597-Abstract-Datasets_and_Benchmarks.html)
+- **[8]** M. Wen, J. G. Kuba, R. Lin, W. Zhang, Y. Wen, J. Wang, and Y. Yang, “Multi-agent reinforcement learning is a sequence modeling problem,” in *Adv. Neural Inf. Process. Syst.*, vol. 35, pp. 16509–16521, 2022. [Proceedings](https://proceedings.neurips.cc/paper_files/paper/2022/hash/69413f87e5a34897cd010ca698097d0a-Abstract-Conference.html)
+- **[9]** W. Kool, H. van Hoof, and M. Welling, “Attention, learn to solve routing problems!” in *Proc. Int. Conf. Learn. Represent. (ICLR)*, 2019. [Proceedings](https://openreview.net/forum?id=ByxBFsRqYm)
+- **[10]** T. Wang, F. Yu, R. Li, K. Zhang, and Z. Yao, “Probability descent-based equivalent spot scanning for satellite laser acquisition in elliptical field of uncertainty,” *IEEE Trans. Aerosp. Electron. Syst.*, vol. 61, no. 6, pp. 16837–16852, Dec. 2025.
+- **[11]** R. S. Sutton, D. Precup, and S. Singh, “Between MDPs and semi-MDPs: A framework for temporal abstraction in reinforcement learning,” *Artif. Intell.*, vol. 112, no. 1–2, pp. 181–211, 1999. [doi: 10.1016/S0004-3702(99)00052-1](https://doi.org/10.1016/S0004-3702(99)00052-1)
+- **[12]** J. Schulman, P. Moritz, S. Levine, M. Jordan, and P. Abbeel, “High-dimensional continuous control using generalized advantage estimation,” in *Proc. Int. Conf. Learn. Represent. (ICLR)*, 2016. [Online](https://arxiv.org/abs/1506.02438)
+- **[13]** J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and O. Klimov, “Proximal policy optimization algorithms,” arXiv:1707.06347, 2017. [Online](https://arxiv.org/abs/1707.06347)
+- **[14]** Y. Zhang and K. W. Ross, “On-policy deep reinforcement learning for the average-reward criterion,” in *Proc. Int. Conf. Mach. Learn. (ICML)*, 2021, pp. 12535–12545. [Proceedings](https://proceedings.mlr.press/v139/zhang21q.html)
+- **[15]** R. S. Sutton, D. A. McAllester, S. P. Singh, and Y. Mansour, “Policy gradient methods for reinforcement learning with function approximation,” in *Adv. Neural Inf. Process. Syst.*, vol. 12, 2000. [Proceedings](https://proceedings.neurips.cc/paper_files/paper/1999/file/464d828b85b0bed98e80ade0a5c43b0f-Paper.pdf)
+- **[16]** C. Nota and P. S. Thomas, “Is the policy gradient a gradient?” in *Proc. Int. Conf. Auton. Agents Multiagent Syst. (AAMAS)*, 2020. [Online](https://arxiv.org/abs/1906.07073)
 
-[2] D. Bhattacharjee *et al*., “On-demand routing in LEO mega-constellations with dynamic laser inter-satellite links,” *IEEE Trans. Aerosp. Electron. Syst.*, vol. 60, no. 5, pp. 7089–7105, Oct. 2024. [doi: 10.1109/TAES.2024.3415571](https://doi.org/10.1109/TAES.2024.3415571)
-
-[3] T. Wang, F. Yu, K. Zhang, R. Li, and Z. Yao, “Risk-aware routing for end-to-end delay QoS in on-demand laser inter-satellite link networks,” manuscript submitted for publication.
-
-[4] Z. Gu, J. Choi, T. Q. S. Quek, and J. Park, “Duality-guided graph learning for real-time joint connectivity and routing in LEO mega-constellations,” arXiv:2601.21921, 2026. [Online](https://arxiv.org/abs/2601.21921)
-
-[5] Y. Ran, Y. Ding, S. Chen, J. Lei, and J. Luo, “Fully-distributed dynamic packet routing for LEO satellite networks: A GNN-enhanced multi-agent reinforcement learning approach,” *IEEE Trans. Veh. Technol.*, vol. 74, no. 3, pp. 5229–5234, 2025. [IEEE](https://doi.org/10.1109/TVT.2024.3499933)
-
-[6] Adekambi *et al*., “Graph neural networks and multi-agent reinforcement learning for joint computing and routing in LEO satellite networks,” in *Proc. ICCWAMTIP*, 2026. [IEEE](https://doi.org/10.1109/ICCWAMTIP72078.2026.11769220)
-
-[7] C. Yu, A. Velu, E. Vinitsky, J. Gao, Y. Wang, A. Bayen, and Y. Wu, “The surprising effectiveness of PPO in cooperative multi-agent games,” in *Adv. Neural Inf. Process. Syst.*, vol. 35, 2022. [Proceedings](https://proceedings.neurips.cc/paper/2022/hash/9c1535a02f0ce079433344e14d910597-Abstract-Datasets_and_Benchmarks.html)
-
-[8] M. Wen, J. G. Kuba, R. Lin, W. Zhang, Y. Wen, J. Wang, and Y. Yang, “Multi-agent reinforcement learning is a sequence modeling problem,” in *Adv. Neural Inf. Process. Syst.*, vol. 35, pp. 16509–16521, 2022. [Proceedings](https://proceedings.neurips.cc/paper_files/paper/2022/hash/69413f87e5a34897cd010ca698097d0a-Abstract-Conference.html)
-
-[9] W. Kool, H. van Hoof, and M. Welling, “Attention, learn to solve routing problems!” in *Proc. Int. Conf. Learn. Represent. (ICLR)*, 2019. [Proceedings](https://openreview.net/forum?id=ByxBFsRqYm)
-
-[10] T. Wang, F. Yu, R. Li, K. Zhang, and Z. Yao, “Probability descent-based equivalent spot scanning for satellite laser acquisition in elliptical field of uncertainty,” *IEEE Trans. Aerosp. Electron. Syst.*, vol. 61, no. 6, pp. 16837–16852, Dec. 2025.
-
-[11] R. S. Sutton, D. Precup, and S. Singh, “Between MDPs and semi-MDPs: A framework for temporal abstraction in reinforcement learning,” *Artif. Intell.*, vol. 112, no. 1–2, pp. 181–211, 1999. [doi: 10.1016/S0004-3702(99)00052-1](https://doi.org/10.1016/S0004-3702(99)00052-1)
-
-[12] J. Schulman, P. Moritz, S. Levine, M. Jordan, and P. Abbeel, “High-dimensional continuous control using generalized advantage estimation,” in *Proc. Int. Conf. Learn. Represent. (ICLR)*, 2016. [Online](https://arxiv.org/abs/1506.02438)
-
-[13] J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and O. Klimov, “Proximal policy optimization algorithms,” arXiv:1707.06347, 2017. [Online](https://arxiv.org/abs/1707.06347)
-
-[14] Y. Zhang and K. W. Ross, “On-policy deep reinforcement learning for the average-reward criterion,” in *Proc. Int. Conf. Mach. Learn. (ICML)*, 2021, pp. 12535–12545. [Proceedings](https://proceedings.mlr.press/v139/zhang21q.html)
-
-[15] R. S. Sutton, D. A. McAllester, S. P. Singh, and Y. Mansour, “Policy gradient methods for reinforcement learning with function approximation,” in *Adv. Neural Inf. Process. Syst.*, vol. 12, 2000. [Proceedings](https://proceedings.neurips.cc/paper_files/paper/1999/file/464d828b85b0bed98e80ade0a5c43b0f-Paper.pdf)
-
-[16] C. Nota and P. S. Thomas, “Is the policy gradient a gradient?” in *Proc. Int. Conf. Auton. Agents Multiagent Syst. (AAMAS)*, 2020. [Online](https://arxiv.org/abs/1906.07073)
-
-<details>
-<summary>工作稿版本记录（保留历史编号）</summary>
-
-### v12 的更新
-
-候选生成统一为按 BTRDR 分数搜索前八条绑定物理路径。首版用完整图重算；集中 Critic 使用独立图编码器和按节点类型的全局均值池化。
-
-E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组架构对照；第 VI-E 节记录两批开发与验收顺序。
-
-当前正文的公式按首次列出顺序编号，引文按首次引用顺序编号。连续时间折扣对照与异构鲁棒性实验依次记为 E6 和 E7。
-
-主方法改为每轮均匀随机排列，明确光终端硬互斥与逐流可行性核验，补全排列条件概率和回放口径，扩展 E4 顺序敏感性消融。v11 可在 Git 提交 `db71731` 查阅。
-
-**2026-11-27 工程与模型口径对齐修订：**
-1. **R3 端口争用消息跨端点对称聚合**：将 `m^port` 聚合改为在统一终端关联表上跨边两端点对称容斥求和，消除无向边 $i<j$ 存储顺序引起的跨列争用漏传，恢复对卫星编号重排的置换不变性。
-2. **多跳路径级就绪统计联合 CDF 校准**：将策略输入的路径条件期望与 P90 就绪时长由“逐跳均值/P90 取最大值”修正为由联合分布函数 $F_P(t)=\prod_{e\in\mathcal B_P}F_e(t)$ 精确积分与求逆，消除随机 PAT 下的多跳乐观低估。
-3. **两流 Gate 2 场景稳态与主动切换完善**：解除 `TwoFlowGeometry` 与 `configs/v12_gate2_two_flow.json` 的 $1000\text{ s}$ 几何截断以支持连续长程训练，严格校验 `hold_q_s > primary_pat_s` 保证 $-\delta+\min(q,d)$ 精确解析可验，并补充对应第 I-B 节的 `handover_contention` 主动切换模式。
-
-**2026-11-30 术语与实验命名规范化修订：**
-- 清除正文与开发检查表中的跳号及开发期代号（`B1/B4/B7/B10`、`R2/R3`、`E0–E7`、`v9-Parallel/v10-Centralized`），统一采用“中文名（英文缩写）”格式表述各对比方法与实验模块（如 `双通路异构图 GNN–MAPPO（Hetero-MAPPO）`、`两流解析边界核验（TF-Verify）`、`随机业务综合性能对比（Main-Perf）` 等）；历史 `<details>` 版本记录保持原貌以便追溯。
-
-### v11 的更新（2026-11-24）
-
-主方法调整为资源邻域观测下的流级 GNN–MAPPO，统一逐流动作、团队训练和顺序敏感性实验。v10 集中式联合策略保留为 E4 对照，其大纲可在 Git 提交 `21c1b0a` 查阅。
-
-### v10 的更新（2026-11-24）
-
-- 将公共协调器移出主方法，由共享 Actor 逐步生成最终执行的联合动作。环境核验物理约束后整批执行，旧协调器作为 E4 对照保留。
-- 重写联合序列的概率、逐步 PPO 裁剪及平均奖励梯度，补充非交互组的规范顺序、掩码诊断和解码耗时对照。
-- 增加强非学习对照 B10，补充 E5a 备路代价翻转曲线和取消后资源释放验收。v9 可在 Git 提交 `93bf45d` 中查阅。
-- 为便于与 v9 对照，主稿保留既有式号，原式(14)删除。
-
-### v9 的更新（2026-11-24）
-
-- 按 IEEE 期刊论文组织摘要、索引词、正文、附录与参考文献。重编式号与引文编号，保留实验设计和模型设定。
-
-
-- 将随机业务生成并入系统模型，采用随机到达、随机请求数量和由服务过程形成的并发。训练利用后续到达产生的团队回报，在线按当前会话、资源状态和获准星历窗口决策。
-- 补充并行建链下的路径级复用分析、端口释放与 PAT 等待公式，以及同分布、到达率变化和 OD 构成变化的测试。
-- 明确物理事件与策略调用的区分、PAT 观测边界、协调器字典序、槽位记账、逐流 PPO 和片段截断处理。最小环境按第 6.5 节验收。
-- 上一版 v8 可在 Git 提交 `6385117` 中查阅。
-
-### v8 的更新
-
-§2.2 将业务写为随机会话生成过程。到达时刻和 OD 由同一随机过程采样，窗口计数和在网并发由过程实现产生。性能和机制检验采用已到达流与获准星历窗口。
-
-以 v7 为底稿，保留其随机 PAT、事件协议、需求信息层级和折扣 SMDP。合并稿的研究定位、具体可见性条件、两流让路算例、双通路 Actor、主动规则基线与可归因实验并入对应章节。容量继续以给定的并发会话上限进入物理约束。v7、SCI v2 和合并稿可在 Git 提交 `2c63cd0` 的 `docs/` 目录中查阅。
-
-### v7 相对 v6 的调整（2026-11-21）
-
-| 修改 | 对应位置 |
-| --- | --- |
-| 以停止时间和终止标记处理 PAT 成功与重试耗尽，在转移核中纳入到达及 PAT 随机性 | 2.1、2.3、3.1、D0 |
-| 区间内按事件发生时间折扣，区分折扣与差分 Critic 和 PPO 采样代理 | 3.4、4.6、5.5 |
-| 明确确定性首达节省和随机持有条件下的双分支比较，Erlang-B 用作可校准的容量评分 | D1、D1′、D3、E3 |
-| 区分求解方式差异与高阶需求信息，以配对干预解释容量敏感性 | 6.2、E2、E3 |
-| 加入首步符号检验、工作量漂移、有限时域评价及两种槽秒利用率 | 3.3、7.1、7.3–7.4 |
-
-### v6 相对 v5 的调整
-
-| v5 | v6 | 位置 |
-| --- | --- | --- |
-| 式（17）含 $w_s\approx w_o\times$ 中断秒、$w_p\approx$ 机会成本 $\times T^{\rm att}$ | 只计实现的等待、中断与时延；$w_s,w_p$ 仅表示物理开销，主实验取 0 | 3.2 |
-| 式（16）仅传播时延 | 增加逐跳处理时延 $C^{\rm proc}$ | 3.2 |
-| 应用叙述为 DC 同步与 AI 权重；$B_f/v_f$ 取 $T^{\rm att}$ 的 1–10 倍；“数十秒”“数分钟” | 机制区声明；会话时长比为显式因素；M0 前置统计；E0 在尺度因子 1 处不翻则停 | 第 0 节，7.1 |
-| C2 为“刻画耦合” | 降为局部首达近似与失效区，指标质量以边际价值回归检验 | 第 0 节，3.5 |
-| D3 的“轻载近似凸”预测 | 按 $C_{\max}$ 的数值表；不沿路径相乘；只作特征 | 3.5 |
-| PAT 目标不可撤销 | 允许取消且不加显式罚 | 2.5，第 8 节 |
-| 提交即占槽为唯一协议 | 预留时点作为因素（E0、E4） | 2.6，7.1 |
-| 控制器侧残留 $\sigma_e,\eta_e$ | 明确为仿真器侧实现量；D1 标为确定性特例；描述符在 PAT 启动时冻结 | 2.1，2.3，3.5 |
-| E2 的信息组未规定相位与日周期 | 日周期公开，$g=0$ 不给相位，$H$ 三档 | 3.5，7.4 |
-| H3 不可证伪 | 预先指定 H3a–c，阻塞流秒按来源分解 | 7.3，7.4 |
-| 跨 OD 相关仅一句话 | 共享潜在状态为显式因素 | 6.1，7.1 |
-| 基线口径；B4 无定义 | B7、B9 两列；B2–B5 待补定义；复用 CSPF、DBR、ISASR；ISASR 参数来源写死 | 7.2 |
-| 规划器 1.3 s 仅在风险表 | E1 并列一行含计算延迟的对照 | 2.4，7.4 |
-| 平均奖励为主目标 | 折扣 SMDP 为主，平均奖励留 E8 | 第 5 节 |
-| 协调器规则有两套说法 | 统一成一个算法（基准、顺位让位、组合改进） | 2.5 |
-| 并发度未标定；种子数 10 | M0 统计共享边比例；试点定 $n$ | 7.1 |
-| 规模与 GSL 主张偏强 | 主张收窄为区域子网验证；GSL 与天气写成局限 | 2.1，第 8 节 |
-
-### v5 相对 v4 的调整
-
-| v4 | v5 | 位置 |
-| --- | --- | --- |
-| PAT 时长为统一参数 $\eta_e$（5–30 s） | 采用 BTRDR 的 PAT 模型：描述符由星历确定，实现随机（重试、并行瓶颈）；状态改记 PAT 已用时，$\sigma_e$ 为仿真器侧倒计时 | 2.1，2.3，3.1，4.3 |
-| 式（D1）仅适用于确定性 PAT | 新增随机 PAT 推广（式 D1′） | 3.5 |
-| 容量只以决策时刻的指示函数门控 | 以 Erlang 阻塞门控（式 D3）刻画，并给出区间性预测 | 3.5 |
-| 槽位语义未定义 | 提交即预留、新旧同占、取消即释放、再生中继假设 | 2.6 |
-| 假设写成结论；机制翻转实验无编号 | 改为待检验假设 H3；新增 E0 | 第 0 节，7.4 |
-| B 系列缺 ISASR；BTRDR 仅列为可选 | 增加 B9 ISASR，B7 明确为单流算法逐流应用 | 7.2 |
-| 应用叙述含 5–30 s 与“GB 级”、时延敏感的金融专线 | 按 $T^{\rm att}_e$ 标定数据量；删去金融专线并声明不建模小包业务 | 第 0 节，7.1 |
-| 星历延拓待确认 | 确认 $\Delta t=5$ s、$N=721$（约 0.63 个轨道周期），复用 BTRDR 的 Walker 外推 | 2.7 |
-
-### v4 相对 v3 的重大调整
-
-| v3 | v4 | 位置 |
-| --- | --- | --- |
-| 仅抽象提及低轨网络，缺乏具象应用驱动 | 明确锚定“全球跨洋高价值专线与分布式 DC 即时同步天基光骨干网”，流大小与 PAT 耗时同量级 | 第 0 节，第 1 节 |
-| 主模型假设链路容量充足；$C_{\max}$ 仅作敏感性扩展（2.6 节） | **信道容量 $C_{\max}$ 提升为主线模型与核心物理约束**，采用流级波道独占；协调器同步仲裁终端互斥与容量 | 第 0 节，2.1，2.2，2.5，2.6 节 |
-| 复用收益为无界线性模型 | 引入容量饱和衰减机理，突发流量（MMPP）预测直接绑定“防容量击穿” | 第 3.5 节 |
-| 异构图仅记录使用流数 | 链路增加占用信道 $k_e$、剩余信道与饱和度；路径增加瓶颈可用信道 | 第 4.3 节 |
-| E3 仅扫描负载强度与 PAT 比例 | **E3 升级为“负载-容量-可见寿命”多维物理相图**，检验终端瓶颈与信道瓶颈之间是否存在相变 | 第 7.4 节 |
-| 风险清单存在“无容量假设被质疑” | **勾销此风险项**，改为验证异构与极端容量退化稳健性（E9） | 第 8 节 |
-
-### v3 相对 v2 的调整
-
-| v2 | v3 | 位置 |
-| --- | --- | --- |
-| 主命题：PAT 与终端竞争下的主动多流路由 | 主命题：星历确定性与并发业务随机性的联合优化；PAT 与终端竞争是二者的耦合机制 | 第 0 节 |
-| 协议与协调器为独立贡献（C2） | 降为 C3 中的实现机制 | 第 0 节，2.5 |
-| 需求预测为扩展 | 业务不确定性建模与需求信息层级进入主线 | 第 6 节 |
-| — | 新增确定性—随机性分解、链路复用价值（式 D1）与信息价值指标（式 D2） | 3.5 |
-| — | 新增 Reuse-Index 基线；B6 拆为几何前瞻/点预测/情景三档 | 7.2 |
-| E1–E4 为主线 | E1–E5 为主线，新增信息消融矩阵（E2）与相图（E3），触发/周期降为扩展（E6）；实验编号相应后移 | 7.4 |
-| M1 先建环境与基线 | M1 先检验几何窗口与 OD 构成能否翻转首步选路，再用同一规划器做 E2 四格配对 | 第 7、8 节 |
-
-### v2 相对原稿
-
-| 评审问题 | 本稿处理 | 位置 |
-| --- | --- | --- |
-| 缺 RL 基线、前瞻基线与 oracle | 新增 R1、R2、B6a–c、O1 | 7.2，E1、E5 |
-| 贡献打包过满 | 主线收为 C1–C3，其余列扩展 | 第 0 节 |
-| 平均奖励稳态与数据冲突 | 星历延拓与相位状态；多相位检验 | 2.7，3.3 |
-| 联合概率比方差 | 默认逐流，联合列消融；增加折扣对照 | 5.4，5.5，E8 |
-| 预测强度、潜在调制与实际到达容易混淆 | 明确按历史条件预测和到达时揭示的时序，分别比较条件均值、条件分布与预知样本的 O1 | 第 2.2、6、7 节 |
-| 成本权重无标定 | 等效秒量纲、范围、校准/测试分离；删去 $\kappa_n$ 与拒绝项 | 3.2 |
-| 协议并存、触发不一致、PAT 不可撤销 | 固定先建后拆；释放事件统一为触发；列为局限 | 2.3，2.4，第 8 节 |
-| 协调器字典序规则与成本不一致 | 改为按 $w_o,w_w$ 加权的获配数 | 2.5 |
-| 符号冲突与稿面残留 | 统一符号；删去重复公式与内部批注 | 第 9 节，第 8 节 |
-
----
-
-</details>
+> [!note]- 工作稿版本记录（保留历史编号）
+>
+> #### v12 的更新
+>
+> 候选生成统一为按 BTRDR 分数搜索前八条绑定物理路径。首版用完整图重算；集中 Critic 使用独立图编码器和按节点类型的全局均值池化。
+>
+> E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组架构对照；第 VI-E 节记录两批开发与验收顺序。
+>
+> 当前正文的公式按首次列出顺序编号，引文按首次引用顺序编号。连续时间折扣对照与异构鲁棒性实验依次记为 E6 和 E7。
+>
+> 主方法改为每轮均匀随机排列，明确光终端硬互斥与逐流可行性核验，补全排列条件概率和回放口径，扩展 E4 顺序敏感性消融。v11 可在 Git 提交 `db71731` 查阅。
+>
+> **2026-11-27 工程与模型口径对齐修订：**
+> 1. **R3 端口争用消息跨端点对称聚合**：将 `m^port` 聚合改为在统一终端关联表上跨边两端点对称容斥求和，消除无向边 $i<j$ 存储顺序引起的跨列争用漏传，恢复对卫星编号重排的置换不变性。
+> 2. **多跳路径级就绪统计联合 CDF 校准**：将策略输入的路径条件期望与 P90 就绪时长由“逐跳均值/P90 取最大值”修正为由联合分布函数 $F_P(t)=\prod_{e\in\mathcal B_P}F_e(t)$ 精确积分与求逆，消除随机 PAT 下的多跳乐观低估。
+> 3. **两流 Gate 2 场景稳态与主动切换完善**：解除 `TwoFlowGeometry` 与 `configs/v12_gate2_two_flow.json` 的 $1000\text{ s}$ 几何截断以支持连续长程训练，严格校验 `hold_q_s > primary_pat_s` 保证 $-\delta+\min(q,d)$ 精确解析可验，并补充对应第 I-B 节的 `handover_contention` 主动切换模式。
+>
+> **2026-11-30 术语与实验命名规范化修订：**
+> - 清除正文与开发检查表中的跳号及开发期代号（`B1/B4/B7/B10`、`R2/R3`、`E0–E7`、`v9-Parallel/v10-Centralized`），统一采用“中文名（英文缩写）”格式表述各对比方法与实验模块（如 `双通路异构图 GNN–MAPPO（Hetero-MAPPO）`、`两流解析边界核验（TF-Verify）`、`随机业务综合性能对比（Main-Perf）` 等）；历史 `<details>` 版本记录保持原貌以便追溯。
+>
+> #### v11 的更新（2026-11-24）
+>
+> 主方法调整为资源邻域观测下的流级 GNN–MAPPO，统一逐流动作、团队训练和顺序敏感性实验。v10 集中式联合策略保留为 E4 对照，其大纲可在 Git 提交 `21c1b0a` 查阅。
+>
+> #### v10 的更新（2026-11-24）
+>
+> - 将公共协调器移出主方法，由共享 Actor 逐步生成最终执行的联合动作。环境核验物理约束后整批执行，旧协调器作为 E4 对照保留。
+> - 重写联合序列的概率、逐步 PPO 裁剪及平均奖励梯度，补充非交互组的规范顺序、掩码诊断和解码耗时对照。
+> - 增加强非学习对照 B10，补充 E5a 备路代价翻转曲线和取消后资源释放验收。v9 可在 Git 提交 `93bf45d` 中查阅。
+> - 为便于与 v9 对照，主稿保留既有式号，原式(14)删除。
+>
+> #### v9 的更新（2026-11-24）
+>
+> - 按 IEEE 期刊论文组织摘要、索引词、正文、附录与参考文献。重编式号与引文编号，保留实验设计和模型设定。
+> - 将随机业务生成并入系统模型，采用随机到达、随机请求数量和由服务过程形成的并发。训练利用后续到达产生的团队回报，在线按当前会话、资源状态和获准星历窗口决策。
+> - 补充并行建链下的路径级复用分析、端口释放与 PAT 等待公式，以及同分布、到达率变化和 OD 构成变化的测试。
+> - 明确物理事件与策略调用的区分、PAT 观测边界、协调器字典序、槽位记账、逐流 PPO 和片段截断处理。最小环境按第 6.5 节验收。
+> - 上一版 v8 可在 Git 提交 `6385117` 中查阅。
+>
+> #### v8 的更新
+>
+> §2.2 将业务写为随机会话生成过程。到达时刻和 OD 由同一随机过程采样，窗口计数和在网并发由过程实现产生。性能和机制检验采用已到达流与获准星历窗口。
+>
+> 以 v7 为底稿，保留其随机 PAT、事件协议、需求信息层级和折扣 SMDP。合并稿的研究定位、具体可见性条件、两流让路算例、双通路 Actor、主动规则基线与可归因实验并入对应章节。容量继续以给定的并发会话上限进入物理约束。v7、SCI v2 和合并稿可在 Git 提交 `2c63cd0` 的 `docs/` 目录中查阅。
+>
+> #### v7 相对 v6 的调整（2026-11-21）
+>
+> | 修改 | 对应位置 |
+> | --- | --- |
+> | 以停止时间和终止标记处理 PAT 成功与重试耗尽，在转移核中纳入到达及 PAT 随机性 | 2.1、2.3、3.1、D0 |
+> | 区间内按事件发生时间折扣，区分折扣与差分 Critic 和 PPO 采样代理 | 3.4、4.6、5.5 |
+> | 明确确定性首达节省和随机持有条件下的双分支比较，Erlang-B 用作可校准的容量评分 | D1、D1′、D3、E3 |
+> | 区分求解方式差异与高阶需求信息，以配对干预解释容量敏感性 | 6.2、E2、E3 |
+> | 加入首步符号检验、工作量漂移、有限时域评价及两种槽秒利用率 | 3.3、7.1、7.3–7.4 |
+>
+> #### v6 相对 v5 的调整
+>
+> | v5 | v6 | 位置 |
+> | --- | --- | --- |
+> | 式（17）含 $w_s\approx w_o\times$ 中断秒、$w_p\approx$ 机会成本 $\times T^{\rm att}$ | 只计实现的等待、中断与时延；$w_s,w_p$ 仅表示物理开销，主实验取 0 | 3.2 |
+> | 式（16）仅传播时延 | 增加逐跳处理时延 $C^{\rm proc}$ | 3.2 |
+> | 应用叙述为 DC 同步与 AI 权重；$B_f/v_f$ 取 $T^{\rm att}$ 的 1–10 倍；“数十秒”“数分钟” | 机制区声明；会话时长比为显式因素；M0 前置统计；E0 在尺度因子 1 处不翻则停 | 第 0 节，7.1 |
+> | C2 为“刻画耦合” | 降为局部首达近似与失效区，指标质量以边际价值回归检验 | 第 0 节，3.5 |
+> | D3 的“轻载近似凸”预测 | 按 $C_{\max}$ 的数值表；不沿路径相乘；只作特征 | 3.5 |
+> | PAT 目标不可撤销 | 允许取消且不加显式罚 | 2.5，第 8 节 |
+> | 提交即占槽为唯一协议 | 预留时点作为因素（E0、E4） | 2.6，7.1 |
+> | 控制器侧残留 $\sigma_e,\eta_e$ | 明确为仿真器侧实现量；D1 标为确定性特例；描述符在 PAT 启动时冻结 | 2.1，2.3，3.5 |
+> | E2 的信息组未规定相位与日周期 | 日周期公开，$g=0$ 不给相位，$H$ 三档 | 3.5，7.4 |
+> | H3 不可证伪 | 预先指定 H3a–c，阻塞流秒按来源分解 | 7.3，7.4 |
+> | 跨 OD 相关仅一句话 | 共享潜在状态为显式因素 | 6.1，7.1 |
+> | 基线口径；B4 无定义 | B7、B9 两列；B2–B5 待补定义；复用 CSPF、DBR、ISASR；ISASR 参数来源写死 | 7.2 |
+> | 规划器 1.3 s 仅在风险表 | E1 并列一行含计算延迟的对照 | 2.4，7.4 |
+> | 平均奖励为主目标 | 折扣 SMDP 为主，平均奖励留 E8 | 第 5 节 |
+> | 协调器规则有两套说法 | 统一成一个算法（基准、顺位让位、组合改进） | 2.5 |
+> | 并发度未标定；种子数 10 | M0 统计共享边比例；试点定 $n$ | 7.1 |
+> | 规模与 GSL 主张偏强 | 主张收窄为区域子网验证；GSL 与天气写成局限 | 2.1，第 8 节 |
+>
+> #### v5 相对 v4 的调整
+>
+> | v4 | v5 | 位置 |
+> | --- | --- | --- |
+> | PAT 时长为统一参数 $\eta_e$（5–30 s） | 采用 BTRDR 的 PAT 模型：描述符由星历确定，实现随机（重试、并行瓶颈）；状态改记 PAT 已用时，$\sigma_e$ 为仿真器侧倒计时 | 2.1，2.3，3.1，4.3 |
+> | 式（D1）仅适用于确定性 PAT | 新增随机 PAT 推广（式 D1′） | 3.5 |
+> | 容量只以决策时刻的指示函数门控 | 以 Erlang 阻塞门控（式 D3）刻画，并给出区间性预测 | 3.5 |
+> | 槽位语义未定义 | 提交即预留、新旧同占、取消即释放、再生中继假设 | 2.6 |
+> | 假设写成结论；机制翻转实验无编号 | 改为待检验假设 H3；新增 E0 | 第 0 节，7.4 |
+> | B 系列缺 ISASR；BTRDR 仅列为可选 | 增加 B9 ISASR，B7 明确为单流算法逐流应用 | 7.2 |
+> | 应用叙述含 5–30 s 与“GB 级”、时延敏感的金融专线 | 按 $T^{\rm att}_e$ 标定数据量；删去金融专线并声明不建模小包业务 | 第 0 节，7.1 |
+> | 星历延拓待确认 | 确认 $\Delta t=5$ s、$N=721$（约 0.63 个轨道周期），复用 BTRDR 的 Walker 外推 | 2.7 |
+>
+> #### v4 相对 v3 的重大调整
+>
+> | v3 | v4 | 位置 |
+> | --- | --- | --- |
+> | 仅抽象提及低轨网络，缺乏具象应用驱动 | 明确锚定“全球跨洋高价值专线与分布式 DC 即时同步天基光骨干网”，流大小与 PAT 耗时同量级 | 第 0 节，第 1 节 |
+> | 主模型假设链路容量充足；$C_{\max}$ 仅作敏感性扩展（2.6 节） | **信道容量 $C_{\max}$ 提升为主线模型与核心物理约束**，采用流级波道独占；协调器同步仲裁终端互斥与容量 | 第 0 节，2.1，2.2，2.5，2.6 节 |
+> | 复用收益为无界线性模型 | 引入容量饱和衰减机理，突发流量（MMPP）预测直接绑定“防容量击穿” | 第 3.5 节 |
+> | 异构图仅记录使用流数 | 链路增加占用信道 $k_e$、剩余信道与饱和度；路径增加瓶颈可用信道 | 第 4.3 节 |
+> | E3 仅扫描负载强度与 PAT 比例 | **E3 升级为“负载-容量-可见寿命”多维物理相图**，检验终端瓶颈与信道瓶颈之间是否存在相变 | 第 7.4 节 |
+> | 风险清单存在“无容量假设被质疑” | **勾销此风险项**，改为验证异构与极端容量退化稳健性（E9） | 第 8 节 |
+>
+> #### v3 相对 v2 的调整
+>
+> | v2 | v3 | 位置 |
+> | --- | --- | --- |
+> | 主命题：PAT 与终端竞争下的主动多流路由 | 主命题：星历确定性与并发业务随机性的联合优化；PAT 与终端竞争是二者的耦合机制 | 第 0 节 |
+> | 协议与协调器为独立贡献（C2） | 降为 C3 中的实现机制 | 第 0 节，2.5 |
+> | 需求预测为扩展 | 业务不确定性建模与需求信息层级进入主线 | 第 6 节 |
+> | — | 新增确定性—随机性分解、链路复用价值（式 D1）与信息价值指标（式 D2） | 3.5 |
+> | — | 新增 Reuse-Index 基线；B6 拆为几何前瞻/点预测/情景三档 | 7.2 |
+> | E1–E4 为主线 | E1–E5 为主线，新增信息消融矩阵（E2）与相图（E3），触发/周期降为扩展（E6）；实验编号相应后移 | 7.4 |
+> | M1 先建环境与基线 | M1 先检验几何窗口与 OD 构成能否翻转首步选路，再用同一规划器做 E2 四格配对 | 第 7、8 节 |
+>
+> #### v2 相对原稿
+>
+> | 评审问题 | 本稿处理 | 位置 |
+> | --- | --- | --- |
+> | 缺 RL 基线、前瞻基线与 oracle | 新增 R1、R2、B6a–c、O1 | 7.2，E1、E5 |
+> | 贡献打包过满 | 主线收为 C1–C3，其余列扩展 | 第 0 节 |
+> | 平均奖励稳态与数据冲突 | 星历延拓与相位状态；多相位检验 | 2.7，3.3 |
+> | 联合概率比方差 | 默认逐流，联合列消融；增加折扣对照 | 5.4，5.5，E8 |
+> | 预测强度、潜在调制与实际到达容易混淆 | 明确按历史条件预测和到达时揭示的时序，分别比较条件均值、条件分布与预知样本的 O1 | 第 2.2、6、7 节 |
+> | 成本权重无标定 | 等效秒量纲、范围、校准/测试分离；删去 $\kappa_n$ 与拒绝项 | 3.2 |
+> | 协议并存、触发不一致、PAT 不可撤销 | 固定先建后拆；释放事件统一为触发；列为局限 | 2.3，2.4，第 8 节 |
+> | 协调器字典序规则与成本不一致 | 改为按 $w_o,w_w$ 加权的获配数 | 2.5 |
+> | 符号冲突与稿面残留 | 统一符号；删去重复公式与内部批注 | 第 9 节，第 8 节 |
 
 ## 开发与实验检查表
 
-> **当前进度（2026-11-30，基线提交 `5d46aa8`，单元测试 `174 passed`）：** Phase 0 与 Phase 1（Gate 1）已完成；Phase 2（Gate 2）核心代码、机制边界与回归单测已收尾，待正式开展 Gate 2 扫描训练与验收实验。
+> [!info] 当前进度（2026-11-30，基线提交 `5d46aa8`，单元测试 `174 passed`）
+> Phase 0 与 Phase 1（Gate 1）已完成；Phase 2（Gate 2）核心代码、机制边界与回归单测已收尾，待正式开展 Gate 2 扫描训练与验收实验。
 
 本计划以当前大纲、单一 BTRDR 候选生成器和五个核心基线加双通路异构图 GNN–MAPPO（Hetero-MAPPO）的实验配置为准。各阶段按验收节点（Gate）推进。
 
 ### Phase 0 文档同步与接口冻结
 
-- [x] 核对第 VI-B 节。主实验采用 **最短时延路由（CSPF）**、**星历前瞻规则型主动切换（Lookahead-MBB）**、**动态光星间链路路由（BTRDR）**、**受约束最紧者优先（MCF-Greedy）**、**无关系注意力 MAPPO（Attn-MAPPO**，代码 `arch="r2_attention"`）和 **双通路异构图 GNN–MAPPO（Hetero-MAPPO**，代码 `arch="r3_hetero"`）；历史同构图原型（`legacy_homo`）仅保留向后兼容。执行协议对照采用 **Hetero-MAPPO**、**固定到达顺序（Seq-Arrival**，`order_mode="arrival"`）、**同快照并行提案与贪心仲裁（Parallel-Arb）** 与 **集中式联合选路（Cent-Joint）**。
+- [x] 核对第 VI-B 节。主实验采用 **最短时延路由（CSPF）**、**星历前瞻规则型主动切换（Lookahead-MBB）**、**动态光星间链路路由（BTRDR）**、**受约束最紧者优先（MCF-Greedy）**、**无关系注意力 MAPPO（Attn-MAPPO）**（代码 `arch="r2_attention"`）和 **双通路异构图 GNN–MAPPO（Hetero-MAPPO）**（代码 `arch="r3_hetero"`）；历史同构图原型（`legacy_homo`）仅保留向后兼容。执行协议对照采用 **Hetero-MAPPO**、**固定到达顺序（Seq-Arrival）**（`order_mode="arrival"`）、**同快照并行提案与贪心仲裁（Parallel-Arb）** 与 **集中式联合选路（Cent-Joint）**。
 - [x] 定义核心数据结构与全局配置，覆盖卫星和地面站终端状态、物理边三态（OFF、PAT、ACTIVE）、活跃流及临时资源记录（Ledger）。统一随机流接口，分别管理业务到达、PAT 采样和排列抽样。
 
 ### Phase 1 最小事件驱动仿真器与单元测试（Gate 1）
@@ -1148,47 +1129,43 @@ E1 精简为 B1、B4、B7、B10、R2 五个核心基线与 R3。E4 保留四组�
 - [x] 实现连续时间事件队列，支持心跳检查（$T_{\rm chk}=1\ \mathrm{s}$）、新流到达、会话完成、PAT 结束和几何断链失效，按第 II-D 节的四步因果序结算。
 - [x] 实现资源记账与物理掩码，覆盖先建后拆并集核算（式(12)）、提交即预留的容量检查（式(15)）、终端异向互斥（式(3)）和几何可见性（式(4)）。
 - [x] 用确定性 PAT 跑通表 III 全部七项手算用例。
-
-  - [x] 同边共享仅启动一次 PAT，每流各占一个容量单位。
-  - [x] 异向竞争满足终端硬互斥，物理约束违例次数为零。
-  - [x] 并行瓶颈条件下复用的端到端收益为零（式(25)）。
-  - [x] 核对等待端口释放后冷启动与同边复用的就绪耗时（式(26)）。
-  - [x] 两次决策间自动就绪，从实际就绪时刻累计成本和交付数据。
-  - [x] 掩码屏蔽同终端异向候选，放行有剩余容量的同边候选。
-  - [x] 轮内取消在建目标后，无其他引用的资源立即对后续流可用。
-
+    - [x] 同边共享仅启动一次 PAT，每流各占一个容量单位。
+    - [x] 异向竞争满足终端硬互斥，物理约束违例次数为零。
+    - [x] 并行瓶颈条件下复用的端到端收益为零（式(25)）。
+    - [x] 核对等待端口释放后冷启动与同边复用的就绪耗时（式(26)）。
+    - [x] 两次决策间自动就绪，从实际就绪时刻累计成本和交付数据。
+    - [x] 掩码屏蔽同终端异向候选，放行有剩余容量的同边候选。
+    - [x] 轮内取消在建目标后，无其他引用的资源立即对后续流可用。
 - [x] 接入随机 PAT，采用式(6)的 FOU 模型、冻结描述符 $\mathcal D_e^0$ 和最大扫描次数 $K_{\max}=10$，验证重试耗尽与同刻失效的撤销逻辑。
 
 ### Phase 2 BTRDR 生成器、GNN–MAPPO 与机制验收（Gate 2）
 
-- [x] 实现单一 BTRDR 候选路径生成器，按式(11)用状态扩展 A* 搜索得分最低的前八条绑定物理路径，沿用式(11)的评分项（已支持 E5b 关闭前瞻时的候选前瞻隔离 `use_lookahead=False`）。
+- [x] 实现单一 BTRDR 候选路径生成器，按式(11)用状态扩展 A* 搜索得分最低的前八条绑定物理路径，沿用式(11)的评分项（已支持星历前瞻消融实验（LA-Abl）关闭前瞻时的候选前瞻隔离 `use_lookahead=False`）。
 - [ ] 记录每轮逐流的不同卫星节点序列数、仅保持或取消可用的比例，以及两流解析边界核验（TF-Verify）与双通路消息消融与决策翻转实验（Msg-Abl）所需的首选与备路是否入池（已记录 `only_keep` 与掩码比例并验证两流首选/备路入池，待补不同卫星节点序列数日志）。
-- [x] 实现 **双通路异构图 GNN–MAPPO（Hetero-MAPPO**，代码 `arch="r3_hetero"`）。
-
-  - [x] 构建异构图 $\mathcal H_{n,k}$。首版完整重算图和双通路消息 $m^{\rm share}$、$m^{\rm port}$（式(29)–(30)），验证跨端点列位的端口争用传播与卫星编号置换不变性（已补齐 15 维流特征含在服/在建路径状态，并兼容旧 10 维检查点加载）。
-  - [x] 验证多跳异构 FOU-PAT 路径级特征（$p_P$、条件期望与 P90 就绪时长）同联合 CDF $F_P(t)=\prod_e F_e(t)$ 及蒙特卡洛抽样的一致性。
-  - [x] 实现共享 Actor 的打分与掩码采样（式(31)–(32)），以及每轮均匀随机排列 $\sigma_n$。
-  - [x] 实现集中式 Critic，独立编码轮首全网图 $\mathcal H_{n,0}$，分别对流节点和边节点做均值池化，再拼接全局统计量。
-  - [x] 实现连续物理时间折扣回报、GAE 与逐流 PPO 更新（式(33)–(38)）。
-
-- [ ] 运行 **两流解析边界核验（TF-Verify）** 与 **双通路消息消融与决策翻转实验（Msg-Abl）**。确认两流稳态夹具支持无限视野长程训练、$-\delta+\min(q,d)$ 精确等待差校验与主动切换（`handover_contention`）验证；取 $\delta=2\ \mathrm{s}$、$q=6\ \mathrm{s}$，扫描 $d\in\{0.5,1,2,3,5,8\}\,\mathrm{s}$，分别训练 **去除同边共享消息（w/o $m^{\rm share}$**，`ablate_share=True`）与 **去除异向争用消息（w/o $m^{\rm port}$**，`ablate_port=True`）（两流夹具、无限视野稳态、$-\delta+\min(q,d)$ 校验与 `handover_contention` 往返恢复均已通过单测，待正式运行扫描训练）。
-- [ ] **Gate 2 验收。** 检验 Hetero-MAPPO 的绕行概率是否在 $d=2\ \mathrm{s}$ 附近翻转，以及 w/o $m^{\rm port}$ 分支翻转是否消失。检查候选覆盖，若严重同质化，在此阶段评估去重或多样性惩罚，并统一应用于同池对照。
+- [x] 实现 **双通路异构图 GNN–MAPPO（Hetero-MAPPO）**（代码 `arch="r3_hetero"`）。
+    - [x] 构建异构图 $\mathcal H_{n,k}$。首版完整重算图和双通路消息 $m^{\rm share}$、$m^{\rm port}$（式(29)–(30)），验证跨端点列位的端口争用传播与卫星编号置换不变性（已补齐 15 维流特征含在服/在建路径状态，并兼容旧 10 维检查点加载）。
+    - [x] 验证多跳异构 FOU-PAT 路径级特征（$p_P$、条件期望与 P90 就绪时长）同联合 CDF $F_P(t)=\prod_e F_e(t)$ 及蒙特卡洛抽样的一致性。
+    - [x] 实现共享 Actor 的打分与掩码采样（式(31)–(32)），以及每轮均匀随机排列 $\sigma_n$。
+    - [x] 实现集中式 Critic，独立编码轮首全网图 $\mathcal H_{n,0}$，分别对流节点和边节点做均值池化，再拼接全局统计量。
+    - [x] 实现连续物理时间折扣回报、GAE 与逐流 PPO 更新（式(33)–(38)）。
+- [ ] 运行 **两流解析边界核验（TF-Verify）** 与 **双通路消息消融与决策翻转实验（Msg-Abl）**。确认两流稳态夹具支持无限视野长程训练、$-\delta+\min(q,d)$ 精确等待差校验与主动切换（`handover_contention`）验证；取 $\delta=2\ \mathrm{s}$、$q=6\ \mathrm{s}$，扫描 $d\in\{0.5,1,2,3,5,8\}\,\mathrm{s}$，分别训练 **去除同边共享消息**（w/o $m^{\rm share}$，`ablate_share=True`）与 **去除异向争用消息**（w/o $m^{\rm port}$，`ablate_port=True`）（两流夹具、无限视野稳态、$-\delta+\min(q,d)$ 校验与 `handover_contention` 往返恢复均已通过单测，待正式运行扫描训练）。
+- [ ] **Gate 2 验收**：检验 Hetero-MAPPO 的绕行概率是否在 $d=2\ \mathrm{s}$ 附近翻转，以及 w/o $m^{\rm port}$ 分支翻转是否消失。检查候选覆盖，若严重同质化，在此阶段评估去重或多样性惩罚，并统一应用于同池对照。
 
 ### Phase 3 全星座接入与主线对照实验（Gate 3）
 
 - [ ] 接入 1,584 星 Walker 星座（72 个轨道面、每面 22 星，550 km，53°）、含 $J_2$ 摄动的解析轨道传播、10 组跨洲际地面站 OD 和低、中、高三档泊松到达流（已完成 72 星 + $J_2$ + 10 对 OD，待扩展 1,584 星配置）。
-- [ ] 接入第一批基线 **动态光星间链路路由（BTRDR**，同池 Top-1）、**最短时延路由（CSPF）** 和 **无关系注意力 MAPPO（Attn-MAPPO**，代码 `arch="r2_attention"`）（已接入 `r2_attention`，待按同池口径封装 BTRDR / CSPF）。
+- [ ] 接入第一批基线 **动态光星间链路路由（BTRDR）**（同池 Top-1）、**最短时延路由（CSPF）** 和 **无关系注意力 MAPPO（Attn-MAPPO）**（代码 `arch="r2_attention"`）（已接入 `r2_attention`，待按同池口径封装 BTRDR / CSPF）。
 - [ ] 完成 **随机业务综合性能对比（Main-Perf）** 初测，在配对轨迹下比较综合成本率 $J_{c,T_{\rm obs}}$、等待流秒、中断流秒、利用率和耗时。
 - [ ] 接入第二批基线 **星历前瞻规则型主动切换（Lookahead-MBB）** 和 **受约束最紧者优先（MCF-Greedy）**，补全随机业务综合性能对比（Main-Perf）配对比较及计入计算时延的对照。
-- [ ] 实现并运行 **执行协议与顺位敏感性对比（Proto-Order）**，对比 Hetero-MAPPO、固定到达顺序（Seq-Arrival）、同快照并行提案与贪心仲裁（Parallel-Arb）和集中式联合选路（Cent-Joint），并补充 **整轮联合概率比裁剪（Joint-Clip**，`clip_mode="joint"`）训练对照（已支持 `order_mode="arrival"` 与 `clip_mode="joint"`，待补齐 Parallel-Arb / Cent-Joint 对照并运行）。
+- [ ] 实现并运行 **执行协议与顺位敏感性对比（Proto-Order）**，对比 Hetero-MAPPO、固定到达顺序（Seq-Arrival）、同快照并行提案与贪心仲裁（Parallel-Arb）和集中式联合选路（Cent-Joint），并补充 **整轮联合概率比裁剪（Joint-Clip）**（`clip_mode="joint"`）训练对照（已支持 `order_mode="arrival"` 与 `clip_mode="joint"`，待补齐 Parallel-Arb / Cent-Joint 对照并运行）。
 
 ### Phase 4 泛化、相图与扩展消融
 
-- [ ] **业务分布外泛化测试（OOD-Gen）。** 冻结模型参数，分别测试同分布新轨迹、到达率 $\lambda$ 迁移和 OD 构成 $p_{sd}$ 迁移。
-- [ ] **并发容量与负载相图分析（Cap-Phase）。** 扫描 $C_{\max}\in\{2,4,8\}$ 和负载强度，识别终端互斥主导与链路容量饱和主导的区域及其边界。
-- [ ] **星历前瞻消融实验（LA-Abl）。** 对比完整模型与 **屏蔽星历前瞻（w/o Lookahead**，`use_lookahead=False`）的提前建链比例和及时就绪率（`use_lookahead=False` 在图特征与候选生成两侧的前瞻隔离已通过单测，待跑正式实验）。
-- [ ] **连续时间折扣与平均奖励目标对比（Obj-Comp）。** 比较连续时间折扣目标（式(33)）与平均奖励差分价值目标（**Avg-Reward**，式(39)–(40)）。
-- [ ] **异构拓扑与参数失配鲁棒性测试（Rob-Test）。** 测试主干与边缘容量异构、多地面终端扩展和 PAT 参数估计偏差。
+- [ ] **业务分布外泛化测试（OOD-Gen）**：冻结模型参数，分别测试同分布新轨迹、到达率 $\lambda$ 迁移和 OD 构成 $p_{sd}$ 迁移。
+- [ ] **并发容量与负载相图分析（Cap-Phase）**：扫描 $C_{\max}\in\{2,4,8\}$ 和负载强度，识别终端互斥主导与链路容量饱和主导的区域及其边界。
+- [ ] **星历前瞻消融实验（LA-Abl）**：对比完整模型与 **屏蔽星历前瞻（w/o Lookahead）**（`use_lookahead=False`）的提前建链比例和及时就绪率（`use_lookahead=False` 在图特征与候选生成两侧的前瞻隔离已通过单测，待跑正式实验）。
+- [ ] **连续时间折扣与平均奖励目标对比（Obj-Comp）**：比较连续时间折扣目标（式(33)）与平均奖励差分价值目标（**Avg-Reward**，式(39)–(40)）。
+- [ ] **异构拓扑与参数失配鲁棒性测试（Rob-Test）**：测试主干与边缘容量异构、多地面终端扩展和 PAT 参数估计偏差。
 
 ### Phase 5 数据汇总与论文排版
 

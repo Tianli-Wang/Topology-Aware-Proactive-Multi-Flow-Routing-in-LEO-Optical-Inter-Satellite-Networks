@@ -238,6 +238,20 @@ def test_v12_two_flow_end_to_end_train_and_evaluate(tmp_path, arch, clip_mode):
         assert res.events["invalid"] == 0
 
 
+def test_gate2_prefix_baseline_can_update_two_flow_policy():
+    """确认可选行动前基线能对后行动流做价值回归并完成 PPO 更新。"""
+    from leo_routing.experiment.gate2 import train_multi_d_branch
+
+    _, summary = train_multi_d_branch(
+        "prefix_smoke", d_values=(1.0, 5.0), replicas_per_d=1,
+        updates=1, rollout_steps=4, epochs=2, hidden_dim=8,
+        update_device="cpu", prefix_baseline=True,
+    )
+    assert summary["prefix_baseline"] is True
+    assert summary["last_update"]["mean_k_flows"] > 0.0
+    assert math.isfinite(summary["last_update"]["loss"])
+
+
 def test_v12_small_constellation_fou_j2_smoke_train(tmp_path):
     """验证 72 星 + FOU-PAT + J2 + R3 异构双通路配置可直接训练并保存恢复。"""
     raw = json.loads(Path("configs/v12_rl_small.json").read_text(encoding="utf-8"))
@@ -845,3 +859,226 @@ def test_legacy_10dim_hetero_checkpoint_migration(tmp_path, arch):
         loaded.model.masked_distribution(g_pert, 0, mask).probs,
         loaded.model.masked_distribution(g, 0, mask).probs,
     )
+
+
+def test_candidate_pool_diagnostics_and_trainer_diversity_metrics(tmp_path):
+    """验证 Phase 2 候选节点序列多样性统计、独立 Actor/Critic 优化器保存及训练器诊断日志。"""
+    from leo_routing.core.candidates import candidate_pool_diagnostics, path_node_sequence
+
+    cfg, geom, traf, _ = make_two_flow_contention_scenario(
+        parameters={
+            "mode": "contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "hold_q_s": 6.0,
+            "backup_d_s": 5.0,
+            "repeat_interval_s": 15.0,
+            "horizon_s": None,
+        }
+    )
+    env = RoutingEnv(cfg, geom, traf)
+    snap = btrdr_candidate_snapshot(env.observe())
+    diag = candidate_pool_diagnostics(snap)
+    assert diag["flow_count"] == 2
+    assert diag["mean_candidates_per_flow"] == pytest.approx(2.0)
+    assert diag["mean_distinct_node_sequences"] == pytest.approx(2.0)
+    assert diag["diversity_ratio"] == pytest.approx(1.0)
+    seq0 = path_node_sequence(snap.flows[0].source, snap.candidates[0][0])
+    assert seq0[0] == snap.flows[0].source and seq0[-1] == snap.flows[0].destination
+
+    t_cfg = TrainConfig(
+        rollout_steps=6,
+        updates=2,
+        epochs=1,
+        learning_rate=5e-4,
+        critic_learning_rate=1.5e-3,
+        hidden_dim=16,
+        order_mode="random",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+    )
+    out_dir = tmp_path / "phase2_trainer_diag"
+    summary = train(env, t_cfg, out_dir)
+    last = summary["last_update"]
+    for key in (
+        "mean_candidates_per_flow",
+        "mean_distinct_node_sequences",
+        "only_keep_or_cancel_ratio",
+        "mean_candidate_gen_ms",
+        "actor_gradient_norm",
+        "critic_gradient_norm",
+    ):
+        assert key in last
+        assert math.isfinite(last[key]) and last[key] >= 0.0
+    assert 0.0 <= last["only_keep_or_cancel_ratio"] <= 1.0
+    assert summary["environment"]["invalid"] == 0
+
+    saved = torch.load(out_dir / "checkpoint.pt", map_location="cpu", weights_only=True)
+    assert set(saved["optimizer_state"]) == {"actor", "critic"}
+    reloaded = load_policy(out_dir / "checkpoint.pt")
+    assert reloaded.arch == "r3_hetero"
+
+
+def test_gate2_tf_verify_and_smoke_pipeline(tmp_path):
+    """验证 Gate 2 正常模块入口、TF-Verify 逐边共享核验、真实累计成本统计与 w/o m^port 零翻转极差。"""
+    from leo_routing.experiment.gate2 import (
+        diagnose_a_first_signal,
+        evaluate_flip_curve,
+        train_multi_d_branch,
+        verify_tf_analytic_and_coverage,
+    )
+
+    tf = verify_tf_analytic_and_coverage()
+    assert tf["passed"] is True
+    assert tf["all_covered"] is True
+    assert tf["max_analytic_error_s"] < 1e-9
+    assert tf["total_invalid"] == 0
+    assert tf["share"]["shared_edge_pat_starts"] == 1
+    assert tf["share"]["shared_edge_concurrent_slots"] == 2
+    assert tf["share"]["network_pat_starts"] == 4
+
+    model, train_sum = train_multi_d_branch(
+        "smoke_wo_port",
+        ablate_port=True,
+        replicas_per_d=1,
+        updates=2,
+        rollout_steps=8,
+        epochs=1,
+        hidden_dim=16,
+        output_dir=tmp_path / "wo_port_smoke",
+    )
+    assert (tmp_path / "wo_port_smoke" / "checkpoint.pt").exists()
+    assert "arrival_explained_variance" in train_sum["last_update"]
+
+    curve = evaluate_flip_curve(model, random_seeds=(11, 13))
+    det_probs = [row["p_a_detour_a_first"] for row in curve]
+    assert max(det_probs) - min(det_probs) < 1e-5
+    assert all(row["invalid_random"] == 0 for row in curve)
+    assert all(row["mean_total_cost_all_random"] > 0.0 for row in curve)
+
+    paired = diagnose_a_first_signal(model, paired_seeds=(101, 102), periodic_steps=8)
+    assert len(paired) == len(curve)
+    assert all(math.isfinite(row["single_delta_G_det_minus_prim"]) for row in paired)
+
+
+def test_progress_bar_wrapper_and_cli_flags(tmp_path, monkeypatch):
+    """验证统一 tqdm 进度条封装、降级空包装器及各仿真/训练入口的进度条与 --no-progress 参数。"""
+    from tqdm import tqdm as _tqdm_cls
+
+    from leo_routing.cli import main as cli_main
+    from leo_routing.core.progress import _NoOpProgress, make_progress
+    from leo_routing.experiment import gate2 as gate2_mod
+    from leo_routing.experiment.experiments import run_comparison
+
+    # 1. 验证 make_progress 在启用（tqdm）与禁用（NoOp）模式下的接口一致性
+    with make_progress(total=3, desc="test-tqdm", unit="step", enabled=True, leave=False) as bar:
+        assert isinstance(bar, _tqdm_cls)
+        bar.update(2)
+        bar.set_postfix(ev="0.50")
+        bar.set_postfix_str("ok")
+        bar.update(1)
+
+    with make_progress(total=3, desc="test-noop", unit="step", enabled=False) as noop_bar:
+        assert isinstance(noop_bar, _NoOpProgress)
+        noop_bar.update(2)
+        noop_bar.set_postfix(ev="0.50")
+        noop_bar.set_postfix_str("ok")
+        assert list(make_progress([1, 2, 3], enabled=False)) == [1, 2, 3]
+
+    # 2. 验证 cli simulate 支持默认进度条及 --no-progress 参数
+    sim_prog_dir = tmp_path / "sim_with_progress"
+    sim_noop_dir = tmp_path / "sim_no_progress"
+    cli_main(["simulate", "--policy", "shortest", "--steps", "3", "--output", str(sim_prog_dir)])
+    cli_main(["simulate", "--policy", "shortest", "--steps", "3", "--no-progress", "--output", str(sim_noop_dir)])
+    assert (sim_prog_dir / "summary.json").exists()
+    assert (sim_noop_dir / "summary.json").exists()
+
+    # 3. 验证 run_comparison 与 train 开启 show_progress=True 时正常完成并输出产物
+    cmp_dir = tmp_path / "cmp_progress"
+    cmp_raw_cfg = {
+        "scenario": {
+            "kind": "small_constellation",
+            "constellation": {"planes": 1, "satellites_per_plane": 3, "phase_factor": 0},
+            "stations": [
+                {"station_name": "A", "latitude_deg": 0, "longitude_deg": 0, "altitude_km": 0},
+                {"station_name": "B", "latitude_deg": 0, "longitude_deg": 10, "altitude_km": 0},
+            ],
+            "pairs": [
+                {
+                    "pair_name": "A-B",
+                    "source_station": "A",
+                    "destination_station": "B",
+                    "arrival_rate_per_second": 0.24,
+                }
+            ],
+        },
+        "environment": {"pat_duration": 1.0},
+    }
+    cmp_out = run_comparison(cmp_raw_cfg, ["shortest"], [0], 3, cmp_dir, show_progress=True)
+    assert cmp_out["status"] == "complete"
+    assert cmp_out["run_count"] == 1
+
+    cfg, geom, traf, _ = make_two_flow_contention_scenario(
+        parameters={
+            "mode": "contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "hold_q_s": 6.0,
+            "backup_d_s": 5.0,
+            "repeat_interval_s": 15.0,
+            "horizon_s": None,
+        }
+    )
+    train_dir = tmp_path / "train_progress"
+    train_sum = train(
+        RoutingEnv(cfg, geom, traf),
+        TrainConfig(
+            rollout_steps=4,
+            updates=1,
+            epochs=1,
+            hidden_dim=16,
+            order_mode="random",
+            arch="r3_hetero",
+            btrdr_candidates=True,
+        ),
+        train_dir,
+        show_progress=True,
+    )
+    assert (train_dir / "checkpoint.pt").exists()
+    assert train_sum["environment"]["invalid"] == 0
+
+    # 4. 验证 Gate 2 单进程 show_progress=True 正常执行及 CLI --no-progress 参数透传
+    g2_dir = tmp_path / "gate2_progress"
+    _, g2_sum = gate2_mod.train_multi_d_branch(
+        "smoke_pbar",
+        ablate_port=True,
+        replicas_per_d=1,
+        updates=1,
+        rollout_steps=4,
+        epochs=1,
+        hidden_dim=16,
+        show_progress=True,
+        output_dir=g2_dir,
+    )
+    assert (g2_dir / "checkpoint.pt").exists()
+    assert g2_sum["last_update"]["update"] == 1
+
+    captured: dict[str, object] = {}
+
+    def _fake_run_gate2(output_dir, **kwargs):
+        captured["output_dir"] = output_dir
+        captured["show_progress"] = kwargs["show_progress"]
+        return {
+            "verdict": {"all_passed": True},
+            "branches": {
+                "hetero_full": {"flip_curve": []},
+                "wo_port": {"flip_curve": []},
+                "wo_share": {"flip_curve": []},
+            },
+            "share_eval": {},
+        }
+
+    monkeypatch.setattr(gate2_mod, "run_gate2_verification", _fake_run_gate2)
+    gate2_mod.main(["--output", str(tmp_path / "g2_cli"), "--no-progress"])
+    assert captured["show_progress"] is False
+

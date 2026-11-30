@@ -138,3 +138,47 @@ def path_readiness_features(
         "expected_ready_s": expected_ready,
         "p90_ready_s": p90_ready,
     }
+
+
+def path_node_sequence(source: int, path: Path) -> tuple[int, ...]:
+    """沿有序无向物理边序列还原从源节点到宿节点的卫星/地面站节点序列。"""
+    nodes = [source]
+    cur = source
+    for edge in path:
+        if cur == edge.i:
+            cur = edge.j
+        elif cur == edge.j:
+            cur = edge.i
+        else:
+            raise ValueError(f"路径边 {edge} 与当前节点 {cur} 不相连")
+        nodes.append(cur)
+    return tuple(nodes)
+
+
+def candidate_pool_diagnostics(snapshot: Snapshot) -> dict:
+    """统计当前快照下每条活跃流的候选条数与不同卫星节点序列多样性指标。"""
+    per_flow: dict[int, dict[str, int]] = {}
+    cand_counts: list[int] = []
+    seq_counts: list[int] = []
+    for fid, flow in sorted(snapshot.flows.items()):
+        paths = snapshot.candidates.get(fid, ())
+        seqs = {path_node_sequence(flow.source, path) for path in paths if path}
+        n_cand = len(paths)
+        n_seq = len(seqs)
+        per_flow[fid] = {
+            "candidate_count": n_cand,
+            "distinct_node_sequences": n_seq,
+        }
+        cand_counts.append(n_cand)
+        seq_counts.append(n_seq)
+    total_cand = sum(cand_counts)
+    total_seq = sum(seq_counts)
+    n_flows = len(per_flow)
+    return {
+        "flow_count": n_flows,
+        "mean_candidates_per_flow": (total_cand / n_flows) if n_flows > 0 else 0.0,
+        "mean_distinct_node_sequences": (total_seq / n_flows) if n_flows > 0 else 0.0,
+        "min_distinct_node_sequences": min(seq_counts) if seq_counts else 0,
+        "diversity_ratio": (total_seq / total_cand) if total_cand > 0 else 0.0,
+        "per_flow": per_flow,
+    }

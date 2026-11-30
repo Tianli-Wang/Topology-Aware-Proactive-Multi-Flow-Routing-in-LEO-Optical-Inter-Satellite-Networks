@@ -7,7 +7,7 @@ name = "leo-proactive-routing"
 version = "0.1.0"
 description = "面向低轨光学星间网络的主动多流路由研究原型"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["tqdm>=4.66"]
 
 [project.optional-dependencies]
 train = ["torch>=2.2"]
