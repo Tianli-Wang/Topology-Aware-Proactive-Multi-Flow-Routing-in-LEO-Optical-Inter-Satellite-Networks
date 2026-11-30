@@ -1,0 +1,153 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="382" viewBox="0 0 820 382">
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", Arial, sans-serif; }
+      .header-title { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+      .legend-text { font-size: 11.5px; font-weight: 600; fill: #475569; }
+      .lane-title { font-size: 11.5px; font-weight: 700; fill: #64748b; letter-spacing: 0.02em; }
+      .node-title { font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+      .node-sub { font-size: 11px; fill: #475569; }
+      .badge-text { font-size: 10.8px; font-weight: 600; }
+      .takeaway-text { font-size: 11.2px; fill: #1e293b; }
+      .formula-text { font-family: "Cascadia Mono", "Consolas", "Courier New", monospace; font-size: 10.8px; font-weight: 600; fill: #334155; }
+    </style>
+    <marker id="arrow-share" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#15803d" />
+    </marker>
+    <marker id="arrow-port" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#d97706" />
+    </marker>
+    <marker id="arrow-neutral" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />
+    </marker>
+  </defs>
+
+  <!-- 纯白背景底板 -->
+  <rect x="0" y="0" width="820" height="382" fill="#ffffff" />
+
+  <!-- 顶部标题与图例栏 -->
+  <text x="20" y="25" class="header-title">m<tspan baseline-shift="super" font-size="74%">port</tspan> 公式索引视角（找对手顺序：边 e → 终端 t → 异向边 e' → 竞争流 g<tspan baseline-shift="sub" font-size="74%">2</tspan>）</text>
+  <circle cx="585" cy="21" r="4.5" fill="#15803d" opacity="0.22" />
+  <text x="595" y="25" class="legend-text" opacity="0.22">同边共享 m<tspan baseline-shift="super" font-size="74%">share</tspan></text>
+  <circle cx="695" cy="21" r="4.5" fill="#d97706" />
+  <text x="705" y="25" class="legend-text">异向争用 m<tspan baseline-shift="super" font-size="74%">port</tspan></text>
+  <line x1="20" y1="36" x2="800" y2="36" stroke="#e2e8f0" stroke-width="1.2" />
+
+  <!-- 主框线图区域（向右平移 20px，向下平移 42px） -->
+  <g transform="translate(20, 42)">
+    <!-- 四层垂直分区虚线与标题 -->
+    <text x="86" y="14" text-anchor="middle" class="lane-title">① 业务流层</text>
+    <line x1="178" y1="4" x2="178" y2="274" stroke="#cbd5e1" stroke-dasharray="3 4" stroke-width="1.1" />
+    <text x="270" y="14" text-anchor="middle" class="lane-title">② 候选路径层</text>
+    <line x1="363" y1="4" x2="363" y2="274" stroke="#cbd5e1" stroke-dasharray="3 4" stroke-width="1.1" />
+    <text x="468" y="14" text-anchor="middle" class="lane-title">③ 物理边层</text>
+    <line x1="575" y1="4" x2="575" y2="274" stroke="#cbd5e1" stroke-dasharray="3 4" stroke-width="1.1" />
+    <text x="682" y="14" text-anchor="middle" class="lane-title">④ 终端硬件层</text>
+
+    <!-- 通路 1：同边共享 m^share (绿色) -->
+    <g id="layer-share" opacity="0.22">
+      <path d="M 158 140 L 194 140" fill="none" stroke="#15803d" stroke-width="2" marker-end="url(#arrow-share)" />
+      <path d="M 342 135 C 362 135, 362 114, 380 114" fill="none" stroke="#15803d" stroke-width="2.2" marker-end="url(#arrow-share)" />
+      <path d="M 384 82 C 364 82, 364 68, 346 68" fill="none" stroke="#15803d" stroke-width="2" stroke-dasharray="4 2.5" marker-end="url(#arrow-share)" />
+      <rect x="348" y="147" width="60" height="20" rx="4" fill="#f0fdf4" stroke="#15803d" stroke-width="1.1" />
+      <text x="378" y="161" text-anchor="middle" class="badge-text" fill="#166534">同边直连</text>
+    </g>
+
+    <!-- 通路 2：端口异向争用 m^port -->
+    
+        <!-- m^port 索引视角箭头：边 e -> 终端 t -> 异向边 e' -> P_g2 -> 流 g2 -->
+        <g id="layer-port-query">
+          <path d="M 552 100 C 578 100, 574 134, 594 134" fill="none" stroke="#d97706" stroke-width="2.5" marker-end="url(#arrow-port)" />
+          <path d="M 598 186 C 574 186, 578 222, 556 222" fill="none" stroke="#d97706" stroke-width="2.5" marker-end="url(#arrow-port)" />
+          <path d="M 384 232 L 346 232" fill="none" stroke="#d97706" stroke-width="2.5" marker-end="url(#arrow-port)" />
+          <path d="M 198 232 L 162 232" fill="none" stroke="#d97706" stroke-width="2.5" marker-end="url(#arrow-port)" />
+
+          <!-- 公式索引三层标签（放置在无遮挡留白处） -->
+          <rect x="556" y="74" width="84" height="20" rx="4" fill="#fffbeb" stroke="#d97706" stroke-width="1.2" />
+          <text x="598" y="88" text-anchor="middle" class="badge-text" fill="#b45309">① 查端 t ∈ e</text>
+
+          <rect x="554" y="232" width="102" height="20" rx="4" fill="#fffbeb" stroke="#d97706" stroke-width="1.2" />
+          <text x="605" y="246" text-anchor="middle" class="badge-text" fill="#b45309">② 排同向 e' ≠ e</text>
+
+          <rect x="316" y="170" width="94" height="20" rx="4" fill="#fffbeb" stroke="#d97706" stroke-width="1.2" />
+          <text x="363" y="184" text-anchor="middle" class="badge-text" fill="#b45309">③ 找对手 g<tspan baseline-shift="sub" font-size="74%">2</tspan> ≠ f</text>
+        </g>
+        
+
+    <!-- 节点方框：业务流层 -->
+    <g>
+      <rect x="14" y="30" width="144" height="58" rx="7" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.6" />
+      <text x="86" y="51" text-anchor="middle" class="node-title">当前流 f</text>
+      <text x="86" y="70" text-anchor="middle" class="node-sub">待选路 · 备路底气 h<tspan baseline-shift="sub" font-size="74%">f</tspan></text>
+    </g>
+
+    <g opacity="0.28">
+      <rect x="14" y="112" width="144" height="56" rx="7" fill="#f0fdf4" stroke="#15803d" stroke-width="1.5" />
+      <text x="86" y="133" text-anchor="middle" class="node-title">同边流 g<tspan baseline-shift="sub" font-size="74%">1</tspan> (g<tspan baseline-shift="sub" font-size="74%">1</tspan> ≠ f)</text>
+      <text x="86" y="152" text-anchor="middle" class="node-sub">队友 · 需求向量 z<tspan baseline-shift="sub" font-size="74%">g1,e</tspan></text>
+    </g>
+
+    <g>
+      <rect x="14" y="198" width="144" height="66" rx="7" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" />
+      <text x="86" y="218" text-anchor="middle" class="node-title">竞争流 g<tspan baseline-shift="sub" font-size="74%">2</tspan> (g<tspan baseline-shift="sub" font-size="74%">2</tspan> ≠ f)</text>
+      <text x="86" y="236" text-anchor="middle" class="node-sub">对手 · 含备路代价 h<tspan baseline-shift="sub" font-size="74%">g2</tspan></text>
+      <text x="86" y="253" text-anchor="middle" class="node-sub">决定“该谁让谁”</text>
+    </g>
+
+    <!-- 节点方框：候选路径层 -->
+    <g>
+      <rect x="198" y="30" width="144" height="58" rx="7" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.6" />
+      <text x="270" y="51" text-anchor="middle" class="node-title">候选路径 P<tspan baseline-shift="sub" font-size="74%">f</tspan></text>
+      <text x="270" y="70" text-anchor="middle" class="node-sub">融合双通路 → h<tspan baseline-shift="sub" font-size="74%">fP</tspan> 打分</text>
+    </g>
+
+    <g opacity="0.28">
+      <rect x="198" y="112" width="144" height="56" rx="7" fill="#f0fdf4" stroke="#15803d" stroke-width="1.5" />
+      <text x="270" y="133" text-anchor="middle" class="node-title">候选路径 P<tspan baseline-shift="sub" font-size="74%">g1</tspan></text>
+      <text x="270" y="152" text-anchor="middle" class="node-sub">同样经过物理边 e</text>
+    </g>
+
+    <g>
+      <rect x="198" y="198" width="144" height="66" rx="7" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" />
+      <text x="270" y="220" text-anchor="middle" class="node-title">候选路径 P<tspan baseline-shift="sub" font-size="74%">g2</tspan></text>
+      <text x="270" y="238" text-anchor="middle" class="node-sub">经过异向物理边 e'</text>
+      <text x="270" y="254" text-anchor="middle" class="node-sub">池化去重 → z<tspan baseline-shift="sub" font-size="74%">g2,e'</tspan></text>
+    </g>
+
+    <!-- 节点方框：物理边层 -->
+    <g>
+      <rect x="384" y="48" width="168" height="86" rx="8" fill="#f8fafc" stroke="#1e293b" stroke-width="1.6" />
+      <text x="468" y="69" text-anchor="middle" class="node-title">当前物理边 e</text>
+      <text x="468" y="86" text-anchor="middle" class="node-sub">流 f 正在评估的链路 (x<tspan baseline-shift="sub" font-size="74%">e</tspan>)</text>
+      <rect x="394" y="99" width="70" height="24" rx="4" fill="#f0fdf4" stroke="#15803d" stroke-width="1.2" opacity="0.28" />
+      <text x="429" y="115" text-anchor="middle" class="badge-text" fill="#166534" opacity="0.28">m<tspan baseline-shift="super" font-size="74%">share</tspan></text>
+      <rect x="472" y="99" width="70" height="24" rx="4" fill="#fffbeb" stroke="#d97706" stroke-width="1.2" />
+      <text x="507" y="115" text-anchor="middle" class="badge-text" fill="#b45309">m<tspan baseline-shift="super" font-size="74%">port</tspan></text>
+    </g>
+
+    <g>
+      <rect x="384" y="192" width="168" height="72" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" />
+      <text x="468" y="213" text-anchor="middle" class="node-title">异向物理边 e' (e' ≠ e)</text>
+      <text x="468" y="231" text-anchor="middle" class="node-sub">指向另一邻星 · 状态 x<tspan baseline-shift="sub" font-size="74%">e'</tspan></text>
+      <text x="468" y="248" text-anchor="middle" class="node-sub">判断 PAT / ACTIVE 抢占代价</text>
+    </g>
+
+    <!-- 节点方框：终端硬件层 -->
+    <g>
+      <rect x="598" y="102" width="168" height="112" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.8" />
+      <text x="682" y="125" text-anchor="middle" class="node-title">共用激光终端 t</text>
+      <text x="682" y="143" text-anchor="middle" class="node-sub">硬件端口 t = (i, k) · 状态 x<tspan baseline-shift="sub" font-size="74%">t</tspan></text>
+      <line x1="612" y1="154" x2="752" y2="154" stroke="#fed7aa" stroke-width="1.1" />
+      <text x="682" y="173" text-anchor="middle" class="badge-text" fill="#b45309">物理互斥拐点</text>
+      <text x="682" y="191" text-anchor="middle" class="node-sub">同一时刻仅能对准</text>
+      <text x="682" y="206" text-anchor="middle" class="node-sub">e 或 e' 中的一个方向</text>
+    </g>
+  </g>
+
+  <!-- 底部要点与公式栏（上下两行排布，避免文本碰撞与截断） -->
+  <line x1="20" y1="322" x2="800" y2="322" stroke="#e2e8f0" stroke-width="1.2" />
+  <text x="20" y="340" class="takeaway-text">从外到内读公式：① 查边 e 两端终端 t ∈ e；② 剔除同向边保留异向边 e' ≠ e；③ 顺 e' 读取竞争流 g<tspan baseline-shift="sub" font-size="74%">2</tspan> ≠ f 的备路代价 h<tspan baseline-shift="sub" font-size="74%">g2</tspan>。</text>
+  <rect x="20" y="350" width="780" height="24" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" />
+  <text x="410" y="366" text-anchor="middle" class="formula-text">索引顺序（由外向内）：  边 e  →  ① t ∈ e  →  ② e' ∋ t (e' ≠ e)  →  ③ g<tspan baseline-shift="sub" font-size="74%">2</tspan> ∈ F<tspan baseline-shift="sub" font-size="74%">e'</tspan> (g<tspan baseline-shift="sub" font-size="74%">2</tspan> ≠ f)</text>
+</svg>
