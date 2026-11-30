@@ -30,3 +30,42 @@ def test_parallel_pat_stability_is_inside_bottleneck_maximum():
                         distance_m=dict.fromkeys(edges, 300_000.0),
                         pat_duration_s={head: 4.0, tail: 1.0, direct: 4.5})
     assert btrdr_candidate_snapshot(snapshot).candidates[0] == [(head, tail), (direct,)]
+
+
+def test_btrdr_disable_lookahead_ignores_future_lifetime_in_top_eight():
+    """E5b 关闭前瞻时，9 条等距等 PAT 并行边交换短寿命与零寿命边不得改变前八候选。"""
+    edges = [Edge(0, index, 1, index) for index in range(9)]
+    flow = Flow(0, 0, 1, 0, 10, 10, 1)
+
+    def _make_snap(short_idx: int, short_life: float) -> Snapshot:
+        lifetimes = {e: 10.0 for e in edges}
+        lifetimes[edges[short_idx]] = short_life
+        return Snapshot(
+            0,
+            0,
+            {e: LinkState(e) for e in edges},
+            {0: flow},
+            {},
+            dict.fromkeys(edges, True),
+            lifetimes,
+            10.0,
+            0.0,
+            distance_m=dict.fromkeys(edges, 300_000.0),
+            pat_duration_s=dict.fromkeys(edges, 2.0),
+        )
+
+    snap_short0 = _make_snap(0, 1.0)
+    snap_short8 = _make_snap(8, 1.0)
+    snap_zero0 = _make_snap(0, 0.0)
+
+    # 开启前瞻时，唯一短寿命边被 1/lifetime 项排到第 9 位而被截断出局
+    on_0 = btrdr_candidate_snapshot(snap_short0, use_lookahead=True).candidates[0]
+    on_8 = btrdr_candidate_snapshot(snap_short8, use_lookahead=True).candidates[0]
+    assert on_0 == [(edges[i],) for i in range(1, 9)]
+    assert on_8 == [(edges[i],) for i in range(8)]
+
+    # 关闭前瞻时，未来寿命完全不参与排序或过滤，两组 Top-8 逐项完全相同
+    off_0 = btrdr_candidate_snapshot(snap_short0, use_lookahead=False).candidates[0]
+    off_8 = btrdr_candidate_snapshot(snap_short8, use_lookahead=False).candidates[0]
+    off_zero0 = btrdr_candidate_snapshot(snap_zero0, use_lookahead=False).candidates[0]
+    assert off_0 == off_8 == off_zero0 == [(edges[i],) for i in range(8)]
