@@ -558,13 +558,11 @@ def _batched_actor_logprobs_and_entropy(
     for bg, sub, f_starts, p_slices, masks_dev, acts_dev in chunks:
         h_flow, h_path, _ = model.actor_encoder.encode(bg)
         owner = bg.path_owner_flow
-        wf_all = model.actor_w_flow(h_flow)
-        keep_all = model.actor_keep_head(h_flow).squeeze(-1)
-        cancel_all = model.actor_cancel_head(h_flow).squeeze(-1)
+        h_flow_norm = model.actor_flow_norm(h_flow)
+        keep_all = model.actor_keep_head(h_flow_norm).squeeze(-1)
+        cancel_all = model.actor_cancel_head(h_flow_norm).squeeze(-1)
         if h_path.shape[0] > 0:
-            path_scores_all = model.actor_score(
-                torch.tanh(wf_all[owner] + model.actor_w_path(h_path))
-            ).squeeze(-1)
+            path_scores_all, _ = model.score_paths(h_flow[owner], h_path)
         else:
             path_scores_all = h_flow.new_zeros((0,))
 
@@ -824,6 +822,64 @@ def _ppo_update_multi_env(
     return last_diag
 
 
+def _build_a_first_probe_graphs(
+    *,
+    delta_s: float = 2.0,
+    hold_q_s: float = 6.0,
+    primary_pat_s: float = 2.0,
+) -> dict[float, tuple[HeteroGraphInput, int, int, int]]:
+    """构造 d=1.0 与 d=5.0 下流 A 先手初始竞争图及首选/备路相对索引，供训练期饱和探针复用。"""
+    probes: dict[float, tuple[HeteroGraphInput, int, int, int]] = {}
+    for d_val in (1.0, 5.0):
+        cfg, geom, traf, _ = make_two_flow_contention_scenario(
+            parameters={
+                "mode": "contention",
+                "primary_pat_s": primary_pat_s,
+                "delta_s": delta_s,
+                "hold_q_s": hold_q_s,
+                "backup_d_s": d_val,
+                "repeat_interval_s": None,
+            }
+        )
+        env = RoutingEnv(cfg, geom, traf)
+        snap = btrdr_candidate_snapshot(env.observe(), processing_s=cfg.relay_processing_s)
+        g = build_hetero_graph(snap, allow_cancel=True, use_lookahead=True)
+        idx_a = g.flow_ids.index(0)
+        opts_a = g.actions[idx_a]
+        prim_slot, bak_slot = _locate_slot_indices(opts_a, _EDGE_A_PRIM, _EDGE_A_BAK)
+        path_offset = 1 + int(g.has_cancel[idx_a])
+        probes[d_val] = (g, idx_a, prim_slot - path_offset, bak_slot - path_offset)
+    return probes
+
+
+def _measure_a_first_saturation_and_sensitivity(
+    model: HeteroFlowActorCritic,
+    probe_graphs: dict[float, tuple[HeteroGraphInput, int, int, int]],
+) -> dict[str, float]:
+    """在当前冻结权重下测量 Actor 打分头 tanh 前幅值 |u|、饱和单元比例及 A 先手对 d 敏感度 D。"""
+    abs_u_chunks: list[torch.Tensor] = []
+    sat_chunks: list[torch.Tensor] = []
+    margin_by_d: dict[float, float] = {}
+    with torch.no_grad():
+        for d_val, (g, idx_a, prim_rel, bak_rel) in probe_graphs.items():
+            h_flow, h_path, _ = model.actor_encoder.encode(g)
+            path_mask = g.path_owner_flow.to(h_flow.device) == idx_a
+            h_path_a = h_path[path_mask]
+            hf_rep = h_flow[idx_a].unsqueeze(0).expand(h_path_a.shape[0], -1)
+            scores, u = model.score_paths(hf_rep, h_path_a)
+            abs_u_chunks.append(u.abs())
+            tanh_deriv = 1.0 - torch.tanh(u).pow(2)
+            sat_chunks.append((tanh_deriv < 0.01).to(torch.float32))
+            margin_by_d[d_val] = float(scores[prim_rel] - scores[bak_rel])
+    all_abs_u = torch.cat(abs_u_chunks, dim=0)
+    all_sat = torch.cat(sat_chunks, dim=0)
+    return {
+        "actor_tanh_mean_abs_u": float(all_abs_u.mean()),
+        "actor_tanh_sat_ratio": float(all_sat.mean()),
+        "a_first_d_sensitivity": abs(margin_by_d[5.0] - margin_by_d[1.0]),
+    }
+
+
 def train_multi_d_branch(
     branch_name: str,
     *,
@@ -950,6 +1006,11 @@ def train_multi_d_branch(
     critic_optimizer = torch.optim.Adam(critic_params, lr=resolved_critic_lr)
 
     history: list[dict] = []
+    probe_graphs = _build_a_first_probe_graphs(
+        delta_s=delta_s,
+        hold_q_s=hold_q_s,
+        primary_pat_s=primary_pat_s,
+    )
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     t_begin = perf_counter()
@@ -983,6 +1044,8 @@ def train_multi_d_branch(
                     with torch.no_grad():
                         for p_cpu, p_dev in zip(cpu_model.parameters(), train_model.parameters()):
                             p_cpu.copy_(p_dev.detach().cpu())
+                sat_diag = _measure_a_first_saturation_and_sensitivity(cpu_model, probe_graphs)
+                diag.update(sat_diag)
                 diag["update"] = update_idx + 1
                 history.append(diag)
                 if progress_queue is not None:
@@ -991,14 +1054,16 @@ def train_multi_d_branch(
                         1,
                         float(diag["explained_variance"]),
                         float(diag["arrival_explained_variance"]),
+                        float(diag["actor_tanh_sat_ratio"]),
+                        float(diag["a_first_d_sensitivity"]),
                     ))
                 elif use_local_pbar:
                     pbar.update(1)
                     pbar.set_postfix(
                         ev=f"{diag['explained_variance']:.2f}",
-                        arr_ev=f"{diag['arrival_explained_variance']:.2f}",
-                        v_loss=f"{diag['value_loss']:.2f}",
-                        ent=f"{diag['entropy']:.2f}",
+                        u=f"{diag['actor_tanh_mean_abs_u']:.2f}",
+                        sat=f"{diag['actor_tanh_sat_ratio']:.2f}",
+                        D=f"{diag['a_first_d_sensitivity']:.2f}",
                     )
                 if verbose and ((update_idx + 1) % 20 == 0 or update_idx + 1 == updates):
                     print(
@@ -1006,6 +1071,9 @@ def train_multi_d_branch(
                         f"dev={resolved_dev.type} "
                         f"ev={diag['explained_variance']:.3f} "
                         f"arr_ev={diag['arrival_explained_variance']:.3f} "
+                        f"|u|={diag['actor_tanh_mean_abs_u']:.2f} "
+                        f"sat={diag['actor_tanh_sat_ratio']:.2f} "
+                        f"D={diag['a_first_d_sensitivity']:.2f} "
                         f"af_n={diag['a_first_fresh_events']} "
                         f"v_loss={diag['value_loss']:.3f} "
                         f"ent={diag['entropy']:.3f}",
@@ -1575,8 +1643,9 @@ def evaluate_share_branch(
 def _run_contention_branch_job(job: dict) -> tuple[str, dict]:
     """子进程入口：独立训练并评测单个 contention 消融分支。"""
     b_name = job["b_name"]
+    progress_label = job.get("progress_label", b_name)
     model, train_sum = train_multi_d_branch(
-        b_name,
+        progress_label,
         mode="contention",
         ablate_share=job["ablate_share"],
         ablate_port=job["ablate_port"],
@@ -1594,6 +1663,7 @@ def _run_contention_branch_job(job: dict) -> tuple[str, dict]:
         discount_rate=job["discount_rate"],
         normalize_per_env=job["normalize_per_env"],
         update_device=job["update_device"],
+        prefix_baseline=job.get("prefix_baseline", False),
         seed=job["seed"],
         order_seed=job["seed"] + 10,
         verbose=job["verbose"],
@@ -1610,6 +1680,12 @@ def _run_contention_branch_job(job: dict) -> tuple[str, dict]:
         "flip_curve": curve,
         "paired_a_first_diagnostic": paired_diag,
     }
+
+
+def _run_multiseed_branch_job(job: dict) -> tuple[str, int, dict]:
+    """多种子进程池子任务包装器：返回 (分支名, 随机种子, 分支完整评测结果)。"""
+    b_name, rep = _run_contention_branch_job(job)
+    return b_name, int(job["seed"]), rep
 
 
 def _run_share_eval_job(job: dict) -> dict:
@@ -1707,61 +1783,345 @@ def run_gate2_verification(
         "show_progress": bool(show_progress and not use_parallel),
     }
 
+_BRANCH_ABLATIONS: dict[str, tuple[bool, bool]] = {
+    "hetero_full": (False, False),
+    "wo_port": (False, True),
+    "wo_share": (True, False),
+}
+
+
+def _drain_progress_queue(pqueue, pbar, *, block: bool) -> bool:
+    """从跨进程进度队列消费一条（或阻塞等待一条）更新并刷新 tqdm 后缀。返回是否成功消费。"""
+    try:
+        item = pqueue.get(timeout=0.5) if block else pqueue.get_nowait()
+    except queue.Empty:
+        return False
+    b_name, step_n, ev_v, _arr_ev_v, sat_v, sens_v = item
+    pbar.update(step_n)
+    pbar.set_postfix(
+        branch=b_name,
+        ev=f"{ev_v:.2f}",
+        sat=f"{sat_v:.2f}",
+        D=f"{sens_v:.2f}",
+    )
+    return True
+
+
+def _run_parallel_jobs_with_progress(
+    jobs: list[dict],
+    *,
+    fn,
+    total_updates: int,
+    desc: str,
+    show_progress: bool,
+    share_job: dict | None = None,
+) -> tuple[list, object | None]:
+    """在 4 进程池中并行执行分支任务，并在主进程统一维护带 ETA 的单条 tqdm 进度条。"""
+    workers = max(1, min(4, len(jobs) + (1 if share_job is not None else 0)))
+    if show_progress:
+        with multiprocessing.Manager() as manager:
+            pqueue = manager.Queue()
+            for job in jobs:
+                job["progress_queue"] = pqueue
+            if share_job is not None:
+                share_job["progress_queue"] = pqueue
+            with ProcessPoolExecutor(max_workers=workers) as pool, make_progress(
+                total=total_updates,
+                desc=desc,
+                unit="upd",
+                enabled=True,
+            ) as pbar:
+                futs = [pool.submit(fn, j) for j in jobs]
+                share_fut = pool.submit(_run_share_eval_job, share_job) if share_job is not None else None
+                all_futs = futs + ([share_fut] if share_fut is not None else [])
+                while True:
+                    got = _drain_progress_queue(pqueue, pbar, block=True)
+                    if not got and all(fut.done() for fut in all_futs):
+                        break
+                while _drain_progress_queue(pqueue, pbar, block=False):
+                    pass
+                results = [fut.result() for fut in futs]
+                share_res = share_fut.result() if share_fut is not None else None
+                return results, share_res
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(fn, j) for j in jobs]
+        share_fut = pool.submit(_run_share_eval_job, share_job) if share_job is not None else None
+        results = [fut.result() for fut in futs]
+        share_res = share_fut.result() if share_fut is not None else None
+        return results, share_res
+
+
+def _summarize_branch_seed_report(branch_name: str, seed: int, rep: dict) -> dict:
+    """提取单个 (分支, 种子) 的翻转判据、饱和度与 d 敏感度摘要。"""
+    curve = rep["flip_curve"]
+    last = rep["train_summary"]["last_update"]
+    low_d_rows = [r for r in curve if r["d_s"] < 2.0]
+    high_d_rows = [r for r in curve if r["d_s"] > 2.0]
+    detour_probs = [r["p_a_detour_a_first"] for r in curve]
+    low_d_max_detour = max((r["p_a_detour_a_first"] for r in low_d_rows), default=1.0)
+    low_d_min_prim = min((r["p_a_prim_a_first"] for r in low_d_rows), default=0.0)
+    high_d_min_detour = min((r["p_a_detour_a_first"] for r in high_d_rows), default=0.0)
+    detour_range = (max(detour_probs) - min(detour_probs)) if detour_probs else 1.0
+    total_invalid = sum(r["invalid_random"] for r in curve)
+    total_truncated = sum(r["truncated_episodes"] for r in curve)
+    if branch_name == "wo_port":
+        flip_passed = bool(detour_range < 0.05 and total_invalid == 0)
+        strict_no_flip = bool(detour_range < 1e-5 and total_invalid == 0)
+    else:
+        flip_passed = bool(
+            low_d_rows
+            and high_d_rows
+            and low_d_max_detour < 0.25
+            and low_d_min_prim > 0.75
+            and high_d_min_detour > 0.75
+            and total_invalid == 0
+        )
+        strict_no_flip = None
+    return {
+        "branch": branch_name,
+        "seed": seed,
+        "flip_passed": flip_passed,
+        "strict_no_flip_passed": strict_no_flip,
+        "low_d_max_detour_prob": low_d_max_detour,
+        "low_d_min_prim_prob": low_d_min_prim,
+        "high_d_min_detour_prob": high_d_min_detour,
+        "detour_prob_range": detour_range,
+        "truncated_episodes": total_truncated,
+        "invalid_random": total_invalid,
+        "last_ev": float(last["explained_variance"]),
+        "last_arr_ev": float(last["arrival_explained_variance"]),
+        "last_mean_abs_u": float(last["actor_tanh_mean_abs_u"]),
+        "last_sat_ratio": float(last["actor_tanh_sat_ratio"]),
+        "last_d_sensitivity": float(last["a_first_d_sensitivity"]),
+        "a_first_detour_probs": {str(r["d_s"]): round(r["p_a_detour_a_first"], 4) for r in curve},
+        "a_first_prim_probs": {str(r["d_s"]): round(r["p_a_prim_a_first"], 4) for r in curve},
+    }
+
+
+def run_multiseed_gate2_check(
+    output_dir: Path | str,
+    *,
+    seeds: tuple[int, ...] = (7, 17, 42, 73, 101),
+    branches: tuple[str, ...] = ("hetero_full", "wo_port"),
+    d_values: tuple[float, ...] = DEFAULT_D_VALUES,
+    replicas_per_d: int = 2,
+    updates: int = 160,
+    rollout_steps: int = 60,
+    epochs: int = 4,
+    critic_extra_epochs: int = 0,
+    hidden_dim: int = 32,
+    learning_rate: float = 1e-3,
+    critic_learning_rate: float | None = 3e-3,
+    entropy_coefficient: float = 0.012,
+    gae_lambda: float = 0.99,
+    discount_rate: float = 0.12,
+    normalize_per_env: bool = True,
+    update_device: str = "auto",
+    parallel_branches: bool = True,
+    prefix_baseline: bool = False,
+    verbose: bool = False,
+    show_progress: bool = False,
+) -> dict:
+    """在多种子上联合跑指定消融分支，汇总翻转成功率、饱和比例与 d 敏感度，实时刷新 tqdm ETA。"""
+    for b_name in branches:
+        if b_name not in _BRANCH_ABLATIONS:
+            raise ValueError(f"未知 Gate 2 分支名称：{b_name}")
+    out_path = Path(output_dir)
+    if out_path.exists() and any(out_path.iterdir()):
+        raise FileExistsError(f"Gate 2 多种子输出目录非空，请指定新目录：{out_path}")
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    tf_verify = verify_tf_analytic_and_coverage(d_values=d_values)
+    use_parallel = bool(parallel_branches and len(branches) * len(seeds) > 1 and updates >= 10)
+    worker_dev = "cpu" if (use_parallel and update_device == "auto") else update_device
+
+    jobs: list[dict] = []
+    for b_name in branches:
+        ab_share, ab_port = _BRANCH_ABLATIONS[b_name]
+        for s in seeds:
+            jobs.append(
+                {
+                    "b_name": b_name,
+                    "progress_label": f"{b_name}@s{s}",
+                    "ablate_share": ab_share,
+                    "ablate_port": ab_port,
+                    "d_values": d_values,
+                    "replicas_per_d": replicas_per_d,
+                    "updates": updates,
+                    "rollout_steps": rollout_steps,
+                    "epochs": epochs,
+                    "critic_extra_epochs": critic_extra_epochs,
+                    "hidden_dim": hidden_dim,
+                    "learning_rate": learning_rate,
+                    "critic_learning_rate": critic_learning_rate,
+                    "entropy_coefficient": entropy_coefficient,
+                    "gae_lambda": gae_lambda,
+                    "discount_rate": discount_rate,
+                    "normalize_per_env": normalize_per_env,
+                    "update_device": worker_dev,
+                    "prefix_baseline": prefix_baseline,
+                    "seed": int(s),
+                    "verbose": verbose,
+                    "show_progress": bool(show_progress and not use_parallel),
+                    "output_dir": out_path / b_name / f"seed_{s}",
+                }
+            )
+
+    nested_reports: dict[str, dict[str, dict]] = {b_name: {} for b_name in branches}
+    if use_parallel:
+        total_updates = len(jobs) * updates
+        raw_results, _ = _run_parallel_jobs_with_progress(
+            jobs,
+            fn=_run_multiseed_branch_job,
+            total_updates=total_updates,
+            desc="Gate2-MultiSeed",
+            show_progress=show_progress,
+        )
+        for b_name, s, rep in raw_results:
+            nested_reports[b_name][str(s)] = rep
+    else:
+        for j in jobs:
+            b_name, s, rep = _run_multiseed_branch_job(j)
+            nested_reports[b_name][str(s)] = rep
+
+    seed_summaries: dict[str, list[dict]] = {}
+    branch_agg: dict[str, dict] = {}
+    csv_rows: list[dict] = []
+    for b_name in branches:
+        rows_for_branch: list[dict] = []
+        for s in seeds:
+            rep = nested_reports[b_name][str(s)]
+            rows_for_branch.append(_summarize_branch_seed_report(b_name, int(s), rep))
+            for r in rep["flip_curve"]:
+                csv_rows.append({"branch": b_name, "seed": int(s), **r})
+        seed_summaries[b_name] = rows_for_branch
+        pass_cnt = sum(1 for item in rows_for_branch if item["flip_passed"])
+        branch_agg[b_name] = {
+            "pass_count": pass_cnt,
+            "total_seeds": len(rows_for_branch),
+            "pass_rate": pass_cnt / len(rows_for_branch),
+            "mean_last_sat_ratio": sum(item["last_sat_ratio"] for item in rows_for_branch)
+            / len(rows_for_branch),
+            "mean_last_abs_u": sum(item["last_mean_abs_u"] for item in rows_for_branch)
+            / len(rows_for_branch),
+            "mean_last_d_sensitivity": sum(item["last_d_sensitivity"] for item in rows_for_branch)
+            / len(rows_for_branch),
+        }
+
+    report = {
+        "tf_verify_passed": tf_verify["passed"],
+        "seeds": [int(s) for s in seeds],
+        "branches": list(branches),
+        "branch_summary": branch_agg,
+        "seed_summaries": seed_summaries,
+        "details": nested_reports,
+    }
+    (out_path / "multiseed_report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    if csv_rows:
+        with (out_path / "multiseed_flip_curve.csv").open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(csv_rows[0]))
+            writer.writeheader()
+            writer.writerows(csv_rows)
+    return report
+
+
+def run_gate2_verification(
+    output_dir: Path | str,
+    *,
+    d_values: tuple[float, ...] = DEFAULT_D_VALUES,
+    replicas_per_d: int = 2,
+    updates: int = 160,
+    rollout_steps: int = 60,
+    epochs: int = 4,
+    critic_extra_epochs: int = 0,
+    hidden_dim: int = 32,
+    learning_rate: float = 1e-3,
+    critic_learning_rate: float | None = 3e-3,
+    entropy_coefficient: float = 0.012,
+    gae_lambda: float = 0.99,
+    discount_rate: float = 0.12,
+    normalize_per_env: bool = True,
+    update_device: str = "auto",
+    parallel_branches: bool = True,
+    prefix_baseline: bool = False,
+    seed: int = 17,
+    verbose: bool = False,
+    show_progress: bool = False,
+) -> dict:
+    """执行完整 Gate 2 机制核验、三分支跨 d 训练、翻转曲线评测、配对回报诊断与报告导出。"""
+    out_path = Path(output_dir)
+    if out_path.exists() and any(out_path.iterdir()):
+        raise FileExistsError(f"Gate 2 输出目录非空，请指定新目录：{out_path}")
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    tf_verify = verify_tf_analytic_and_coverage(d_values=d_values)
+
+    branches_spec = (
+        ("hetero_full", False, False),
+        ("wo_port", False, True),
+        ("wo_share", True, False),
+    )
+    use_parallel = bool(parallel_branches and updates >= 10)
+    worker_dev = "cpu" if (use_parallel and update_device == "auto") else update_device
+    share_updates = min(30, updates)
+
+    jobs = [
+        {
+            "b_name": b_name,
+            "ablate_share": ab_share,
+            "ablate_port": ab_port,
+            "d_values": d_values,
+            "replicas_per_d": replicas_per_d,
+            "updates": updates,
+            "rollout_steps": rollout_steps,
+            "epochs": epochs,
+            "critic_extra_epochs": critic_extra_epochs,
+            "hidden_dim": hidden_dim,
+            "learning_rate": learning_rate,
+            "critic_learning_rate": critic_learning_rate,
+            "entropy_coefficient": entropy_coefficient,
+            "gae_lambda": gae_lambda,
+            "discount_rate": discount_rate,
+            "normalize_per_env": normalize_per_env,
+            "update_device": worker_dev,
+            "prefix_baseline": prefix_baseline,
+            "seed": seed,
+            "verbose": verbose,
+            "show_progress": bool(show_progress and not use_parallel),
+            "output_dir": out_path / b_name,
+        }
+        for b_name, ab_share, ab_port in branches_spec
+    ]
+    share_job = {
+        "updates": share_updates,
+        "rollout_steps": rollout_steps,
+        "replicas_per_d": replicas_per_d,
+        "hidden_dim": hidden_dim,
+        "learning_rate": learning_rate,
+        "critic_learning_rate": critic_learning_rate,
+        "discount_rate": discount_rate,
+        "update_device": worker_dev,
+        "seed": seed,
+        "show_progress": bool(show_progress and not use_parallel),
+    }
+
     branch_reports: dict[str, dict] = {}
     csv_rows: list[dict] = []
     if use_parallel:
         total_updates = len(branches_spec) * updates + 2 * share_updates
-        if show_progress:
-            # 并行 4 个子进程时通过跨进程代理队列汇聚每次更新，在主进程统一刷新单条 ETA 进度条
-            with multiprocessing.Manager() as manager:
-                pqueue = manager.Queue()
-                for job in jobs:
-                    job["progress_queue"] = pqueue
-                share_job["progress_queue"] = pqueue
-                with ProcessPoolExecutor(max_workers=4) as pool, make_progress(
-                    total=total_updates,
-                    desc="Gate2",
-                    unit="upd",
-                    enabled=True,
-                ) as pbar:
-                    futs = [pool.submit(_run_contention_branch_job, j) for j in jobs]
-                    share_fut = pool.submit(_run_share_eval_job, share_job)
-                    all_futs = futs + [share_fut]
-                    while True:
-                        try:
-                            b_name, step_n, ev_v, arr_ev_v = pqueue.get(timeout=0.5)
-                            pbar.update(step_n)
-                            pbar.set_postfix(
-                                branch=b_name,
-                                ev=f"{ev_v:.2f}",
-                                arr_ev=f"{arr_ev_v:.2f}",
-                            )
-                        except queue.Empty:
-                            if all(fut.done() for fut in all_futs):
-                                break
-                    while not pqueue.empty():
-                        try:
-                            b_name, step_n, ev_v, arr_ev_v = pqueue.get_nowait()
-                            pbar.update(step_n)
-                            pbar.set_postfix(
-                                branch=b_name,
-                                ev=f"{ev_v:.2f}",
-                                arr_ev=f"{arr_ev_v:.2f}",
-                            )
-                        except queue.Empty:
-                            break
-                    for fut in futs:
-                        b_name, rep = fut.result()
-                        branch_reports[b_name] = rep
-                    share_eval = share_fut.result()
-        else:
-            with ProcessPoolExecutor(max_workers=4) as pool:
-                futs = [pool.submit(_run_contention_branch_job, j) for j in jobs]
-                share_fut = pool.submit(_run_share_eval_job, share_job)
-                for fut in futs:
-                    b_name, rep = fut.result()
-                    branch_reports[b_name] = rep
-                share_eval = share_fut.result()
+        raw_results, share_eval = _run_parallel_jobs_with_progress(
+            jobs,
+            fn=_run_contention_branch_job,
+            total_updates=total_updates,
+            desc="Gate2",
+            show_progress=show_progress,
+            share_job=share_job,
+        )
+        for b_name, rep in raw_results:
+            branch_reports[b_name] = rep
     else:
         for j in jobs:
             b_name, rep = _run_contention_branch_job(j)
@@ -1854,12 +2214,55 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--gae-lambda", type=float, default=0.99)
     parser.add_argument("--discount-rate", type=float, default=0.12)
     parser.add_argument("--pool-env-advantage", action="store_true", help="跨全组 d 混合标准化优势（默认按单环境独立标准化）")
+    parser.add_argument("--prefix-baseline", action="store_true", help="启用同轮前序决策专属顺序价值基线")
     parser.add_argument("--update-device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--no-parallel-branches", action="store_true", help="禁用多分支进程池并行执行")
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--seeds", type=int, nargs="+", default=None, help="指定多个随机种子执行批量验收")
+    parser.add_argument(
+        "--branches",
+        nargs="+",
+        choices=("hetero_full", "wo_port", "wo_share"),
+        default=None,
+        help="多种子模式下仅运行指定消融分支",
+    )
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--no-progress", action="store_true", help="关闭实时进度条显示")
     args = parser.parse_args(argv)
+
+    if args.seeds is not None or args.branches is not None:
+        seeds = tuple(args.seeds) if args.seeds is not None else (args.seed,)
+        branches = tuple(args.branches) if args.branches is not None else ("hetero_full", "wo_port")
+        report = run_multiseed_gate2_check(
+            args.output,
+            seeds=seeds,
+            branches=branches,
+            replicas_per_d=args.replicas_per_d,
+            updates=args.updates,
+            rollout_steps=args.rollout_steps,
+            epochs=args.epochs,
+            critic_extra_epochs=args.critic_extra_epochs,
+            hidden_dim=args.hidden_dim,
+            learning_rate=args.lr,
+            critic_learning_rate=args.critic_lr,
+            entropy_coefficient=args.entropy_coef,
+            gae_lambda=args.gae_lambda,
+            discount_rate=args.discount_rate,
+            normalize_per_env=not args.pool_env_advantage,
+            update_device=args.update_device,
+            parallel_branches=not args.no_parallel_branches,
+            prefix_baseline=args.prefix_baseline,
+            verbose=args.verbose,
+            show_progress=not args.no_progress,
+        )
+        brief = {
+            "output": str(args.output.resolve()),
+            "tf_verify_passed": report["tf_verify_passed"],
+            "branch_summary": report["branch_summary"],
+            "seed_summaries": report["seed_summaries"],
+        }
+        print(json.dumps(brief, ensure_ascii=False, indent=2, allow_nan=False))
+        return
 
     report = run_gate2_verification(
         args.output,
@@ -1877,6 +2280,7 @@ def main(argv: list[str] | None = None) -> None:
         normalize_per_env=not args.pool_env_advantage,
         update_device=args.update_device,
         parallel_branches=not args.no_parallel_branches,
+        prefix_baseline=args.prefix_baseline,
         seed=args.seed,
         verbose=args.verbose,
         show_progress=not args.no_progress,

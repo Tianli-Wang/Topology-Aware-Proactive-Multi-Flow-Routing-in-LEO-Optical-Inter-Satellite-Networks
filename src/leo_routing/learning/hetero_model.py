@@ -64,6 +64,77 @@ def _scatter_sum(values: torch.Tensor, index: torch.Tensor, size: int) -> torch.
     return out
 
 
+def _distinct_port_competitor_counts(
+    d_flow: torch.Tensor,
+    d_edge: torch.Tensor,
+    edge_terms: torch.Tensor,
+    num_flows: int,
+    num_terms: int,
+    *,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """按不同业务流且跨物理边两端点严格去重，计算每个 (flow, edge) 需求面临的独立异向竞争流数量。
+
+    注意：此计数刻画当前快照下的潜在候选竞争流基数 n^port_{f,e}，
+    与 m^port 均值聚合的分母（有效 φ_c 消息条目数，同一流多异向边或跨两端点会重复出现）严格区分。
+    """
+    num_demands = d_flow.shape[0]
+    out = d_flow.new_zeros((num_demands, 1), dtype=dtype)
+    if num_demands == 0 or num_flows <= 1 or num_terms == 0:
+        return out
+
+    dev = d_flow.device
+    u_base = torch.arange(num_demands, device=dev, dtype=torch.long)
+    u_both = torch.cat([u_base, u_base], dim=0)
+    f_both = torch.cat([d_flow, d_flow], dim=0)
+    e_both = torch.cat([d_edge, d_edge], dim=0)
+    t_both = torch.cat([edge_terms[d_edge, 0], edge_terms[d_edge, 1]], dim=0)
+
+    order = torch.argsort(t_both)
+    t_sorted = t_both[order]
+    u_sorted = u_both[order]
+    f_sorted = f_both[order]
+    e_sorted = e_both[order]
+
+    _, group_counts = torch.unique_consecutive(t_sorted, return_counts=True)
+    ends = group_counts.cumsum(0)
+    starts = ends - group_counts
+    multi_mask = group_counts >= 2
+    if not bool(multi_mask.any()):
+        return out
+
+    m_starts = starts[multi_mask]
+    m_counts = group_counts[multi_mask]
+    pair_sizes = m_counts * m_counts
+    total_pairs = int(pair_sizes.sum().item())
+    if total_pairs == 0:
+        return out
+
+    # 向量化枚举各终端组内有序对，仅构造规模 sum_t d_t^2 的组内稀疏配对，不生成全图稠密矩阵
+    g_rep = torch.repeat_interleave(
+        torch.arange(m_counts.shape[0], device=dev, dtype=torch.long), pair_sizes
+    )
+    pair_offsets = pair_sizes.cumsum(0) - pair_sizes
+    local_linear = torch.arange(total_pairs, device=dev, dtype=torch.long) - pair_offsets[g_rep]
+    cnt_rep = m_counts[g_rep]
+    start_rep = m_starts[g_rep]
+    idx_dst = start_rep + torch.div(local_linear, cnt_rep, rounding_mode="floor")
+    idx_src = start_rep + (local_linear % cnt_rep)
+
+    valid = (e_sorted[idx_dst] != e_sorted[idx_src]) & (f_sorted[idx_dst] != f_sorted[idx_src])
+    if not bool(valid.any()):
+        return out
+
+    u_dst = u_sorted[idx_dst[valid]].to(torch.int64)
+    f_src = f_sorted[idx_src[valid]].to(torch.int64)
+    # 64 位复合键 (demand_idx, competitor_flow_idx) 一次性完成同端多异向边与跨 t0/t1 两端点的去重
+    keys = u_dst * int(num_flows) + f_src
+    uniq = torch.unique(keys)
+    u_uniq = torch.div(uniq, int(num_flows), rounding_mode="floor")
+    out.index_add_(0, u_uniq, torch.ones((u_uniq.shape[0], 1), device=dev, dtype=dtype))
+    return out
+
+
 class HeteroDualPathEncoder(nn.Module):
     """R3 解耦双通路异构图消息传递编码器（对应大纲式(29)–(30)）。"""
 
@@ -96,9 +167,18 @@ class HeteroDualPathEncoder(nn.Module):
             hidden_dim,
             hidden_dim,
         )
-        # 式(30) 第 3 行：phi_r([x_e; m^share; m^port]) 与 phi_p([h^(0)_{fP}; h_f; Pool phi_r])
-        self.phi_r = _mlp(HETERO_EDGE_DIM + 2 * hidden_dim, hidden_dim, hidden_dim)
+        # 式(30) 第 3 行：phi_r([x_e; m^share; m^port; log1p(n^share); log1p(n^port)])
+        # 尾部 2 维对数计数与对应消息绑定消融，便于兼顾均值语义与竞争规模并兼容历史检查点补零迁移
+        self.phi_r = _mlp(HETERO_EDGE_DIM + 2 * hidden_dim + 2, hidden_dim, hidden_dim)
         self.phi_p = _mlp(3 * hidden_dim, hidden_dim, hidden_dim)
+
+        # 各级特征层归一化（LayerNorm），防止深层异构聚合导致激活尺度膨胀与打分头饱和
+        self.norm_path_init = nn.LayerNorm(hidden_dim)
+        self.norm_edge_init = nn.LayerNorm(hidden_dim)
+        self.norm_flow = nn.LayerNorm(hidden_dim)
+        self.norm_demand = nn.LayerNorm(hidden_dim)
+        self.norm_edge_ctx = nn.LayerNorm(hidden_dim)
+        self.norm_path = nn.LayerNorm(hidden_dim)
 
     def encode(
         self, graph: HeteroGraphInput
@@ -114,7 +194,11 @@ class HeteroDualPathEncoder(nn.Module):
         num_edges = x_edge.shape[0]
         num_terms = x_term.shape[0]
 
-        h_edge = self.edge_init(x_edge) if num_edges > 0 else x_edge.new_zeros((0, self.hidden_dim))
+        h_edge = (
+            self.norm_edge_init(self.edge_init(x_edge))
+            if num_edges > 0
+            else x_edge.new_zeros((0, self.hidden_dim))
+        )
         if num_flows == 0:
             return (
                 x_flow.new_zeros((0, self.hidden_dim)),
@@ -122,12 +206,16 @@ class HeteroDualPathEncoder(nn.Module):
                 h_edge,
             )
 
-        h0_path = self.path_init(x_path) if num_paths > 0 else x_path.new_zeros((0, self.hidden_dim))
+        h0_path = (
+            self.norm_path_init(self.path_init(x_path))
+            if num_paths > 0
+            else x_path.new_zeros((0, self.hidden_dim))
+        )
         owner_flow = graph.path_owner_flow.to(device)
 
         # 1) 式(30)第 1 行：流汇聚自身全部候选池，生成备路上下文向量 h_f
         pooled_init_paths = _scatter_mean(h0_path, owner_flow, num_flows)
-        h_flow = self.phi_f(torch.cat([x_flow, pooled_init_paths], dim=-1))
+        h_flow = self.norm_flow(self.phi_f(torch.cat([x_flow, pooled_init_paths], dim=-1)))
 
         if num_paths == 0 or graph.pe_path_idx.numel() == 0:
             h_path = x_path.new_zeros((num_paths, self.hidden_dim))
@@ -148,26 +236,34 @@ class HeteroDualPathEncoder(nn.Module):
             [h0_path[pe_path], h_flow[pe_flow], x_edge[pe_edge], pe_feat],
             dim=-1,
         )
-        z_demand = _scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands)
+        z_demand = self.norm_demand(_scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands))
 
-        # 3a) 式(29)第 1 行：同边共享通路 m^share_{f,e}（排除自身 g != f）
+        # 3a) 式(29)第 1 行：同边共享通路 m^share_{f,e}（排除自身 g != f，并按共享邻居数归一化）
+        # graph.py 中 demand 已按 (flow_idx, edge_idx) 去重，故 edge_counts[d_edge] - 1 即独立共享流数 n^share
         if self.ablate_share:
             m_share = z_demand.new_zeros((num_demands, self.hidden_dim))
+            log_n_share = z_demand.new_zeros((num_demands, 1))
         else:
             s_msg = self.phi_s(torch.cat([z_demand, x_edge[d_edge]], dim=-1))
             edge_share_sum = _scatter_sum(s_msg, d_edge, num_edges)
             edge_counts = z_demand.new_zeros((num_edges, 1))
             edge_counts.index_add_(0, d_edge, z_demand.new_ones((num_demands, 1)))
-            m_share = edge_share_sum[d_edge] - s_msg
+            other_share_cnt = edge_counts[d_edge] - 1.0
+            has_share = (edge_counts[d_edge] > 1.5).to(z_demand.dtype)
+            m_share = (edge_share_sum[d_edge] - s_msg) / other_share_cnt.clamp_min(1.0)
             # 仅单流经过该边时严格置零，避免浮点减法残留微小误差。
-            m_share = m_share * (edge_counts[d_edge] > 1.5).to(m_share.dtype)
+            m_share = m_share * has_share
+            n_share = (other_share_cnt * has_share).clamp_min(0.0)
+            log_n_share = torch.log1p(n_share)
 
         # 3b) 式(29)第 2 行：异向端口争用通路 m^port_{f,e}
         # 物理边按 0 <= i < j 规范存储，edge_terms[:, 0] 与 edge_terms[:, 1] 仅是下标顺序。
         # 为保证对卫星编号重排严格不变，必须将每条需求的两端展开为长度 2U 的统一终端关联表，
         # 跨两端点统一按终端聚合，再按 (edge, side) 与 (flow, terminal) 做容斥扣除自身与同流。
+        # 消息均值分母保留 total_port_cnt（有效 φ_c 消息条目数），独立竞争流计数 n^port 另行跨边、跨端按流去重。
         if self.ablate_port or num_terms == 0:
             m_port = z_demand.new_zeros((num_demands, self.hidden_dim))
+            log_n_port = z_demand.new_zeros((num_demands, 1))
         else:
             t0 = edge_terms[d_edge, 0]
             t1 = edge_terms[d_edge, 1]
@@ -200,15 +296,37 @@ class HeteroDualPathEncoder(nn.Module):
             inc_msg = term_sum[t_both] - es_sum[es_idx] - ft_sum[ft_idx] + c_both
             inc_cnt = term_cnt[t_both] - es_cnt[es_idx] - ft_cnt[ft_idx] + 1.0
             inc_msg = inc_msg * (inc_cnt > 0.5).to(inc_msg.dtype)
-            m_port = inc_msg[:num_demands] + inc_msg[num_demands:]
+            total_port_msg = inc_msg[:num_demands] + inc_msg[num_demands:]
+            total_port_cnt = inc_cnt[:num_demands] + inc_cnt[num_demands:]
+            m_port = (total_port_msg / total_port_cnt.clamp_min(1.0)) * (
+                total_port_cnt > 0.5
+            ).to(inc_msg.dtype)
+            n_port = _distinct_port_competitor_counts(
+                d_flow, d_edge, edge_terms, num_flows, num_terms, dtype=z_demand.dtype
+            )
+            log_n_port = torch.log1p(n_port)
 
-        # 4) 式(30)第 3 行：回融至每条候选路径表征 h_{fP}
-        edge_ctx = self.phi_r(
-            torch.cat([x_edge[pe_edge], m_share[pe_demand], m_port[pe_demand]], dim=-1)
+        # 4) 式(30)第 3 行：回融至每条候选路径表征 h_{fP}，采用残差连接与 LayerNorm 稳定输出尺度
+        edge_ctx = self.norm_edge_ctx(
+            self.phi_r(
+                torch.cat(
+                    [
+                        x_edge[pe_edge],
+                        m_share[pe_demand],
+                        m_port[pe_demand],
+                        log_n_share[pe_demand],
+                        log_n_port[pe_demand],
+                    ],
+                    dim=-1,
+                )
+            )
         )
         pooled_path_ctx = _scatter_mean(edge_ctx, pe_path, num_paths)
-        h_path = self.phi_p(
-            torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+        h_path = self.norm_path(
+            h0_path
+            + self.phi_p(
+                torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+            )
         )
         return h_flow, h_path, h_edge
 
@@ -232,6 +350,12 @@ class AttentionHeteroEncoder(nn.Module):
         self.v_proj = _mlp(hidden_dim + HETERO_EDGE_DIM, hidden_dim, hidden_dim)
         self.phi_r = _mlp(HETERO_EDGE_DIM + hidden_dim, hidden_dim, hidden_dim)
         self.phi_p = _mlp(3 * hidden_dim, hidden_dim, hidden_dim)
+        self.norm_path_init = nn.LayerNorm(hidden_dim)
+        self.norm_edge_init = nn.LayerNorm(hidden_dim)
+        self.norm_flow = nn.LayerNorm(hidden_dim)
+        self.norm_demand = nn.LayerNorm(hidden_dim)
+        self.norm_edge_ctx = nn.LayerNorm(hidden_dim)
+        self.norm_path = nn.LayerNorm(hidden_dim)
 
     def encode(
         self, graph: HeteroGraphInput
@@ -244,7 +368,11 @@ class AttentionHeteroEncoder(nn.Module):
         num_paths = x_path.shape[0]
         num_edges = x_edge.shape[0]
 
-        h_edge = self.edge_init(x_edge) if num_edges > 0 else x_edge.new_zeros((0, self.hidden_dim))
+        h_edge = (
+            self.norm_edge_init(self.edge_init(x_edge))
+            if num_edges > 0
+            else x_edge.new_zeros((0, self.hidden_dim))
+        )
         if num_flows == 0:
             return (
                 x_flow.new_zeros((0, self.hidden_dim)),
@@ -252,9 +380,15 @@ class AttentionHeteroEncoder(nn.Module):
                 h_edge,
             )
 
-        h0_path = self.path_init(x_path) if num_paths > 0 else x_path.new_zeros((0, self.hidden_dim))
+        h0_path = (
+            self.norm_path_init(self.path_init(x_path))
+            if num_paths > 0
+            else x_path.new_zeros((0, self.hidden_dim))
+        )
         owner_flow = graph.path_owner_flow.to(device)
-        h_flow = self.phi_f(torch.cat([x_flow, _scatter_mean(h0_path, owner_flow, num_flows)], dim=-1))
+        h_flow = self.norm_flow(
+            self.phi_f(torch.cat([x_flow, _scatter_mean(h0_path, owner_flow, num_flows)], dim=-1))
+        )
 
         if num_paths == 0 or graph.pe_path_idx.numel() == 0:
             return h_flow, x_path.new_zeros((num_paths, self.hidden_dim)), h_edge
@@ -272,7 +406,7 @@ class AttentionHeteroEncoder(nn.Module):
             [h0_path[pe_path], h_flow[owner_flow[pe_path]], x_edge[pe_edge], pe_feat],
             dim=-1,
         )
-        z_demand = _scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands)
+        z_demand = self.norm_demand(_scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands))
 
         # 不区分同边共享或异向争用：同一边或共用任一终端的所有其他流均视为无类型注意力邻居。
         kv_in = torch.cat([z_demand, x_edge[d_edge]], dim=-1)
@@ -297,10 +431,15 @@ class AttentionHeteroEncoder(nn.Module):
         attn = torch.softmax(masked_scores, dim=-1) * has_nbr.to(scores.dtype)
         m_attn = attn @ values
 
-        edge_ctx = self.phi_r(torch.cat([x_edge[pe_edge], m_attn[pe_demand]], dim=-1))
+        edge_ctx = self.norm_edge_ctx(
+            self.phi_r(torch.cat([x_edge[pe_edge], m_attn[pe_demand]], dim=-1))
+        )
         pooled_path_ctx = _scatter_mean(edge_ctx, pe_path, num_paths)
-        h_path = self.phi_p(
-            torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+        h_path = self.norm_path(
+            h0_path
+            + self.phi_p(
+                torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+            )
         )
         return h_flow, h_path, h_edge
 
@@ -337,7 +476,10 @@ class HeteroFlowActorCritic(nn.Module):
             self.actor_encoder = AttentionHeteroEncoder(hidden_dim)
             self.critic_encoder = AttentionHeteroEncoder(hidden_dim)
 
-        # 式(31) 候选路径加性注意力打分头
+        # 式(31) 候选路径加性注意力打分头（先归一化 h_flow / h_path 与 tanh 前输入，防止打分饱和）
+        self.actor_flow_norm = nn.LayerNorm(hidden_dim)
+        self.actor_path_norm = nn.LayerNorm(hidden_dim)
+        self.actor_u_norm = nn.LayerNorm(hidden_dim, elementwise_affine=False)
         self.actor_w_flow = nn.Linear(hidden_dim, hidden_dim)
         self.actor_w_path = nn.Linear(hidden_dim, hidden_dim, bias=False)
         self.actor_score = nn.Linear(hidden_dim, 1, bias=False)
@@ -355,6 +497,21 @@ class HeteroFlowActorCritic(nn.Module):
             nn.LeakyReLU(0.1),
             nn.Linear(hidden_dim, 1),
         )
+
+    def score_paths(
+        self, h_flow_for_paths: torch.Tensor, h_path: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """计算候选路径打分 logits 及其 tanh 前归一化激活 u（用于训练与饱和度监测）。"""
+        if h_path.shape[0] == 0:
+            empty_scores = h_path.new_zeros((0,))
+            empty_u = h_path.new_zeros((0, self.hidden_dim))
+            return empty_scores, empty_u
+        u = self.actor_u_norm(
+            self.actor_w_flow(self.actor_flow_norm(h_flow_for_paths))
+            + self.actor_w_path(self.actor_path_norm(h_path))
+        )
+        scores = self.actor_score(torch.tanh(u)).squeeze(-1)
+        return scores, u
 
     def value(self, graph: HeteroGraphInput) -> torch.Tensor:
         """在随机排列抽取前评价轮首全网状态价值 V_varphi^beta(S_n)。"""
@@ -380,17 +537,17 @@ class HeteroFlowActorCritic(nn.Module):
         h_flow, h_path, _ = self.actor_encoder.encode(graph)
         device = h_flow.device
         hf = h_flow[flow_index]
-        logit_parts = [self.actor_keep_head(hf)]
+        hf_norm = self.actor_flow_norm(hf)
+        logit_parts = [self.actor_keep_head(hf_norm)]
         if graph.has_cancel[flow_index]:
-            logit_parts.append(self.actor_cancel_head(hf))
+            logit_parts.append(self.actor_cancel_head(hf_norm))
 
         owner = graph.path_owner_flow.to(device)
         path_mask = owner == flow_index
         if path_mask.any():
             h_path_f = h_path[path_mask]
-            path_scores = self.actor_score(
-                torch.tanh(self.actor_w_flow(hf).unsqueeze(0) + self.actor_w_path(h_path_f))
-            ).squeeze(-1)
+            hf_rep = hf.unsqueeze(0).expand(h_path_f.shape[0], -1)
+            path_scores, _ = self.score_paths(hf_rep, h_path_f)
             logit_parts.append(path_scores)
 
         logits = torch.cat(logit_parts, dim=0)

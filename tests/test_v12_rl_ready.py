@@ -1082,3 +1082,464 @@ def test_progress_bar_wrapper_and_cli_flags(tmp_path, monkeypatch):
     gate2_mod.main(["--output", str(tmp_path / "g2_cli"), "--no-progress"])
     assert captured["show_progress"] is False
 
+
+def test_actor_score_anti_saturation_batched_equiv_and_saturation_logging(tmp_path):
+    """验证 LayerNorm 抗饱和特性、合批评估与逐样本 masked_distribution 等价性及饱和度日志记录。"""
+    from leo_routing.experiment.gate2 import _batched_actor_logprobs_and_entropy, train_multi_d_branch
+    from leo_routing.learning.trainer import collect_rollout
+
+    torch.manual_seed(23)
+    model = HeteroFlowActorCritic(32, arch="r3_hetero")
+
+    # 1. 即便输入激活放大 100 倍，actor_u_norm 仍保持 u 处于单位尺度且几乎无 tanh 饱和单元
+    hf_scaled = 100.0 * torch.randn(4, 32)
+    hp_scaled = 100.0 * torch.randn(4, 32)
+    scores, u = model.score_paths(hf_scaled, hp_scaled)
+    sat_ratio = float(((1.0 - torch.tanh(u).pow(2)) < 0.01).to(torch.float32).mean())
+    assert scores.shape == (4,)
+    assert float(u.abs().mean()) < 2.0
+    assert sat_ratio < 0.05
+
+    # 2. 验证 _batched_actor_logprobs_and_entropy 与逐样本 masked_distribution 数值严格等价
+    cfg, geom, traf, _ = make_two_flow_contention_scenario(
+        parameters={
+            "mode": "contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "hold_q_s": 6.0,
+            "backup_d_s": 5.0,
+            "repeat_interval_s": 15.0,
+            "horizon_s": None,
+        }
+    )
+    env = RoutingEnv(cfg, geom, traf)
+    t_cfg = TrainConfig(
+        rollout_steps=6,
+        updates=1,
+        epochs=1,
+        hidden_dim=32,
+        order_mode="random",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+    )
+    rollout = collect_rollout(env, model, 6, t_cfg, random.Random(5))
+    flat_samples = [s for step_samples in rollout.flow_samples for s in step_samples]
+    assert flat_samples
+    batch_lp, batch_ent = _batched_actor_logprobs_and_entropy(model, flat_samples, chunk_size=4)
+    ref_lps, ref_ents = [], []
+    for s in flat_samples:
+        d = model.masked_distribution(s.graph, s.flow_index, s.mask)
+        ref_lps.append(d.log_prob(torch.tensor(s.action_index)))
+        ref_ents.append(d.entropy())
+    torch.testing.assert_close(batch_lp, torch.stack(ref_lps), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(batch_ent, torch.stack(ref_ents), atol=1e-5, rtol=1e-5)
+
+    # 3. 验证 train_multi_d_branch 输出三项饱和度与敏感度诊断指标
+    _, g2_sum = train_multi_d_branch(
+        "sat_log_smoke",
+        replicas_per_d=1,
+        updates=2,
+        rollout_steps=6,
+        epochs=1,
+        hidden_dim=16,
+        output_dir=tmp_path / "sat_log_smoke",
+    )
+    last = g2_sum["last_update"]
+    for key in ("actor_tanh_mean_abs_u", "actor_tanh_sat_ratio", "a_first_d_sensitivity"):
+        assert key in last
+        assert math.isfinite(last[key]) and last[key] >= 0.0
+    assert 0.0 <= last["actor_tanh_sat_ratio"] <= 1.0
+
+
+def _build_synthetic_graph(
+    num_flows: int,
+    edges_terms: list[tuple[int, int]],
+    path_specs: list[tuple[int, list[int]]],
+    *,
+    term_features: torch.Tensor | None = None,
+    edge_features: torch.Tensor | None = None,
+    flow_features: torch.Tensor | None = None,
+    flow_perm: list[int] | None = None,
+    edge_perm: list[int] | None = None,
+    term_perm: list[int] | None = None,
+):
+    """构造用于确定性核验计数、去重、消融隔离、置换不变性与高并发稳定性的合成异构图。"""
+    from leo_routing.learning.graph import (
+        HETERO_EDGE_DIM,
+        HETERO_FLOW_DIM,
+        HETERO_GLOBAL_DIM,
+        HETERO_PATH_DIM,
+        HETERO_PATH_EDGE_DIM,
+        HETERO_TERMINAL_DIM,
+        HeteroGraphInput,
+    )
+
+    num_edges = len(edges_terms)
+    num_terms = max(max(t0, t1) for t0, t1 in edges_terms) + 1
+    x_flow = (
+        flow_features.clone()
+        if flow_features is not None
+        else torch.ones((num_flows, HETERO_FLOW_DIM), dtype=torch.float32) * 0.25
+    )
+    x_edge = (
+        edge_features.clone()
+        if edge_features is not None
+        else torch.ones((num_edges, HETERO_EDGE_DIM), dtype=torch.float32) * 0.15
+    )
+    x_term = (
+        term_features.clone()
+        if term_features is not None
+        else torch.ones((num_terms, HETERO_TERMINAL_DIM), dtype=torch.float32) * 0.10
+    )
+
+    f_old_to_new = {old: old for old in range(num_flows)}
+    if flow_perm is not None:
+        # flow_perm[new_idx] = old_idx
+        f_old_to_new = {old: new for new, old in enumerate(flow_perm)}
+        x_flow = x_flow[flow_perm]
+    e_old_to_new = {old: old for old in range(num_edges)}
+    if edge_perm is not None:
+        e_old_to_new = {old: new for new, old in enumerate(edge_perm)}
+        x_edge = x_edge[edge_perm]
+        edges_terms = [edges_terms[old] for old in edge_perm]
+    t_old_to_new = {old: old for old in range(num_terms)}
+    if term_perm is not None:
+        t_old_to_new = {old: new for new, old in enumerate(term_perm)}
+        x_term = x_term[term_perm]
+
+    edge_terminal_idx = torch.tensor(
+        [[t_old_to_new[t0], t_old_to_new[t1]] for t0, t1 in edges_terms],
+        dtype=torch.long,
+    )
+
+    path_owner_flow: list[int] = []
+    path_action_slot: list[int] = []
+    path_rows: list[list[float]] = []
+    pe_path_idx: list[int] = []
+    pe_edge_idx: list[int] = []
+    pe_demand_idx: list[int] = []
+    pe_feat_rows: list[list[float]] = []
+    demand_flow_idx: list[int] = []
+    demand_edge_idx: list[int] = []
+    demand_map: dict[tuple[int, int], int] = {}
+
+    flow_slot_cnt = [1] * num_flows
+    for p_idx, (old_f, old_edge_list) in enumerate(path_specs):
+        new_f = f_old_to_new[old_f]
+        path_owner_flow.append(new_f)
+        path_action_slot.append(flow_slot_cnt[new_f])
+        flow_slot_cnt[new_f] += 1
+        hops = len(old_edge_list)
+        path_rows.append([hops / 10.0] + [0.1] * (HETERO_PATH_DIM - 1))
+        for pos, old_e in enumerate(old_edge_list):
+            new_e = e_old_to_new[old_e]
+            d_key = (new_f, new_e)
+            d_idx = demand_map.get(d_key)
+            if d_idx is None:
+                d_idx = len(demand_flow_idx)
+                demand_map[d_key] = d_idx
+                demand_flow_idx.append(new_f)
+                demand_edge_idx.append(new_e)
+            pe_path_idx.append(p_idx)
+            pe_edge_idx.append(new_e)
+            pe_demand_idx.append(d_idx)
+            pe_feat_rows.append(
+                [pos / hops, (pos + 1) / hops, 1.0 / hops, float(pos == 0 or pos == hops - 1)]
+            )
+
+    action_lists = tuple(
+        (Action.keep(),) + tuple(Action.route(()) for _ in range(cnt - 1))
+        for cnt in flow_slot_cnt
+    )
+    return HeteroGraphInput(
+        flow_features=x_flow,
+        path_features=torch.tensor(path_rows, dtype=torch.float32),
+        edge_features=x_edge,
+        terminal_features=x_term,
+        global_features=torch.zeros((HETERO_GLOBAL_DIM,), dtype=torch.float32),
+        flow_ids=tuple(range(num_flows)),
+        actions=action_lists,
+        path_owner_flow=torch.tensor(path_owner_flow, dtype=torch.long),
+        path_action_slot=torch.tensor(path_action_slot, dtype=torch.long),
+        pe_path_idx=torch.tensor(pe_path_idx, dtype=torch.long),
+        pe_edge_idx=torch.tensor(pe_edge_idx, dtype=torch.long),
+        pe_demand_idx=torch.tensor(pe_demand_idx, dtype=torch.long),
+        pe_features=torch.tensor(pe_feat_rows, dtype=torch.float32),
+        demand_flow_idx=torch.tensor(demand_flow_idx, dtype=torch.long),
+        demand_edge_idx=torch.tensor(demand_edge_idx, dtype=torch.long),
+        edge_terminal_idx=edge_terminal_idx,
+        flow_counts=(num_flows, num_flows, 0),
+        has_cancel=(False,) * num_flows,
+    )
+
+
+def test_cardinality_counts_dedup_ablation_and_invariance():
+    """验证去重对数计数在竞争规模区分、多路径/跨端去重、零邻居、消融隔离、置换不变与高并发下的正确性。"""
+    from leo_routing.experiment.gate2 import _batched_actor_logprobs_and_entropy
+    from leo_routing.learning.graph import HETERO_EDGE_DIM, HETERO_FLOW_DIM, HETERO_TERMINAL_DIM
+    from leo_routing.learning.hetero_model import _distinct_port_competitor_counts
+    from leo_routing.learning.trainer import FlowSample
+
+    # 1. 确定性计数断言：零邻居、多异向边同流去重与跨两端点去重
+    g_zero = _build_synthetic_graph(1, [(0, 1)], [(0, [0])])
+    n_zero = _distinct_port_competitor_counts(
+        g_zero.demand_flow_idx, g_zero.demand_edge_idx, g_zero.edge_terminal_idx, 1, 2
+    )
+    assert float(n_zero[0, 0]) == 0.0
+
+    # 流 0 经两条候选路径多次覆盖边 0=(0,1)；流 1 经终端 0 的两条异向边 e1=(0,2), e2=(0,3)
+    # 且同时经终端 1 的异向边 e3=(1,4) 构成 3 条有效消息条目，但独立竞争流计数严格为 1.0
+    g_dup = _build_synthetic_graph(
+        2,
+        [(0, 1), (0, 2), (0, 3), (1, 4), (4, 5)],
+        [(0, [0]), (0, [0, 4]), (1, [1]), (1, [2]), (1, [3])],
+    )
+    n_dup = _distinct_port_competitor_counts(
+        g_dup.demand_flow_idx, g_dup.demand_edge_idx, g_dup.edge_terminal_idx, 2, 6
+    )
+    d0 = int(
+        ((g_dup.demand_flow_idx == 0) & (g_dup.demand_edge_idx == 0)).nonzero(as_tuple=True)[0][0]
+    )
+    assert float(n_dup[d0, 0]) == 1.0
+
+    # 2. 1 流 vs 9 条特征完全相同的竞争流：确定性计数与受控权重传播验证
+    def _make_k_competitor_graph(k_comp: int, *, share_mode: bool = False):
+        # 边 0 为 (0, 1)，被流 0 使用；竞争模式中每条竞争流各占一条连向终端 0 的异向边
+        edges = [(0, 1)] + [(0, i + 2) for i in range(k_comp)]
+        paths = [(0, [0])]
+        for g_idx in range(1, k_comp + 1):
+            paths.append((g_idx, [0] if share_mode else [g_idx]))
+        return _build_synthetic_graph(1 + k_comp, edges, paths)
+
+    g_1 = _make_k_competitor_graph(1)
+    g_9 = _make_k_competitor_graph(9)
+    n_1 = _distinct_port_competitor_counts(
+        g_1.demand_flow_idx, g_1.demand_edge_idx, g_1.edge_terminal_idx, 2, g_1.terminal_features.shape[0]
+    )
+    n_9 = _distinct_port_competitor_counts(
+        g_9.demand_flow_idx, g_9.demand_edge_idx, g_9.edge_terminal_idx, 10, g_9.terminal_features.shape[0]
+    )
+    assert float(n_1[0, 0]) == 1.0
+    assert float(n_9[0, 0]) == 9.0
+
+    # 固定 phi_r 与 phi_p 权重使得既有非退化基底偏置、又只通过末尾对数计数列注入方向差
+    model_ctrl = HeteroFlowActorCritic(8, arch="r3_hetero")
+    with torch.no_grad():
+        for p in model_ctrl.actor_encoder.phi_r.parameters():
+            p.zero_()
+        model_ctrl.actor_encoder.phi_r[0].bias.copy_(
+            torch.tensor([3.0, 3.0, 3.0, 3.0, 1.0, 1.0, 1.0, 1.0])
+        )
+        model_ctrl.actor_encoder.phi_r[0].weight[:, -1] = torch.tensor(
+            [0.0, 2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 2.0]
+        )
+        model_ctrl.actor_encoder.phi_r[2].weight.copy_(torch.eye(8))
+        for p in model_ctrl.actor_encoder.phi_p.parameters():
+            p.zero_()
+        model_ctrl.actor_encoder.phi_p[0].weight[:, 2 * 8 :].copy_(torch.eye(8))
+        model_ctrl.actor_encoder.phi_p[2].weight.copy_(torch.eye(8))
+
+        # 若把对数计数列清零，因各竞争流完全一致、均值 m^port 相等，1 与 9 流输出必须完全相同
+        saved_last2 = model_ctrl.actor_encoder.phi_r[0].weight[:, -2:].clone()
+        model_ctrl.actor_encoder.phi_r[0].weight[:, -2:].zero_()
+        _, hp1_zero, _ = model_ctrl.actor_encoder.encode(g_1)
+        _, hp9_zero, _ = model_ctrl.actor_encoder.encode(g_9)
+        torch.testing.assert_close(hp1_zero[0], hp9_zero[0], atol=1e-6, rtol=1e-6)
+
+        # 恢复对数计数列后，验证 h_path 与按 log1p(n_port) 手算期望值严格一致，且显著区分 1 流与 9 流
+        model_ctrl.actor_encoder.phi_r[0].weight[:, -2:].copy_(saved_last2)
+        hf1_cnt, hp1_cnt, _ = model_ctrl.actor_encoder.encode(g_1)
+        hf9_cnt, hp9_cnt, _ = model_ctrl.actor_encoder.encode(g_9)
+        assert float((hp9_cnt[0] - hp1_cnt[0]).abs().max()) > 0.1
+        torch.testing.assert_close(hf1_cnt[0], hf9_cnt[0], atol=1e-6, rtol=1e-6)
+        enc = model_ctrl.actor_encoder
+        h0_0 = enc.norm_path_init(enc.path_init(g_1.path_features[0]))
+        for n_val, hp_obs in ((1.0, hp1_cnt[0]), (9.0, hp9_cnt[0])):
+            r_raw = enc.phi_r[0].bias + math.log1p(n_val) * enc.phi_r[0].weight[:, -1]
+            e_ctx = enc.norm_edge_ctx(r_raw)
+            expected_hp = enc.norm_path(h0_0 + enc.phi_p[2](torch.nn.functional.leaky_relu(e_ctx, 0.1)))
+            torch.testing.assert_close(hp_obs, expected_hp, atol=1e-5, rtol=1e-5)
+
+        s1, _ = model_ctrl.score_paths(hf1_cnt[0:1], hp1_cnt[0:1])
+        s9, _ = model_ctrl.score_paths(hf9_cnt[0:1], hp9_cnt[0:1])
+        assert abs(float(s9[0] - s1[0])) > 1e-3
+
+    # 3. 严格消融隔离：保持流 0 的 x_e, x_t、另一通路与掩码完全固定
+    m_wo_port = HeteroFlowActorCritic(16, arch="r3_hetero", ablate_port=True)
+    m_wo_share = HeteroFlowActorCritic(16, arch="r3_hetero", ablate_share=True)
+    with torch.no_grad():
+        torch.testing.assert_close(
+            m_wo_port.actor_encoder.encode(g_1)[1][0],
+            m_wo_port.actor_encoder.encode(g_9)[1][0],
+            atol=1e-6,
+            rtol=1e-6,
+        )
+        gs_1 = _make_k_competitor_graph(1, share_mode=True)
+        gs_5 = _make_k_competitor_graph(5, share_mode=True)
+        torch.testing.assert_close(
+            m_wo_share.actor_encoder.encode(gs_1)[1][0],
+            m_wo_share.actor_encoder.encode(gs_5)[1][0],
+            atol=1e-6,
+            rtol=1e-6,
+        )
+
+    # 4. 张量行重排（随重排搬运原有特征，不改变物理槽位编码）置换不变性
+    rng_f = torch.Generator().manual_seed(99)
+    f_feat = torch.rand((4, HETERO_FLOW_DIM), generator=rng_f)
+    e_feat = torch.rand((4, HETERO_EDGE_DIM), generator=rng_f)
+    t_feat = torch.rand((5, HETERO_TERMINAL_DIM), generator=rng_f)
+    base_edges = [(0, 1), (0, 2), (1, 3), (2, 4)]
+    base_paths = [(0, [0, 2]), (1, [1]), (2, [2, 3]), (3, [0])]
+    g_orig = _build_synthetic_graph(
+        4, base_edges, base_paths, flow_features=f_feat, edge_features=e_feat, term_features=t_feat
+    )
+    f_perm = [2, 0, 3, 1]
+    e_perm = [3, 1, 0, 2]
+    t_perm = [4, 2, 0, 3, 1]
+    g_perm = _build_synthetic_graph(
+        4,
+        base_edges,
+        base_paths,
+        flow_features=f_feat,
+        edge_features=e_feat,
+        term_features=t_feat,
+        flow_perm=f_perm,
+        edge_perm=e_perm,
+        term_perm=t_perm,
+    )
+    torch.manual_seed(77)
+    m_inv = HeteroFlowActorCritic(16, arch="r3_hetero")
+    with torch.no_grad():
+        hf_o, hp_o, _ = m_inv.actor_encoder.encode(g_orig)
+        hf_p, hp_p, _ = m_inv.actor_encoder.encode(g_perm)
+    torch.testing.assert_close(hf_o[f_perm], hf_p, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(hp_o, hp_p, atol=1e-5, rtol=1e-5)
+
+    # 5. 30 流热点端口高并发稳定性与不连通超图合批一致性
+    g_hot30 = _make_k_competitor_graph(30)
+    mask_hot = torch.tensor([True, True], dtype=torch.bool)
+    with torch.no_grad():
+        hf_hot, hp_hot, _ = m_inv.actor_encoder.encode(g_hot30)
+        assert torch.isfinite(hf_hot).all() and torch.isfinite(hp_hot).all()
+        _, u_hot = m_inv.score_paths(hf_hot[0:1], hp_hot[0:1])
+        sat_hot = float(((1.0 - torch.tanh(u_hot).pow(2)) < 0.01).to(torch.float32).mean())
+        assert sat_hot < 0.05
+
+        samples = [
+            FlowSample(
+                flow_id=0,
+                graph=g_1,
+                flow_index=0,
+                mask=mask_hot,
+                action_index=1,
+                old_log_prob=0.0,
+            ),
+            FlowSample(
+                flow_id=0,
+                graph=g_hot30,
+                flow_index=0,
+                mask=mask_hot,
+                action_index=1,
+                old_log_prob=0.0,
+            ),
+        ]
+        lp_b, ent_b = _batched_actor_logprobs_and_entropy(m_inv, samples, chunk_size=2)
+        lp_r = torch.stack(
+            [
+                m_inv.masked_distribution(s.graph, 0, mask_hot).log_prob(torch.tensor(1))
+                for s in samples
+            ]
+        )
+        ent_r = torch.stack(
+            [m_inv.masked_distribution(s.graph, 0, mask_hot).entropy() for s in samples]
+        )
+        torch.testing.assert_close(lp_b, lp_r, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(ent_b, ent_r, atol=1e-5, rtol=1e-5)
+
+
+def test_phi_r_checkpoint_migration_and_real_checkpoint_equivalence(tmp_path):
+    """验证无对数计数的 R3 phi_r 检查点迁移（含 Actor/Critic 及真实 Gate 2 检查点）保持前向概率严格不变。"""
+    from dataclasses import asdict
+    from leo_routing.learning.graph import HETERO_EDGE_DIM
+
+    # 1. 合成检查点：Actor 与 Critic 的 phi_r 均末尾补零且不影响 R2 模型
+    torch.manual_seed(31)
+    ref = HeteroFlowActorCritic(16, arch="r3_hetero")
+    with torch.no_grad():
+        ref.actor_encoder.phi_r[0].weight[:, -2:].zero_()
+        ref.critic_encoder.phi_r[0].weight[:, -2:].zero_()
+    old_cols = HETERO_EDGE_DIM + 2 * 16
+    old_state = {k: v.clone() for k, v in ref.state_dict().items()}
+    for key in ("actor_encoder.phi_r.0.weight", "critic_encoder.phi_r.0.weight"):
+        old_state[key] = old_state[key][:, :old_cols]
+        assert old_state[key].shape == (16, old_cols)
+
+    ckpt = tmp_path / "r3_no_counts.pt"
+    t_cfg = TrainConfig(
+        rollout_steps=2, updates=1, epochs=1, hidden_dim=16, order_mode="random", arch="r3_hetero"
+    )
+    torch.save({"model_state": old_state, "config": asdict(t_cfg), "allow_rejection": False}, ckpt)
+    loaded = load_policy(ckpt)
+    assert loaded.model.actor_encoder.phi_r[0].weight.shape == (16, old_cols + 2)
+    assert loaded.model.critic_encoder.phi_r[0].weight.shape == (16, old_cols + 2)
+
+    cfg, geom, traf, _ = make_two_flow_contention_scenario(
+        parameters={"mode": "contention", "primary_pat_s": 2.0, "delta_s": 2.0, "hold_q_s": 6.0, "backup_d_s": 5.0}
+    )
+    env = RoutingEnv(cfg, geom, traf)
+    snap = btrdr_candidate_snapshot(env.observe(), processing_s=cfg.relay_processing_s)
+    g = build_hetero_graph(snap, allow_cancel=True, use_lookahead=True)
+    mask = torch.tensor([True, True, True])
+    with torch.no_grad():
+        torch.testing.assert_close(loaded.model.value(g), ref.value(g), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(
+            loaded.model.masked_distribution(g, 0, mask).probs,
+            ref.masked_distribution(g, 0, mask).probs,
+            atol=1e-6,
+            rtol=1e-6,
+        )
+
+    # 2. 真实 5 种子 Gate 2 检查点迁移一致性（对比原始记录的 CSV 概率）
+    real_ckpt = Path("outputs/gate2_multiseed_ln_20261130/hetero_full/seed_7/checkpoint.pt")
+    real_csv = Path("outputs/gate2_multiseed_ln_20261130/multiseed_flip_curve.csv")
+    if real_ckpt.exists() and real_csv.exists():
+        import csv
+
+        expected: dict[float, float] = {}
+        with real_csv.open(encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                if row["branch"] == "hetero_full" and int(row["seed"]) == 7:
+                    expected[float(row["d_s"])] = float(row["p_a_detour_a_first"])
+        real_loaded = load_policy(real_ckpt)
+        for d_val in (1.0, 5.0):
+            c_i, g_i, t_i, _ = make_two_flow_contention_scenario(
+                parameters={
+                    "mode": "contention",
+                    "primary_pat_s": 2.0,
+                    "delta_s": 2.0,
+                    "hold_q_s": 6.0,
+                    "backup_d_s": d_val,
+                    "repeat_interval_s": None,
+                }
+            )
+            e_i = RoutingEnv(c_i, g_i, t_i)
+            s_i = btrdr_candidate_snapshot(e_i.observe(), processing_s=c_i.relay_processing_s)
+            hg_i = build_hetero_graph(s_i, allow_cancel=True, use_lookahead=True)
+            idx_a = hg_i.flow_ids.index(0)
+            m_a = torch.tensor(
+                [e_i.preview_action(s_i, 0, opt) is not None for opt in hg_i.actions[idx_a]],
+                dtype=torch.bool,
+            )
+            with torch.no_grad():
+                probs_a = real_loaded.model.masked_distribution(hg_i, idx_a, m_a).probs
+            from leo_routing.experiment.gate2 import _EDGE_A_BAK
+
+            det_slot = next(
+                i
+                for i, opt in enumerate(hg_i.actions[idx_a])
+                if opt.path and _EDGE_A_BAK in opt.path
+            )
+            assert float(probs_a[det_slot]) == pytest.approx(expected[d_val], abs=1e-5)
+
+
+

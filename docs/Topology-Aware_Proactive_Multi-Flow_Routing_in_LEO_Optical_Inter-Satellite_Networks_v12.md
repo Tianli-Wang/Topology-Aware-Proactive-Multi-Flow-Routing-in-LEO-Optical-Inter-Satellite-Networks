@@ -2,7 +2,7 @@
 
 *Topology-Aware Proactive Multi-Flow Routing in LEO Optical Inter-Satellite Networks*
 
-> **技术实施方案—** 本研究以连续时间事件驱动仿真器为底座，结合含 $J_2$ 摄动的解析星历传播与各向同性视场不确定度（FOU）随机 PAT 模型，在统一物理约束（终端异向互斥、链路并发容量预留与先建后拆并集占用）下推进多流并发演化。每轮事件结算后，先通过 BTRDR 混合 max–sum 状态扩展 A* 为各活跃流生成前 8 条端口绑定候选路径，并由多跳独立条件分布乘积 $F_P(t)=\prod_{e\in\mathcal B_P}F_e(t)$ 精确计算路径就绪概率、期望就绪时长与 P90 分位数；随后将流、候选路径、物理边与终端组织为四层异构图，经“同边共享 $m^{\rm share}$”与跨端点对称聚合的“端口争用 $m^{\rm port}$”双通路消息编码跨流上下文（Hetero-MAPPO）。在线推理阶段，共享参数 Actor 按每轮均匀随机抽取的流顺位逐流在物理可行性掩码内选择新路径、保持或取消，并实时刷新临时资源记录，全部选完后整批核验提交以确保零物理违例；训练阶段由独立编码轮首全网图的集中式 Critic 配合连续物理时间指数折扣回报、连续时间 GAE 与逐流裁剪 PPO 完成优化，并按“最小仿真记账核验 → 两流解析边界与消息消融验收 → 全星座多基线配对对比”分阶段验证。
+> **技术实施方案—** 本研究以连续时间事件驱动仿真器为底座，结合含 $J_2$ 摄动的解析星历传播与各向同性视场不确定度（FOU）随机 PAT 模型，在统一物理约束（终端异向互斥、链路并发容量预留与先建后拆并集占用）下推进多流并发演化。每轮事件结算后，先通过 BTRDR 混合 max–sum 状态扩展 A* 为各活跃流生成前 8 条端口绑定候选路径，并由多跳独立条件分布乘积 $F_P(t)=\prod_{e\in\mathcal B_P}F_e(t)$ 精确计算路径就绪概率、期望就绪时长与 P90 分位数；随后将流、候选路径、物理边与终端组织为四层异构图，经按有效邻居数均值聚合的“同边共享 $m^{\rm share}$”与跨端点对称聚合的“端口争用 $m^{\rm port}$”双通路消息，并配对对数竞争流计数 $\log(1+n^{\rm share})$ 与 $\log(1+n^{\rm port})$、各级层归一化与路径残差读出编码跨流上下文（Hetero-MAPPO）。在线推理阶段，共享参数 Actor 按每轮均匀随机抽取的流顺位，通过含无仿射层归一化的抗饱和加性注意力打分头在物理可行性掩码内逐流选择新路径、保持或取消，并实时刷新临时资源记录，全部选完后整批核验提交以确保零物理违例；训练阶段由独立编码轮首全网图的集中式 Critic 配合连续物理时间指数折扣回报、连续时间 GAE、独立优化器与逐流裁剪 PPO 完成优化，并按“最小仿真记账核验 → 两流解析边界与消息消融验收 → 全星座多基线配对对比”分阶段验证。
 
 ![](data:image/svg+xml;charset=utf-8,%3Csvg%20font-family%3D%22-apple-system-body%2C%20ui-sans-serif%2C%20-apple-system%2C%20system-ui%2C%20%26quot%3BSegoe%20UI%26quot%3B%2C%20Helvetica%2C%20%26quot%3BApple%20Color%20Emoji%26quot%3B%2C%20Arial%2C%20sans-serif%2C%20%26quot%3BSegoe%20UI%20Emoji%26quot%3B%2C%20%26quot%3BSegoe%20UI%20Symbol%26quot%3B%22%20font-weight%3D%22400%22%20data-d-component%3D%22svg%22%20fill%3D%22currentColor%22%20style%3D%22color%3Argb\(13%2C%2013%2C%2013\)%22%20viewBox%3D%220%200%20340%20558%22%20width%3D%22100%25%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Crect%20x%3D%228%22%20y%3D%228%22%20width%3D%22324%22%20height%3D%2276%22%20rx%3D%227%22%20fill%3D%22%2364748b%22%20fill-opacity%3D%22.08%22%20stroke%3D%22%2364748b%22%20stroke-opacity%3D%22.6%22%2F%3E%3Ctext%20x%3D%22170%22%20y%3D%2225%22%20text-anchor%3D%22middle%22%20font-size%3D%2212%22%20font-weight%3D%22bold%22%20fill%3D%22currentColor%22%3E%E5%A4%96%E7%94%9F%E7%89%A9%E7%90%86%E7%8E%AF%E5%A2%83%3C%2Ftext%3E%3Crect%20x%3D%2217%22%20y%3D%2237%22%20width%3D%2296%22%20height%3D%2233%22%20rx%3D%224%22%20fill%3D%22%2364748b%22%20fill-opacity%3D%22.12%22%2F%3E%3Ctext%20x%3D%2265%22%20y%3D%2257%22%20font-size%3D%2210%22%20text-anchor%3D%22middle%22%20fill%3D%22currentColor%22%3EJ%E2%82%82%20%E6%98%9F%E5%8E%86%E4%BC%A0%E6%92%AD%3C%2Ftext%3E%3Crect%20x%3D%22122%22%20y%3D%2237%22%20width%3D%2296%22%20height%3D%2233%22%20rx%3D%224%22%20fill%3D%22%2364748b%22%20fill-opacity%3D%22.12%22%2F%3E%3Ctext%20x%3D%22170%22%20y%3D%2257%22%20font-size%3D%2210%22%20text-anchor%3D%22middle%22%20fill%3D%22currentColor%22%3E%E9%9A%8F%E6%9C%BA%E4%B8%9A%E5%8A%A1%E5%88%B0%E8%BE%BE%3C%2Ftext%3E%3Crect%20x%3D%22227%22%20y%3D%2237%22%20width%3D%2296%22%20height%3D%2233%22%20rx%3D%224%22%20fill%3D%22%2364748b%22%20fill-opacity%3D%22.12%22%2F%3E%3Ctext%20x%3D%22275%22%20y%3D%2257%22%20font-size%3D%2210%22%20text-anchor%3D%22middle%22%20fill%3D%22currentColor%22%3EFOU%E2%80%93PAT%3C%2Ftext%3E%3Cpath%20d%3D%22M170%2084%20V100%22%20stroke%3D%22currentColor%22%20opacity%3D%22.5%22%2F%3E%3Cpath%20d%3D%22M166%2096%20L170%20102%20L174%2096%22%20fill%3D%22none%22%20stroke%3D%22currentColor%22%20opacity%3D%22.5%22%2F%3E%3Crect%20x%3D%2230%22%20y%3D%22103%22%20width%3D%22280%22%20height%3D%2254%22%20rx%3D%226%22%20fill%3D%22%230d9488%22%20fill-opacity%3D%22.1%22%20stroke%3D%22%230d9488%22%2F%3E%3Ctext%20x%3D%22170%22%20y%3D%22124%22%20font-size%3D%2212%22%20font-weight%3D%22bold%22%20text-anchor%3D%22middle%22%20fill%3D%22currentColor%22%3E%E8%BF%9E%E7%BB%AD%E6%97%B6%E9%97%B4%E4%BA%8B%E4%BB%B6%E9%A9%B1%E5%8A%A8%E4%BB%BF%E7%9C%9F%E5%99%A8%3C%2Ftext%3E%3Ctext%20x%3D%22170%22%20y%3D%22143%22%20font-size%3D%2210%22%20text-anchor%3D%22middle%22%20fill%3D%22currentColor%22%3E%E7%BB%88%E7%AB%AF%E4%BA%92%E6%96%A5%20%C2%B7%20%E5%AE%B9%E9%87%8F%E9%A2%84%E7%95%99%20%C2%B7%20MBB%20%C2%B7%20%E7%8A%B6%E6%80%81%E7%BB%93%E7%AE%97%3C%2Ftext%3E%3Cpath%20d%3D%22M170%20157%20V175%20M166%20170%20L170%20176%20L174%20170%22%20stroke%3D%22currentColor%22%20opacity%3D%22.5%22%20fill%3D%22none%22%2F%3E%3Crect%20x%3D%2230%22%20y%3D%22178%22%20width%3D%22280%22%20height%3D%2248%22%20rx%3D%226%22%20fill%3D%22%2364748b%22%20fill-opacity%3D%22.08%22%20stroke%3D%22%2364748b%22%2F%3E%3Ctext%20x%3D%22170%22%20y%3D%22197%22%20text-anchor%3D%22middle%22%20font-weight%3D%22bold%22%20font-size%3D%2212%22%20fill%3D%22currentColor%22%3EBTRDR%20%E7%8A%B6%E6%80%81%E6%89%A9%E5%B1%95%20A*%3C%2Ftext%3E%3Ctext%20x%3D%22170%22%20y%3D%22214%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3ETop-8%20%E7%AB%AF%E5%8F%A3%E7%BB%91%E5%AE%9A%E5%80%99%E9%80%89%E8%B7%AF%E5%BE%84%3C%2Ftext%3E%3Cpath%20d%3D%22M170%20226%20V243%20M166%20238%20L170%20244%20L174%20238%22%20stroke%3D%22currentColor%22%20opacity%3D%22.5%22%20fill%3D%22none%22%2F%3E%3Crect%20x%3D%228%22%20y%3D%22246%22%20width%3D%22324%22%20height%3D%22139%22%20rx%3D%227%22%20fill%3D%22%236366f1%22%20fill-opacity%3D%22.06%22%20stroke%3D%22%23818cf8%22%2F%3E%3Ctext%20x%3D%22170%22%20y%3D%22264%22%20text-anchor%3D%22middle%22%20font-size%3D%2212%22%20font-weight%3D%22bold%22%20fill%3D%22currentColor%22%3EHetero-MAPPO%20%E5%BC%82%E6%9E%84%E5%9B%BE%E7%BC%96%E7%A0%81%3C%2Ftext%3E%3Crect%20x%3D%2217%22%20y%3D%22277%22%20width%3D%2272%22%20height%3D%2228%22%20rx%3D%224%22%20fill%3D%22%23818cf8%22%20fill-opacity%3D%22.18%22%2F%3E%3Ctext%20x%3D%2253%22%20y%3D%22295%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E4%B8%9A%E5%8A%A1%E6%B5%81%3C%2Ftext%3E%3Cpath%20d%3D%22M89%20291%20H95%22%20stroke%3D%22%23818cf8%22%2F%3E%3Crect%20x%3D%2295%22%20y%3D%22277%22%20width%3D%2272%22%20height%3D%2228%22%20rx%3D%224%22%20fill%3D%22%23818cf8%22%20fill-opacity%3D%22.18%22%2F%3E%3Ctext%20x%3D%22131%22%20y%3D%22295%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E5%80%99%E9%80%89%E8%B7%AF%E5%BE%84%3C%2Ftext%3E%3Cpath%20d%3D%22M167%20291%20H173%22%20stroke%3D%22%23818cf8%22%2F%3E%3Crect%20x%3D%22173%22%20y%3D%22277%22%20width%3D%2272%22%20height%3D%2228%22%20rx%3D%224%22%20fill%3D%22%23818cf8%22%20fill-opacity%3D%22.18%22%2F%3E%3Ctext%20x%3D%22209%22%20y%3D%22295%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E7%89%A9%E7%90%86%E8%BE%B9%3C%2Ftext%3E%3Cpath%20d%3D%22M245%20291%20H251%22%20stroke%3D%22%23818cf8%22%2F%3E%3Crect%20x%3D%22251%22%20y%3D%22277%22%20width%3D%2272%22%20height%3D%2228%22%20rx%3D%224%22%20fill%3D%22%23818cf8%22%20fill-opacity%3D%22.18%22%2F%3E%3Ctext%20x%3D%22287%22%20y%3D%22295%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E6%BF%80%E5%85%89%E7%BB%88%E7%AB%AF%3C%2Ftext%3E%3Cpath%20d%3D%22M170%20306%20V317%20H91%20V325%20M170%20317%20H249%20V325%22%20fill%3D%22none%22%20stroke%3D%22%23818cf8%22%2F%3E%3Crect%20x%3D%2220%22%20y%3D%22325%22%20width%3D%22142%22%20height%3D%2247%22%20rx%3D%225%22%20fill%3D%22%2316a34a%22%20fill-opacity%3D%22.1%22%20stroke%3D%22%2316a34a%22%20stroke-opacity%3D%22.7%22%2F%3E%3Ctext%20x%3D%2291%22%20y%3D%22344%22%20text-anchor%3D%22middle%22%20font-size%3D%2211%22%20font-weight%3D%22bold%22%20fill%3D%22%2316a34a%22%3E%E5%90%8C%E8%BE%B9%E5%85%B1%E4%BA%AB%E6%B6%88%E6%81%AF%3C%2Ftext%3E%3Ctext%20x%3D%2291%22%20y%3D%22360%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3EPAT%20%E5%A4%8D%E7%94%A8%E4%B8%8E%E5%AE%B9%E9%87%8F%E9%9C%80%E6%B1%82%3C%2Ftext%3E%3Crect%20x%3D%22178%22%20y%3D%22325%22%20width%3D%22142%22%20height%3D%2247%22%20rx%3D%225%22%20fill%3D%22%23ea580c%22%20fill-opacity%3D%22.1%22%20stroke%3D%22%23ea580c%22%20stroke-opacity%3D%22.7%22%2F%3E%3Ctext%20x%3D%22249%22%20y%3D%22344%22%20text-anchor%3D%22middle%22%20font-size%3D%2211%22%20font-weight%3D%22bold%22%20fill%3D%22%23ea580c%22%3E%E7%AB%AF%E5%8F%A3%E4%BA%89%E7%94%A8%E6%B6%88%E6%81%AF%3C%2Ftext%3E%3Ctext%20x%3D%22249%22%20y%3D%22360%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E5%BC%82%E5%90%91%E4%BA%92%E6%96%A5%E4%B8%8E%E5%A4%87%E8%B7%AF%E4%BB%A3%E4%BB%B7%3C%2Ftext%3E%3Cpath%20d%3D%22M91%20372%20V394%20H249%20V372%20M91%20394%20V409%20M249%20394%20V409%22%20fill%3D%22none%22%20stroke%3D%22currentColor%22%20opacity%3D%22.45%22%2F%3E%3Crect%20x%3D%228%22%20y%3D%22409%22%20width%3D%22157%22%20height%3D%2272%22%20rx%3D%226%22%20stroke%3D%22%230d9488%22%20fill%3D%22%230d9488%22%20fill-opacity%3D%22.08%22%2F%3E%3Ctext%20x%3D%2286%22%20y%3D%22428%22%20text-anchor%3D%22middle%22%20font-size%3D%2212%22%20font-weight%3D%22bold%22%20fill%3D%22currentColor%22%3E%E5%85%B1%E4%BA%AB%20Actor%3C%2Ftext%3E%3Ctext%20x%3D%2286%22%20y%3D%22447%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E9%9A%8F%E6%9C%BA%E6%8E%92%E5%88%97%20%C2%B7%20%E9%80%90%E6%B5%81%E9%80%89%E8%B7%AF%3C%2Ftext%3E%3Ctext%20x%3D%2286%22%20y%3D%22464%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E7%89%A9%E7%90%86%E6%8E%A9%E7%A0%81%20%C2%B7%20%E4%B8%B4%E6%97%B6%E8%B5%84%E6%BA%90%E5%88%B7%E6%96%B0%3C%2Ftext%3E%3Crect%20x%3D%22175%22%20y%3D%22409%22%20width%3D%22157%22%20height%3D%2272%22%20rx%3D%226%22%20stroke%3D%22%23818cf8%22%20fill%3D%22%23818cf8%22%20fill-opacity%3D%22.08%22%2F%3E%3Ctext%20x%3D%22253%22%20y%3D%22428%22%20text-anchor%3D%22middle%22%20font-size%3D%2212%22%20font-weight%3D%22bold%22%20fill%3D%22currentColor%22%3E%E9%9B%86%E4%B8%AD%E5%BC%8F%20Critic%3C%2Ftext%3E%3Ctext%20x%3D%22253%22%20y%3D%22447%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E8%BF%9E%E7%BB%AD%E6%97%B6%E9%97%B4%E6%8A%98%E6%89%A3%E4%B8%8E%20GAE%3C%2Ftext%3E%3Ctext%20x%3D%22253%22%20y%3D%22464%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E5%9B%A2%E9%98%9F%E4%BC%98%E5%8A%BF%20%C2%B7%20PPO%20%E6%9B%B4%E6%96%B0%3C%2Ftext%3E%3Cpath%20d%3D%22M86%20481%20V501%20M82%20496%20L86%20502%20L90%20496%22%20stroke%3D%22currentColor%22%20opacity%3D%22.5%22%20fill%3D%22none%22%2F%3E%3Crect%20x%3D%228%22%20y%3D%22504%22%20width%3D%22157%22%20height%3D%2243%22%20rx%3D%225%22%20fill%3D%22%230d9488%22%20fill-opacity%3D%22.12%22%20stroke%3D%22%230d9488%22%2F%3E%3Ctext%20x%3D%2286%22%20y%3D%22522%22%20text-anchor%3D%22middle%22%20font-size%3D%2211%22%20font-weight%3D%22bold%22%20fill%3D%22currentColor%22%3E%E8%81%94%E5%90%88%E6%A0%B8%E9%AA%8C%E4%B8%8E%E6%95%B4%E6%89%B9%E6%8F%90%E4%BA%A4%3C%2Ftext%3E%3Ctext%20x%3D%2286%22%20y%3D%22537%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E5%B9%B6%E8%A1%8C%20PAT%20%2F%20%E8%B7%AF%E5%BE%84%E5%88%87%E6%8D%A2%3C%2Ftext%3E%3Cpath%20d%3D%22M253%20481%20V525%20H169%20M174%20521%20L168%20525%20L174%20529%22%20stroke%3D%22%23818cf8%22%20stroke-dasharray%3D%224%203%22%20fill%3D%22none%22%2F%3E%3Ctext%20x%3D%22253%22%20y%3D%22516%22%20text-anchor%3D%22middle%22%20font-size%3D%2210%22%20fill%3D%22currentColor%22%3E%E8%AE%AD%E7%BB%83%E5%8F%8D%E9%A6%88%3C%2Ftext%3E%3Cpath%20d%3D%22M8%20525%20H2%20V130%20H27%22%20stroke%3D%22%230d9488%22%20stroke-dasharray%3D%224%203%22%20fill%3D%22none%22%2F%3E%3Cpath%20d%3D%22M23%20126%20L28%20130%20L23%20134%22%20stroke%3D%22%230d9488%22%20fill%3D%22none%22%2F%3E%3C%2Fsvg%3E)
 
@@ -509,11 +509,11 @@ $$
 
 ### C. 多层次实体特征编码
 
-异构图各层级节点的输入物理特征定义如下：
-- **流级特征 $\mathbf x_f$**：包括剩余待传工作比例 $b_f/B_f$、有效传输速率 $v_f$、理想无中断剩余传输时长 $b_f/v_f$、已在网排队/服务时长、当前离散服务状态（等待/在传/中断）以及源宿两端当前的几何可见性特征。
-- **路径特征 $\mathbf x_{fP}$**：记录跳数、传播与处理总时延 $\mathrm{Lat}_f$、各状态链路占比以及瓶颈边剩余容量 $C_e-N_e^{\rm used}$。在允许星历前瞻的设置下，进一步加入路径上未激活跳在可见窗口内全跳成功就绪的联合条件概率 $p_P$，以及直接由联合分布函数 $F_P(t)=\prod_{e\in\mathcal B_P}F_e(t)$ 精确积分和求逆得到的路径级条件期望就绪时长与 P90 分位数（已就绪路径的就绪时长编码为 0）。
-- **链路级特征 $\mathbf x_e$**：包括物理边离散三态、正在进行 PAT 的已消耗时间 $T_e^{\rm elapsed}$ 与启动冻结描述符、当前空间欧氏距离与视线角速度、实际在传流数 $N_e^{\rm srv}$、计入预留的总占用量 $N_e^{\rm used}$、剩余容量及占用比例 $N_e^{\rm used}/C_e$。
-- **终端级特征 $\mathbf x_t$**：包括终端当前占用状态、机械转台对准方位角与俯仰角，以及跟踪角速度等物理状态向量。
+异构图各层级实体及“路径—物理边”关联边的输入物理特征定义如下：
+- **流级特征 $\mathbf x_f$（15 维）**：包括剩余待传工作比例 $b_f/B_f$、标称速率缩放对数、理想无中断剩余传输时长对数、已在网逗留时长对数、当前离散服务状态独热标志（初次等待/在传/中断等待）、是否存在在建目标路径标志、源宿两端当前可用物理边比例；在开启星历前瞻（`use_lookahead=True`）时，进一步包含在服路径与在建目标路径各自的最短剩余几何寿命归一化值，以及在建目标路径在可见窗口内的联合就绪概率、条件期望就绪时长对数与 P90 分位数对数（无对应路径或关闭前瞻时相关前瞻维均置零）。
+- **路径特征 $\mathbf x_{fP}$（14 维）与关联边特征 $\mathbf x_{fP,e}$（4 维）**：$\mathbf x_{fP}$ 记录归一化跳数、归一化总物理距离、传播与逐跳光电光（OEO）中继处理总时延 $\mathrm{Lat}_f$、ACTIVE/PAT/OFF 状态链路占比、瓶颈边最小剩余并发槽位占比 $\min_{e\in P}(C_e-N_e^{\rm used})^+/C_e$、整条路径是否全为 ACTIVE 的即刻可传标志，以及与当前在服路径、在建目标路径是否共享至少一条物理边的重叠标志；在允许星历前瞻的设置下，进一步加入由联合分布函数 $F_P(t)=\prod_{e\in\mathcal B_P}F_e(t)$ 精确积分和求逆得到的路径在可见窗口内全跳就绪联合条件概率 $p_P$、条件期望与 P90 联合就绪时长对数及瓶颈剩余几何寿命归一化值（已全路 ACTIVE 时就绪时长编码为 0，关闭前瞻时前瞻特征置零）。“路径—物理边”关联边特征 $\mathbf x_{fP,e}$ 则记录边 $e$ 在路径 $P$ 中的起止相对位置、单跳权重倒数与首尾端跳标志。
+- **链路级特征 $\mathbf x_e$（14 维）**：包括物理边 OFF/PAT/ACTIVE 离散三态独热标志、正在进行 PAT 的已消耗时间对数 $\log(1+T_e^{\rm elapsed})$、按前瞻窗口归一化的剩余 PAT 时长与启动冻结的一轮扫描捕获成功概率 $p_e^{\rm scan}$、归一化空间欧氏距离与视线相对角速度对数 $\log(1+1000\,\omega_e)$、实际在传槽位占比 $N_e^{\rm srv}/C_e$、计入预留的总占用槽位占比 $N_e^{\rm used}/C_e$、剩余可用槽位占比 $(C_e-N_e^{\rm used})^+/C_e$、归一化未来连续可见寿命（关闭前瞻时置零）、当前几何可用标志以及星地链路（GSL）标志。
+- **终端级特征 $\mathbf x_t$（5 维）**：包括终端是否被非 OFF（PAT 或 ACTIVE）链路占用的互斥标志、所属节点是否为地面站标志、是否为卫星对地星地链路（GSL）专用终端标志，以及终端槽位编号 $k$ 的周期编码 $(\sin(2\pi k/8),\cos(2\pi k/8))$（物理链路的视线相对角速度 $\omega_e$ 已统一编码于上述链路级特征 $\mathbf x_e$ 中）。
 
 ### D. 解耦共享与争用的双向消息传递机制
 
@@ -538,30 +538,32 @@ m^{\rm port}_{f,e}
 \end{aligned} \tag{29}
 $$
 
-其中 $\phi_s$ 与 $\phi_c$ 为两路各自的多层感知机（MLP），$\operatorname{Agg}$ 为**置换不变聚合算子**（如求和、均值或最大值），负责将数量不定且无固定顺序的邻居消息合并为固定维度向量，确保结果不受邻居排列顺序影响：
+其中 $\phi_s$ 与 $\phi_c$ 为两路各自的多层感知机（MLP），$\operatorname{Agg}$ 为**置换不变聚合算子**（在默认实现中采用按有效邻居数归一化的均值聚合：存在共享流或争用邻居时除以有效邻居数以抑制多流叠加造成的幅度膨胀，无邻居或启用对应消融开关时严格置零，从而兼具尺度稳定性与邻居排列不变性）：
 
 - **同边共享通路 $m^{\rm share}_{f,e}$**：聚合所有同样经过边 $e$ 的其他流（$g\in\mathcal F_e, g\ne f$）的需求与该边状态 $\mathbf x_e$，向流 $f$ 反馈同向复用机会与容量拥挤程度；
 - **异向端口争用通路 $m^{\rm port}_{f,e}$**：按“异向边上的竞争流 $g$ $\to$ 共用终端 $t$ 的异向边 $e'$（$e'\ni t, e'\ne e$）$\to$ 边 $e$ 的两端终端 $t\in e$”三层嵌套聚合，向流 $f$ 反馈哪些异向流正在竞争同一终端及其紧迫程度与备路代价。在实现口径上，尽管无向物理边按式(1)的 $i<j$ 规范顺序存储两端点，聚合仍在展开后的统一终端关联表上跨两端点对称执行，确保两条边哪怕将同一争用终端置于不同端点列位也能无漏传递，从而对任意卫星编号重排保持严格不变。
 
-**前向表征更新与信息闭环。** 整个异构图的前向计算严格遵循 **$\mathbf h_f \to \mathbf z_{g,e} \to \text{式(29)双通路消息} \to \mathbf h_{fP}$** 的顺序推进，依次更新流级表征 $\mathbf h_f$、单边需求向量 $\mathbf z_{g,e}$ 与最终候选路径表征 $\mathbf h_{fP}$：
+**前向表征更新与信息闭环。** 整个异构图的前向计算严格遵循 **$\mathbf h_f \to \mathbf z_{g,e} \to \text{式(29)双通路消息} \to \mathbf h_{fP}$** 的顺序推进，依次更新流级表征 $\mathbf h_f$、单边需求向量 $\mathbf z_{g,e}$ 与最终候选路径表征 $\mathbf h_{fP}$（初始路径表征 $\mathbf h^{(0)}_{fP}$ 经 MLP 与层归一化 $\operatorname{LN}$ 生成，各级投影及 $\phi_r$ 输出均配套 $\operatorname{LN}$，最终路径读出采用残差连接以稳定深层表征尺度）：
 
 $$
 \begin{aligned}
-\mathbf h_f&=\phi_f\!\left([\mathbf x_f;\operatorname{Pool}_{P\in\mathcal P_f}\mathbf h^{(0)}_{fP}]\right),\\
-\mathbf z_{g,e}&=\operatorname{Pool}_{P\in\mathcal P_g:\,e\in P}\phi_z([\mathbf h^{(0)}_{gP};\mathbf h_g;\mathbf x_e;\mathbf x_{gP,e}]),\\
-\mathbf h_{fP}&=\phi_p\!\left([\mathbf h^{(0)}_{fP};\mathbf h_f;\operatorname{Pool}_{e\in P}\phi_r([\mathbf x_e;m^{\rm share}_{f,e};m^{\rm port}_{f,e}])]\right),
+\mathbf h_f&=\operatorname{LN}\!\left(\phi_f\!\left([\mathbf x_f;\operatorname{Pool}_{P\in\mathcal P_f}\mathbf h^{(0)}_{fP}]\right)\right),\\
+\mathbf z_{g,e}&=\operatorname{LN}\!\left(\operatorname{Pool}_{P\in\mathcal P_g:\,e\in P}\phi_z([\mathbf h^{(0)}_{gP};\mathbf h_g;\mathbf x_e;\mathbf x_{gP,e}])\right),\\
+\mathbf h_{fP}&=\operatorname{LN}\!\left(\mathbf h^{(0)}_{fP}+\phi_p\!\left([\mathbf h^{(0)}_{fP};\mathbf h_f;\operatorname{Pool}_{e\in P}\operatorname{LN}(\phi_r([\mathbf x_e;m^{\rm share}_{f,e};m^{\rm port}_{f,e};\log(1+n^{\rm share}_{f,e});\log(1+n^{\rm port}_{f,e})]))]\right)\right),
 \end{aligned}\tag{30}
 $$
 
-其中 $\mathcal P_f$ 为流 $f$ 本轮候选路径集合，$\mathbf h^{(0)}_{fP}$ 为候选 $P$ 的初始表征，$\mathbf x_{gP,e}$ 为边 $e$ 在路径 $P$ 中的位置及跳数特征，$[\cdot;\cdot]$ 表示向量拼接，$\phi_f,\phi_z,\phi_p,\phi_r$ 为可学习投影网络；$\operatorname{Pool}$ 与 $\operatorname{Agg}$ 同为置换不变汇聚算子，正文以 $\operatorname{Pool}$ 区分流内集合池化（候选路径或沿途边），以 $\operatorname{Agg}$ 标识跨流消息聚合。式(30)三行分别承担以下功能：
+其中 $\mathcal P_f$ 为流 $f$ 本轮候选路径集合，$\mathbf h^{(0)}_{fP}$ 为候选 $P$ 的初始归一化表征，$\mathbf x_{gP,e}$ 为边 $e$ 在路径 $P$ 中的位置及跳数特征，$[\cdot;\cdot]$ 表示向量拼接，$\phi_f,\phi_z,\phi_p,\phi_r$ 为可学习投影网络；$\operatorname{Pool}$ 与 $\operatorname{Agg}$ 同为置换不变汇聚算子，正文以 $\operatorname{Pool}$ 区分流内集合池化（候选路径或沿途边），以 $\operatorname{Agg}$ 标识跨流消息聚合。式(30)三行分别承担以下功能：
 
-1. **流级表征 $\mathbf h_f$（感知自身退路）**：将业务特征 $\mathbf x_f$ 与全部候选路径初始表征池化拼接，使流节点掌握自身候选池的整体质量与绕行备路代价；
-2. **单边需求向量 $\mathbf z_{g,e}$（去重需求并打包备路上下文）**：对流 $g$ 经过边 $e$ 的全部候选先做池化合并，避免因某流经边 $e$ 的候选条数偏多而虚增需求权重；同时将 $\mathbf h_g$ 注入 $\mathbf z_{g,e}$，使后续经式(29)传出的 $m^{\rm port}_{f,e}$ 不仅告知“谁在竞争端口”，还传递“竞争者是否具备低代价备路”；
-3. **最终路径表征 $\mathbf h_{fP}$（融合沿途协同与争用）**：在由式(29)求得各边双通路消息后，将路径 $P$ 沿途每条边 $e\in P$ 的特征 $\mathbf x_e$ 与两类消息经 $\phi_r$ 投影并池化，再与 $\mathbf h^{(0)}_{fP}$、$\mathbf h_f$ 回融，形成最终路径嵌入并送入式(31)供 Actor 打分决策。
+1. **流级表征 $\mathbf h_f$（感知自身退路）**：将业务特征 $\mathbf x_f$ 与全部候选路径初始表征池化拼接并经 $\operatorname{LN}$ 归一化，使流节点掌握自身候选池的整体质量与绕行备路代价；
+2. **单边需求向量 $\mathbf z_{g,e}$（去重需求并打包备路上下文）**：对流 $g$ 经过边 $e$ 的全部候选先做池化合并并归一化，避免因某流经边 $e$ 的候选条数偏多而虚增需求权重；同时将 $\mathbf h_g$ 注入 $\mathbf z_{g,e}$，使后续经式(29)传出的 $m^{\rm port}_{f,e}$ 不仅告知“谁在竞争端口”，还传递“竞争者是否具备低代价备路”；
+3. **最终路径表征 $\mathbf h_{fP}$（融合均值上下文与对数竞争规模）**：单纯按有效邻居数做均值聚合虽然保证了输出幅值稳定，却无法区分“仅有 $1$ 个竞争对手”与“存在多个同质竞争对手”的拥挤差异；为此，式(30)第三行在 $\phi_r$ 输入端显式拼入两路**对数独立竞争流计数** $\log(1+n^{\rm share}_{f,e})$ 与 $\log(1+n^{\rm port}_{f,e})$：
+   $$n^{\rm share}_{f,e}=\lvert\{g\in\mathcal F_e:g\neq f\}\rvert,\qquad n^{\rm port}_{f,e}=\left\lvert\left\{\,g\in\mathcal F\setminus\{f\}\;\middle|\;\exists\, t\in e,\;\exists\, e'\ni t,\; e'\neq e,\; g\in\mathcal F_{e'}\,\right\}\right\rvert.$$
+   其中 $n^{\rm share}_{f,e}$ 统计共享边 $e$ 的其他独立流数；$n^{\rm port}_{f,e}$ 则跨边 $e$ 两端终端 $t\in e$ 与全部异向边 $e'\neq e$ 按竞争流 $g\neq f$ 严格去重。两项计数均刻画当前快照下候选路径所对应的**潜在候选竞争/共享规模**（区别于物理边特征 $\mathbf x_e$ 中已提交的槽位占用量）；在 $m^{\rm port}_{f,e}$ 均值聚合中，分母仍保持有效 $\phi_c$ 消息条目数，而独立竞争流基数单独按不同业务流计数。对数缩放使其随竞争流数按 $O(\log n)$ 增长，兼顾竞争规模区分与相对平缓的数值增长幅度（并非严格 $O(1)$ 有界或绝对保证不饱和）。当启用对应消息消融开关（`ablate_share` 或 `ablate_port`）时，耦合的对数计数通道随同对应消息向量一并置零，同时保留原始 $\mathbf x_e$、$\mathbf x_t$ 与物理可行性掩码，确保消融归因干净；不含这两列对数计数的 $\phi_r$ 历史模型检查点可通过在 $\phi_r$ 首层权重末尾补零 2 列实现前向数值等价迁移。最后经 $\phi_r$ 与 $\operatorname{LN}$ 提取沿途资源上下文并池化，以残差连接回融至 $\mathbf h^{(0)}_{fP}$，送入式(31)供 Actor 打分决策。
 
-**双通路解耦与 $m^{\rm port}_{f,e}$ 跨层路径图解。** 结合式(29)与式(30)，图 7–图 9 以“业务流—候选路径—物理边—激光终端”四层框线图拆解两条消息为何采用截然不同的拓扑路径：
+**双通路解耦与 $m^{\rm port}_{f,e}$ 跨层路径图解。** 结合式(29)与式(30)，图 7–图 10 以“业务流—候选路径—物理边—激光终端”四层框线图及特征融合框图拆解两条消息为何采用截然不同的拓扑路径以及如何在边级完成汇总：
 - **同边直连 vs. 终端拐弯**：同边共享 $m^{\rm share}_{f,e}$ 直接在当前物理边 $e$ 上汇总同向流 $g_1$ 的需求；而硬件指向互斥发生在激光终端 $t$ 上，因此异向争用 $m^{\rm port}_{f,e}$ 必须沿“边 $e \leftrightarrow$ 共用终端 $t \leftrightarrow$ 异向边 $e' \leftrightarrow$ 竞争流 $g_2$”跨层迂回。其中显式经过终端 $t$ 既引入了端口物理状态 $\mathbf x_t$，又在 $t$ 处通过条件 $e'\neq e$ 将“同边队友”与“异向对手”彻底剥离；继续连向异向边 $e'$ 与竞争流 $g_2$，则使边 $e$ 不仅看见对手边的占用状态 $\mathbf x_{e'}$，还通过 $\mathbf z_{g_2,e'}$ 携带竞争流的全局备路代价 $\mathbf h_{g_2}$。
-- **索引顺序与前向流向的一体两面**：式(29)第二行从外到内的三重聚合 $\operatorname{Agg}_{t\in e}\operatorname{Agg}_{e'\ni t, e'\ne e}\operatorname{Agg}_{g_2\in\mathcal F_{e'}, g_2\ne f}$ 对应站在边 $e$ 上“由近及远寻找端口对手”的索引顺序（图 8）；而实际前向传播时，信息沿相反方向逐层压缩回流（图 9），最终汇总至 $m^{\rm port}_{f,e}$ 并与 $m^{\rm share}_{f,e}$ 一同回融进候选路径表征 $\mathbf h_{fP}$，使流 $f$ 能按路径粒度区分“走某条路会撞车”与“改走绕行路可避让”。
+- **索引顺序与前向流向的一体两面**：式(29)第二行从外到内的三重聚合 $\operatorname{Agg}_{t\in e}\operatorname{Agg}_{e'\ni t, e'\ne e}\operatorname{Agg}_{g_2\in\mathcal F_{e'}, g_2\ne f}$ 对应站在边 $e$ 上“由近及远寻找端口对手”的索引顺序（图 8）；而实际前向传播时，信息沿相反方向逐层压缩回流（图 9），汇总为边 $e$ 的两条均值消息与对应对数竞争流计数后，在 $\phi_r$ 中同原始边特征 $\mathbf x_e$ 拼接融合并输出流相关资源上下文（图 10），最终回融进候选路径表征 $\mathbf h_{fP}$，使流 $f$ 能按路径粒度区分“走某条路会撞车”与“改走绕行路可避让”。
 
 ![双通路解耦总览：同边共享与端口异向争用](figures/dual-pathway-wireframe-overview.png)
 
@@ -575,6 +577,10 @@ $$
 
 **图 9. $m^{\rm port}_{f,e}$ 的前向计算与消息回流方向（由内向外聚合）。** ① 竞争流 $g_2$ 先将自身备路表征 $\mathbf h_{g_2}$ 压入边级需求向量 $\mathbf z_{g_2,e'}$；② 携带异向边状态 $\mathbf x_{e'}$ 经共用终端 $t(\mathbf x_t)$ 完成 $\phi_c$ 编码；③ 汇聚为边 $e$ 上的端口争用消息 $m^{\rm port}_{f,e}$；④ 经式(30)第三行回融为路径表征 $\mathbf h_{fP}$，为共享 Actor 的主动让路或绕行决策提供依据。
 
+![双通路均值消息与对数竞争规模融合结构](figures/dual-pathway-log-count-fusion.svg)
+
+**图 10. 边级双通路均值消息与对数竞争规模融合结构（式(30)中 $\phi_r$ 的输入拼接）。** 站在当前流 $f$ 与候选物理边 $e$ 的视角，同边共享通路提供均值上下文 $m^{\rm share}_{f,e}$ 与独立共享流对数计数 $\log(1+n^{\rm share}_{f,e})$，端口争用通路提供均值上下文 $m^{\rm port}_{f,e}$ 与严格去重的异向竞争流对数计数 $\log(1+n^{\rm port}_{f,e})$，两者与原始边特征 $\mathbf x_e$ 拼接后经资源特征更新网络 $\phi_r$ 与层归一化输出面向当前流的资源上下文特征。
+
 **轮内图刷新与首版重算策略。** 轮内每条流行动后，均按临时资源记录即时刷新受影响终端的指向占用、物理边的剩余容量与占用状态，以及相关候选路径特征，构成当前步异构图 $\mathcal H_{n,k}$；已行动流仅传播其实际选定保留的服务与目标占用，其余备选路径不再计为待选需求，各入口仅接收与自身候选相连的消息。首版实现基于更新后的快照完整重算图与双通路消息，用于训练、推理与回放核验（增量局部重算留作后续优化，并以全图结果作为校验基准），同时按参与流数 $K_n$ 分组记录构图、Actor 前向与单次 PPO 前后向耗时。
 
 ### E. 单流可行动作与掩码采样
@@ -582,17 +588,27 @@ $$
 当按随机排列轮到流 $f=f_{n,k}$ 行动时，共享 Actor 基于当前步异构图 $\mathcal H_{n,k}$ 输出的流表征 $\mathbf h_{f,n,k}$ 与各候选路径表征 $\mathbf h_{fP,n,k}$，通过“**[动作打分 - 物理掩码归一化 - 采样](obsidian://open?vault=PhD&file=Papers%2FTopology-Aware%20Proactive%20Multi-Flow%20Routing%20in%20LEO%20Optical%20Inter-Satellite%20Networks%2Fdocs%2Fsubdocs%2FAction-Masking-and-Scoring)并刷新临时状态**”三步完成单流选路。
 
 **1) 候选路径与控制动作打分。** 流 $f$ 的动作空间由候选池中的端口绑定路径 $P\in\mathcal P_{f,n}$ 以及两类控制动作（保持当前安排 $\mathsf h$、取消已有在建目标 $\mathsf c$）共同构成：
-- **候选路径打分**：采用加性注意力形式联合流状态与候选路径上下文，计算每条候选路径 $P$ 的标量偏好得分：
+- **候选路径打分**：先考察图 11 所示的基础加性注意力打分原型（以默认隐维 $d_h=32$ 为例），其将流表征 $\mathbf h_{f,n,k}$ 与候选路径表征 $\mathbf h_{fP,n,k}$ 分别经线性投影 $\mathbf W_{\rm flow}$、$\mathbf W_{\rm path}$ 相加得到融合向量 $\mathbf u$，再经 $\tanh(\cdot)$ 激活与线性权重 $\mathbf w_a^\top$ 输出标量得分。然而在多流训练中，随着策略置信度上升，未约束的融合向量模长 $|\mathbf u|$ 会持续膨胀并推动大量激活单元进入 $\tanh$ 饱和区（$\tanh'<0.01$），从而截断回传至双通路编码器的梯度、削弱跨流对备路代价 $d$ 的敏感度。为此，实际打分头引入图 12 所示的抗饱和归一化结构：
 
 $$
 z_{n,k}(P)=\mathbf w_a^\top\tanh\!\left(
-\mathbf W_{\rm flow}\mathbf h_{f,n,k}
-+\mathbf W_{\rm path}\mathbf h_{fP,n,k}\right),
+\operatorname{LN}_{\rm no\text{-}affine}\!\left(
+\mathbf W_{\rm flow}\operatorname{LN}(\mathbf h_{f,n,k})
++\mathbf W_{\rm path}\operatorname{LN}(\mathbf h_{fP,n,k})
+\right)\right),
 \tag{31}
 $$
 
-其中 $\mathbf W_{\rm flow}$、$\mathbf W_{\rm path}$ 将流表征与路径表征投影至同一隐空间，$\tanh(\cdot)$ 提供非线性交互，$\mathbf w_a$ 将融合向量映射为标量得分（该结构天然适配不同流候选路径数量 $J_{f,n}$ 变化的情形）。
-- **控制动作打分**：保持 $\mathsf h$ 与取消 $\mathsf c$ 不对应具体新路径，因此分别由作用在流表征 $\mathbf h_{f,n,k}$ 上的两个独立线性/MLP 输出头直接给出标量得分 $z_{n,k}(\mathsf h)$ 与 $z_{n,k}(\mathsf c)$。
+![基础加性注意力候选路径打分结构](figures/actor-additive-scoring-basic.svg)
+
+**图 11. 基础加性注意力候选路径打分结构（以默认隐维 $d_h=32$ 为例）。** 流嵌入与候选路径嵌入分别通过 $\mathbf W_{\rm flow}$ 与 $\mathbf W_{\rm path}$ 投影并逐维相加为 32 维融合向量 $\mathbf u$，再经 $\tanh\to\mathbf w_a^\top$ 映射为路径标量得分；若缺少归一化约束，训练后期 $|\mathbf u|$ 易膨胀引发 $\tanh$ 梯度饱和。
+
+![抗饱和归一化路径打分头结构](figures/actor-scoring-antisoft-layernorm.svg)
+
+**图 12. 抗饱和归一化路径打分头结构（式(31)）。** 在进入 $\mathbf W_{\rm flow}$ 与 $\mathbf W_{\rm path}$ 前分别施加层归一化 $\operatorname{LN}(\cdot)$，并在叠加后施加无仿射缩放参数的 $\operatorname{LN}_{\rm no\text{-}affine}$（代码 `elementwise_affine=False`）锁定 $\tanh$ 输入幅值，再交由末端可学习无偏置线性层 $\mathbf w_a$ 输出路径对数几率（Logit）。
+
+其中 $\operatorname{LN}(\cdot)$ 先对流/路径表征做层归一化，$\mathbf W_{\rm flow}$ 保留偏置项而 $\mathbf W_{\rm path}$ 与 $\mathbf w_a$ 采用无偏置线性映射；相加后施加无仿射缩放参数的标准化 $\operatorname{LN}_{\rm no\text{-}affine}(\mathbf u)$，将进入 $\tanh$ 的激活幅值稳定在非饱和线性区间（$|\mathbf u|\sim O(1)$，避免 $\tanh$ 单元饱和与跨流梯度截断），同时保留末端可学习权重 $\mathbf w_a$ 自由放大动作对数几率差值的表达能力（图 11 与图 12 分别对照改进前后的结构）；该结构天然适配不同流候选路径数量 $J_{f,n}$ 变化的情形。
+- **控制动作打分**：保持 $\mathsf h$ 与取消 $\mathsf c$ 不对应具体新路径，因此分别由作用在归一化流表征 $\operatorname{LN}(\mathbf h_{f,n,k})$ 上的两个独立 MLP 输出头直接给出标量得分 $z_{n,k}(\mathsf h)$ 与 $z_{n,k}(\mathsf c)$。
 
 **2) 物理掩码与 Softmax 采样。** 记 $\mathcal U_{n,k}$ 为在当前临时资源记录下通过全部物理约束（终端异向互斥、几何可见性、MBB 资源并集及链路并发容量上限）的可行动作集合（包含可行候选路径、始终可行的保持 $\mathsf h$，以及仅在存在在建目标时开放的取消 $\mathsf c$）。Actor 仅在可行集合 $\mathcal U_{n,k}$ 内执行 Softmax 归一化得到条件动作概率分布：
 
@@ -691,6 +707,8 @@ L_{\rm critic}(\varphi)=\left\langle\big(V_\varphi^\beta(S_n)-\widehat V_n\big)^
 \tag{38}
 $$
 
+在优化器配置上，训练通过 `split_actor_critic_params` 将参数严格拆分为策略组与价值组，分别为共享 Actor 与集中式 Critic 配置独立的 Adam 优化器与独立梯度裁剪阈值，防止价值拟合阶段的梯度波动干扰策略参数更新。
+
 ### D. 长期平均奖励对照
 
 为在非均匀事件步频下评估连续物理时间折扣目标与经典平均奖励目标的训练差异（见第 VI-D 节连续时间折扣与平均奖励目标对比（Obj-Comp）），本节构建[长期平均奖励对照分支](obsidian://open?vault=PhD&file=Papers%2FTopology-Aware%20Proactive%20Multi-Flow%20Routing%20in%20LEO%20Optical%20Inter-Satellite%20Networks%2Fdocs%2Fsubdocs%2FAverage-Reward-RL) [14]–[16]。在该分支中，策略采样动作序列 $u$ 而环境仅受其译码联合分配 $A=\mathcal D(s,u)$ 影响；在平稳遍历条件下，记决策时刻平稳状态分布为 $d^\pi$，平均决策持时为 $m_\pi=\mathbb E_{d^\pi,\pi}[\overline{\Delta t}(S,\mathcal D(S,u))]>0$。
@@ -753,7 +771,7 @@ OD 构成迁移对照采用相同的到达时刻与会话大小抽样，仅按�
 2. **星历前瞻规则型主动切换（Lookahead-MBB）**：按到达顺序逐流核验终端与链路容量，利用星历计算各候选在窗口内的就绪概率并按成功条件下的平均就绪时间排序；对在服流，当旧路剩余可见时间低于所选备路平均就绪时间加安全余量时发起先建后拆，首次接入或中断恢复时直接选可行路径，排除窗口内无法就绪的候选（用作单流前瞻工程对照）。
 3. **动态光星间链路路由（BTRDR [3]，同池 Top-1）**：默认按到达顺序处理，从按 $C_n^{\rm BTRDR}$ 排序的同一候选池中取首条通过当前掩码的路径；综合性能对比另将其置于与 Hetero-MAPPO 相同的均匀随机排列协议及配对排列种子下运行（记为 **随机顺位动态光星间链路路由（BTRDR-Rand）**），用于剥离“随机排列顺序”影响，单纯衡量团队学习选路相对 BTRDR 单流排序的净收益。
 4. **受约束最紧者优先（MCF-Greedy）**：每步动态统计尚未处理各流的可行新路径数，优先处理具有可行路径且可选数最少的流（相同时按到达顺序）；结合当前会话、星历与可观测 PAT 在短物理窗口内估计各可行路径及保持动作的边际综合成本，选择最低成本动作并更新临时记录，无可行新路径的流保持现状（用作非学习多流协同对照）。
-5. **无关系注意力 MAPPO（Attn-MAPPO）**：与 Hetero-MAPPO 共用候选池、局部观测范围、均匀随机排列、动作掩码及连续时间团队训练目标，但将异构双通路消息替换为无关系类型的注意力汇聚，用于检验显式区分同边共享与异向争用的结构收益。
+5. **无关系注意力 MAPPO（Attn-MAPPO）**：与 Hetero-MAPPO 共用候选池、局部观测范围、均匀随机排列、动作掩码、各级层归一化、路径残差读出、抗饱和打分头及连续时间团队训练目标，但将带独立对数竞争计数的异构双通路消息替换为无关系类型的注意力汇聚，用于单纯检验显式区分同边共享与异向争用以及对数竞争规模的结构收益。
 6. **双通路异构图 GNN–MAPPO（Hetero-MAPPO，本文方法）**：按第 IV 节双通路机制分别编码同边共享消息 $m^{\rm share}$ 与异向终端争用消息 $m^{\rm port}$ 的流级协同策略。
 
 ### C. 核心评估指标体系
@@ -784,7 +802,7 @@ OD 构成迁移对照采用相同的到达时刻与会话大小抽样，仅按�
 | **业务分布外泛化测试（OOD-Gen）** | **检验策略适用范围与迁移能力** | 冻结策略参数后，分别开展同分布新轨迹、固定 OD 比例改变到达率 $\lambda$、固定 $\lambda$ 改变 OD 比例 $p_{sd}$ 三组测试，以配对成本和实际并发检验策略适用边界。 |
 | **并发容量与负载相图分析（Cap-Phase）** | **定位终端与容量瓶颈相变边界** | 扫描链路并发容量 $C_{\max}\in\{2,4,8\}$ 与业务负载强度，定位网络性能瓶颈由“终端指向互斥支配”向“链路容量饱和支配”迁移的临界物理相变边界。 |
 | **执行协议与顺位敏感性对比（Proto-Order）** | **比较决策架构与顺序协议收益** | 对齐候选生成、物理约束、业务轨迹与训练预算，对比 **双通路异构图 GNN–MAPPO（Hetero-MAPPO）**（主方法，均匀随机排列）、**固定到达顺序（Seq-Arrival）**、**同快照并行提案与贪心仲裁（Parallel-Arb）** 与 **集中式联合选路（Cent-Joint）**；报告顺位分布、分顺位等待、违例数、成本率与整轮耗时，并单独对照逐流裁剪与 **整轮联合概率比裁剪（Joint-Clip）**。 |
-| **双通路消息消融与决策翻转实验（Msg-Abl）** | **归因复用共享与端口争用消息** | 分别训练 **去除同边共享消息（w/o $m^{\rm share}$）** 与 **去除异向争用消息（w/o $m^{\rm port}$）** 的消融分支；取 $\delta=2\text{ s}$、$q=6\text{ s}$ 并扫描 $d\in\{0.5,1,2,3,5,8\}\text{ s}$，绘制 A 绕行概率曲线以检验 $d=2\text{ s}$ 附近的翻转；在保持同初态与候选可行条件下，分别统计固定 A 先选（主动绕行）与固定 B 先选（掩码迫使绕行）的比例，并设同边共享配对场景检验复用概率。 |
+| **双通路消息消融与决策翻转实验（Msg-Abl）** | **归因复用共享与端口争用消息** | 分别训练 **去除同边共享消息（w/o $m^{\rm share}$）** 与 **去除异向争用消息（w/o $m^{\rm port}$）** 的消融分支；取 $\delta=2\text{ s}$、$q=6\text{ s}$ 并扫描 $d\in\{0.5,1,2,3,5,8\}\text{ s}$，在多种子（如 5 组随机种子）下绘制 A 绕行概率曲线以检验 $d=2\text{ s}$ 附近的翻转成功率，并全程记录打分头 $\tanh$ 前平均幅值 $|\mathbf u|$、饱和单元比例（$\tanh'<0.01$）与 A 先手 $d$ 敏感度 $D$；在保持同初态与候选可行条件下，分别统计固定 A 先选（主动绕行）与固定 B 先选（掩码迫使绕行）的比例；此外，因纯 `contention` 初始态不存在共用物理边（$m^{\rm share}\equiv\mathbf 0$），`w/o m^share` 的因果归因以同边共享（`share`）配对场景为直接判据。 |
 | **星历前瞻消融实验（LA-Abl）** | **量化星历前瞻的主动防中断收益** | 对比赋予未来可见窗口前瞻特征的完整模型与 **屏蔽星历前瞻（w/o Lookahead）** 分支，统计其在在服链路失效前提前发起建链的比例与及时就绪率。 |
 | **连续时间折扣与平均奖励目标对比（Obj-Comp）** | **检验连续物理时间优化稳定性** | 对比连续物理时间折扣目标 $G_\beta(\pi;\nu)$ 与经典平均奖励差分价值目标 $V_R^\pi(s)$（**Avg-Reward**）在非均匀事件步频下的训练稳定性与收敛质量。 |
 | **异构拓扑与参数失配鲁棒性测试（Rob-Test）** | **评估硬件异构与模型偏差适应性** | 评估策略在主干/边缘异构容量分布、单地面终端向多地面终端扩展，以及 PAT 机械转台参数存在估计偏差时的泛化鲁棒性。 |
@@ -944,6 +962,7 @@ OD 构成迁移对照采用相同的到达时刻与会话大小抽样，仅按�
 | $\mathbf x_e, \mathbf x_t$ | 物理边实体特征向量、激光终端硬件状态特征向量 | $\mathbb R^{d_e},\ \mathbb R^{d_t}$ |
 | $m^{\rm share}_{f,e}$ | 物理边 $e$ 沿同向复用通路传递给流 $f$ 的正向共享聚合消息向量（式(29)） | 隐空间向量 |
 | $m^{\rm port}_{f,e}$ | 物理边 $e$ 两端激光终端沿异向关联传递给流 $f$ 的负向竞争聚合消息向量（式(29)） | 隐空间向量 |
+| $n^{\rm share}_{f,e}, n^{\rm port}_{f,e}$ | 边 $e$ 上除流 $f$ 外的独立同边共享流数，以及跨边 $e$ 两端终端与异向边按流严格去重后的独立异向竞争流数（以 $\log(1+\cdot)$ 注入式(30)的 $\phi_r$） | 非负整数 |
 | $\mathbf z_{g,e}$ | 流 $g$ 经过物理边 $e$ 的候选路径需求池化嵌入向量（消除候选路数不对称） | 隐空间向量 |
 | $\mathbf h_f, \mathbf h_{fP}$ | 流 $f$ 吸收自身备路后的流级高阶表征、候选路径吸收共享/竞争消息后的最终表征（式(30)） | 隐空间向量 |
 | $z_{n,k}(v)$ | 第 $k$ 步给本流候选动作 $v$ 的标量分数（式(31)、(32)） | $\mathbb R$ |
@@ -1004,6 +1023,10 @@ OD 构成迁移对照采用相同的到达时刻与会话大小抽样，仅按�
 >
 > **2026-11-30 术语与实验命名规范化修订：**
 > - 清除正文与开发检查表中的跳号及开发期代号（`B1/B4/B7/B10`、`R2/R3`、`E0–E7`、`v9-Parallel/v10-Centralized`），统一采用“中文名（英文缩写）”格式表述各对比方法与实验模块（如 `双通路异构图 GNN–MAPPO（Hetero-MAPPO）`、`两流解析边界核验（TF-Verify）`、`随机业务综合性能对比（Main-Perf）` 等）；历史 `<details>` 版本记录保持原貌以便追溯。
+>
+> **2026-12-01 双通路对数计数、抗饱和打分与配图同步修订：**
+> - **新增三张结构配图并规范图序**：将新引入的边级融合图与两张 Actor 打分头结构图提取清理至 `docs/figures/`，依次编为 **图 10**（`dual-pathway-log-count-fusion.svg`）、**图 11**（`actor-additive-scoring-basic.svg`）与 **图 12**（`actor-scoring-antisoft-layernorm.svg`），并在第 IV-D/E 节正文中补齐对照阐释与交叉引用。
+> - **异构图特征与编码器代码对齐**：按 `graph.py` 与 `hetero_model.py` 更新第 IV-C 节实体特征说明（15 维流特征 $\mathbf x_f$、14 维路径特征 $\mathbf x_{fP}$、4 维关联边特征 $\mathbf x_{fP,e}$、14 维物理边特征 $\mathbf x_e$ 与 5 维终端特征 $\mathbf x_t$，明确角速度 $\omega_e$ 归属于 $\mathbf x_e$）；同步修订式(30)以纳入均值聚合后的对数独立竞争流计数 $\log(1+n^{\rm share}_{f,e})$、$\log(1+n^{\rm port}_{f,e})$、各级 $\operatorname{LN}$ 与路径残差读出，并在第 V-C 节补充 Actor/Critic 独立优化器与梯度裁剪口径、更新附录表 VIII 符号及检查表中已清理 `legacy_homo` 与历史检查点迁移的说明。
 >
 > #### v11 的更新（2026-11-24）
 >
@@ -1114,14 +1137,14 @@ OD 构成迁移对照采用相同的到达时刻与会话大小抽样，仅按�
 
 ## 开发与实验检查表
 
-> [!info] 当前进度（2026-11-30，基线提交 `5d46aa8`，单元测试 `174 passed`）
-> Phase 0 与 Phase 1（Gate 1）已完成；Phase 2（Gate 2）核心代码、机制边界与回归单测已收尾，待正式开展 Gate 2 扫描训练与验收实验。
+> [!info] 当前进度（2026-12-01，单元测试 `166 passed`）
+> Phase 0、Phase 1（Gate 1）与 Phase 2（Gate 2）核心机制、抗饱和改进、对数竞争规模计数及多种子验证已完成（详见 `outputs/gate2_multiseed_cnt_20261201/multiseed_report.json`），下一步推进 Phase 3（Gate 3）1,584 星全星座接入与主线对照实验。
 
 本计划以当前大纲、单一 BTRDR 候选生成器和五个核心基线加双通路异构图 GNN–MAPPO（Hetero-MAPPO）的实验配置为准。各阶段按验收节点（Gate）推进。
 
 ### Phase 0 文档同步与接口冻结
 
-- [x] 核对第 VI-B 节。主实验采用 **最短时延路由（CSPF）**、**星历前瞻规则型主动切换（Lookahead-MBB）**、**动态光星间链路路由（BTRDR）**、**受约束最紧者优先（MCF-Greedy）**、**无关系注意力 MAPPO（Attn-MAPPO）**（代码 `arch="r2_attention"`）和 **双通路异构图 GNN–MAPPO（Hetero-MAPPO）**（代码 `arch="r3_hetero"`）；历史同构图原型（`legacy_homo`）仅保留向后兼容。执行协议对照采用 **Hetero-MAPPO**、**固定到达顺序（Seq-Arrival）**（`order_mode="arrival"`）、**同快照并行提案与贪心仲裁（Parallel-Arb）** 与 **集中式联合选路（Cent-Joint）**。
+- [x] 核对第 VI-B 节。主实验采用 **最短时延路由（CSPF）**、**星历前瞻规则型主动切换（Lookahead-MBB）**、**动态光星间链路路由（BTRDR）**、**受约束最紧者优先（MCF-Greedy）**、**无关系注意力 MAPPO（Attn-MAPPO）**（代码 `arch="r2_attention"`）和 **双通路异构图 GNN–MAPPO（Hetero-MAPPO）**（代码 `arch="r3_hetero"`）；历史同构图原型（`legacy_homo`）及废弃包装已清理移除，学习模块全面统一至 v12 异构图架构。执行协议对照采用 **Hetero-MAPPO**、**固定到达顺序（Seq-Arrival）**（`order_mode="arrival"`）、**同快照并行提案与贪心仲裁（Parallel-Arb）** 与 **集中式联合选路（Cent-Joint）**。
 - [x] 定义核心数据结构与全局配置，覆盖卫星和地面站终端状态、物理边三态（OFF、PAT、ACTIVE）、活跃流及临时资源记录（Ledger）。统一随机流接口，分别管理业务到达、PAT 采样和排列抽样。
 
 ### Phase 1 最小事件驱动仿真器与单元测试（Gate 1）
@@ -1141,15 +1164,15 @@ OD 构成迁移对照采用相同的到达时刻与会话大小抽样，仅按�
 ### Phase 2 BTRDR 生成器、GNN–MAPPO 与机制验收（Gate 2）
 
 - [x] 实现单一 BTRDR 候选路径生成器，按式(11)用状态扩展 A* 搜索得分最低的前八条绑定物理路径，沿用式(11)的评分项（已支持星历前瞻消融实验（LA-Abl）关闭前瞻时的候选前瞻隔离 `use_lookahead=False`）。
-- [ ] 记录每轮逐流的不同卫星节点序列数、仅保持或取消可用的比例，以及两流解析边界核验（TF-Verify）与双通路消息消融与决策翻转实验（Msg-Abl）所需的首选与备路是否入池（已记录 `only_keep` 与掩码比例并验证两流首选/备路入池，待补不同卫星节点序列数日志）。
+- [x] 记录每轮逐流的不同卫星节点序列数、仅保持或取消可用的比例，以及两流解析边界核验（TF-Verify）与双通路消息消融与决策翻转实验（Msg-Abl）所需的首选与备路是否入池（已实现 `mean_candidates_per_flow`、`mean_distinct_node_sequences`、`only_keep_or_cancel_ratio`、`mean_candidate_gen_ms` 及 `actor_tanh_mean_abs_u` / `actor_tanh_sat_ratio` / `a_first_d_sensitivity` 全流程日志）。
 - [x] 实现 **双通路异构图 GNN–MAPPO（Hetero-MAPPO）**（代码 `arch="r3_hetero"`）。
-    - [x] 构建异构图 $\mathcal H_{n,k}$。首版完整重算图和双通路消息 $m^{\rm share}$、$m^{\rm port}$（式(29)–(30)），验证跨端点列位的端口争用传播与卫星编号置换不变性（已补齐 15 维流特征含在服/在建路径状态，并兼容旧 10 维检查点加载）。
+    - [x] 构建异构图 $\mathcal H_{n,k}$。首版完整重算图和双通路消息 $m^{\rm share}$、$m^{\rm port}$（式(29)–(30)），采用按有效邻居数归一化聚合、独立竞争流对数计数特征 $\log(1+n^{\rm share}_{f,e})$、$\log(1+n^{\rm port}_{f,e})$（$n^{\rm port}$ 跨边跨端按流严格去重）、各级 LayerNorm 与路径残差 $\operatorname{LN}(\mathbf h^{(0)}_{fP}+\phi_p(\cdot))$，验证跨端点列位的端口争用传播与卫星编号置换不变性（已补齐 15 维流特征含在服/在建路径状态，并兼容旧 10 维流特征及无对数计数 $\phi_r$ 历史检查点无损迁移）。
     - [x] 验证多跳异构 FOU-PAT 路径级特征（$p_P$、条件期望与 P90 就绪时长）同联合 CDF $F_P(t)=\prod_e F_e(t)$ 及蒙特卡洛抽样的一致性。
-    - [x] 实现共享 Actor 的打分与掩码采样（式(31)–(32)），以及每轮均匀随机排列 $\sigma_n$。
-    - [x] 实现集中式 Critic，独立编码轮首全网图 $\mathcal H_{n,0}$，分别对流节点和边节点做均值池化，再拼接全局统计量。
-    - [x] 实现连续物理时间折扣回报、GAE 与逐流 PPO 更新（式(33)–(38)）。
-- [ ] 运行 **两流解析边界核验（TF-Verify）** 与 **双通路消息消融与决策翻转实验（Msg-Abl）**。确认两流稳态夹具支持无限视野长程训练、$-\delta+\min(q,d)$ 精确等待差校验与主动切换（`handover_contention`）验证；取 $\delta=2\ \mathrm{s}$、$q=6\ \mathrm{s}$，扫描 $d\in\{0.5,1,2,3,5,8\}\,\mathrm{s}$，分别训练 **去除同边共享消息**（w/o $m^{\rm share}$，`ablate_share=True`）与 **去除异向争用消息**（w/o $m^{\rm port}$，`ablate_port=True`）（两流夹具、无限视野稳态、$-\delta+\min(q,d)$ 校验与 `handover_contention` 往返恢复均已通过单测，待正式运行扫描训练）。
-- [ ] **Gate 2 验收**：检验 Hetero-MAPPO 的绕行概率是否在 $d=2\ \mathrm{s}$ 附近翻转，以及 w/o $m^{\rm port}$ 分支翻转是否消失。检查候选覆盖，若严重同质化，在此阶段评估去重或多样性惩罚，并统一应用于同池对照。
+    - [x] 实现共享 Actor 的抗饱和打分与掩码采样（式(31)–(32)），在 $\tanh$ 前施加 $\operatorname{LN}_{\rm no\text{-}affine}$ 防止打分饱和，并配套每轮均匀随机排列 $\sigma_n$。
+    - [x] 实现集中式 Critic，独立编码轮首全网图 $\mathcal H_{n,0}$，分别对流节点和边节点做均值池化，再拼接全局统计量（Actor/Critic 采用独立 Adam 优化器与独立梯度裁剪）。
+    - [x] 实现连续物理时间折扣回报、GAE 与逐流 PPO 更新（式(33)–(38)），统一训练与评估的 $1\ \mathrm{s}$ 决策时钟。
+- [x] 运行 **两流解析边界核验（TF-Verify）** 与 **双通路消息消融与决策翻转实验（Msg-Abl）**。确认两流稳态夹具支持无限视野长程训练、$-\delta+\min(q,d)$ 精确等待差校验、`share` 单边共享仅启动一次 PAT 占两槽位与 `handover_contention` 主动切换校验（`tf_verify_passed = true`、最大解析误差为 0、违例数为 0）；取 $\delta=2\ \mathrm{s}$、$q=6\ \mathrm{s}$ 并扫描 $d\in\{0.5,1,2,3,5,8\}\,\mathrm{s}$，完成 5 组随机种子（`7, 17, 42, 73, 101`）下 **Hetero-MAPPO** 与 **去除异向争用消息（w/o $m^{\rm port}$）**（`ablate_port=True`）并发验证。
+- [x] **Gate 2 验收**：抗饱和与对数计数改造后全部 10 次两流回归运行末轮饱和比例均保持 `sat_ratio = 0.00`（平均 $|\mathbf u|=0.86\text{--}0.88$，零物理违例与零截尾）。`Hetero-MAPPO` 在 **4/5** 种子（`7, 17, 73, 101`）严格通过 Gate 2 硬阈值，且全部 5 个种子均学出跨 $d=2\ \mathrm{s}$ 的强单调翻转（跨 $d$ 极差 `0.8291–0.9767`、平均敏感度 $D=6.93$，$d=0.5\ \mathrm{s}$ 时 $P(\text{A绕行})\le 0.0236$、$d\ge 5\ \mathrm{s}$ 时达 `0.8332–0.9938`；唯一未达严格线的种子 `42` 在 $d=1.0\ \mathrm{s}$ 为 `0.3046` 且贪心动作已选首选）；`w/o m^port` 在 5/5 种子上跨 $d$ 极差均严格为 `0.0000`、$D=0.00$，因果归因通过（详见 `outputs/gate2_multiseed_cnt_20261201/multiseed_report.json`）。另在受控多流（$k=1$ vs $k=9$ 同质竞争流）实验中，启用计数模型将目标流让路概率从 `0.0436` 提升至 `0.9955`（平均等待 `1.5377 s`），而计数置零退化为恒定 `0.9990`（`2.0032 s`）；30/50 流热点单图计数耗时 `0.49–0.57 ms`、32 图合批（`992` 流）CPU 计数 `2.59 ms`、CUDA 峰值显存 `157.80 MB`。
 
 ### Phase 3 全星座接入与主线对照实验（Gate 3）
 

@@ -23,7 +23,7 @@ import torch
 from leo_routing.core.candidates import btrdr_candidate_snapshot, path_node_sequence
 from leo_routing.core.models import ActionKind
 from leo_routing.core.progress import make_progress
-from .graph import HETERO_FLOW_DIM, build_hetero_graph
+from .graph import HETERO_EDGE_DIM, HETERO_FLOW_DIM, build_hetero_graph
 from .hetero_model import build_actor_critic
 from .rollout import Rollout, continuous_time_gae
 
@@ -606,26 +606,41 @@ class LoadedPolicy:
 
 
 def _migrate_legacy_hetero_state(
-    state_dict: dict[str, torch.Tensor], hidden_dim: int
+    state_dict: dict[str, torch.Tensor],
+    hidden_dim: int,
+    *,
+    arch: str = "r3_hetero",
 ) -> dict[str, torch.Tensor]:
-    """将旧版 10 维流特征异构检查点（R3/R2）的首层权重无损迁移至当前流特征维度。
+    """将旧版异构检查点首层权重无损迁移至当前特征维度。
 
-    旧版 phi_f 输入拼接为 [x_flow(10), pooled_paths(H)]；新版为 [x_flow(15), pooled_paths(H)]。
-    迁移时保留前 10 列、在中间 [10:15] 补零，并将旧路径池化列顺移至 [15:]，保持前向数值严格等价。
+    1. 旧版 10 维流特征检查点（R3/R2）：phi_f 输入拼接为 [x_flow(10), pooled_paths(H)]；
+       新版为 [x_flow(15), pooled_paths(H)]，中间 [10:15] 补零，保持前向数值严格等价。
+    2. 未含对数计数列的 R3 检查点（已具 LayerNorm/残差/均值聚合）：仅在 phi_r 首层末尾
+       补零 2 列（对应 log1p(n_share) 与 log1p(n_port)），保持双通路前向输出与分布完全不变。
     """
-    if HETERO_FLOW_DIM == LEGACY_HETERO_FLOW_DIM:
-        return state_dict
     migrated = dict(state_dict)
-    legacy_cols = LEGACY_HETERO_FLOW_DIM + hidden_dim
-    target_cols = HETERO_FLOW_DIM + hidden_dim
-    for key in ("actor_encoder.phi_f.0.weight", "critic_encoder.phi_f.0.weight"):
-        weight = migrated.get(key)
-        if weight is None or weight.shape != (hidden_dim, legacy_cols):
-            continue
-        padded = weight.new_zeros((hidden_dim, target_cols))
-        padded[:, :LEGACY_HETERO_FLOW_DIM] = weight[:, :LEGACY_HETERO_FLOW_DIM]
-        padded[:, HETERO_FLOW_DIM:] = weight[:, LEGACY_HETERO_FLOW_DIM:]
-        migrated[key] = padded
+    if HETERO_FLOW_DIM != LEGACY_HETERO_FLOW_DIM:
+        legacy_cols = LEGACY_HETERO_FLOW_DIM + hidden_dim
+        target_cols = HETERO_FLOW_DIM + hidden_dim
+        for key in ("actor_encoder.phi_f.0.weight", "critic_encoder.phi_f.0.weight"):
+            weight = migrated.get(key)
+            if weight is None or weight.shape != (hidden_dim, legacy_cols):
+                continue
+            padded = weight.new_zeros((hidden_dim, target_cols))
+            padded[:, :LEGACY_HETERO_FLOW_DIM] = weight[:, :LEGACY_HETERO_FLOW_DIM]
+            padded[:, HETERO_FLOW_DIM:] = weight[:, LEGACY_HETERO_FLOW_DIM:]
+            migrated[key] = padded
+
+    if arch == "r3_hetero":
+        legacy_phi_r_cols = HETERO_EDGE_DIM + 2 * hidden_dim
+        target_phi_r_cols = legacy_phi_r_cols + 2
+        for key in ("actor_encoder.phi_r.0.weight", "critic_encoder.phi_r.0.weight"):
+            weight = migrated.get(key)
+            if weight is None or weight.shape != (hidden_dim, legacy_phi_r_cols):
+                continue
+            padded_r = weight.new_zeros((hidden_dim, target_phi_r_cols))
+            padded_r[:, :legacy_phi_r_cols] = weight
+            migrated[key] = padded_r
     return migrated
 
 
@@ -637,11 +652,13 @@ def load_policy(
     *,
     device: str = "cpu",
 ) -> LoadedPolicy:
-    """读取 v12 异构图检查点（兼容旧 10 维流特征检查点迁移）。"""
+    """读取 v12 异构图检查点（兼容旧 10 维流特征及无对数计数 phi_r 检查点迁移）。"""
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     raw_cfg = {k: v for k, v in saved["config"].items() if k != "message_steps"}
     config = TrainConfig(**raw_cfg)
-    state_dict = _migrate_legacy_hetero_state(saved["model_state"], config.hidden_dim)
+    state_dict = _migrate_legacy_hetero_state(
+        saved["model_state"], config.hidden_dim, arch=config.arch
+    )
     target_device = _resolve_device(device)
     model = build_actor_critic(
         arch=config.arch,
