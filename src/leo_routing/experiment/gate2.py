@@ -502,6 +502,9 @@ def _prepare_actor_chunks(
     return chunks
 
 
+_BATCHED_ARCHES: tuple[str, ...] = ("r3_hetero", "r2_attention")
+
+
 def _batched_critic_values(
     model: HeteroFlowActorCritic,
     graphs: list[HeteroGraphInput],
@@ -509,8 +512,8 @@ def _batched_critic_values(
     *,
     prepared_chunks: list | None = None,
 ) -> torch.Tensor:
-    """按固定分块大小（控制容斥表内存）合批计算 Critic 状态价值，与逐图调用严格等价。"""
-    if model.arch != "r3_hetero":
+    """按固定分块大小（控制容斥表/注意力内存）合批计算 Critic 状态价值，与逐图调用严格等价。"""
+    if model.arch not in _BATCHED_ARCHES:
         return torch.stack([model.value(g) for g in graphs])
     device = model.critic_head[0].weight.device
     chunks = (
@@ -540,7 +543,7 @@ def _batched_actor_logprobs_and_entropy(
     if not flat_samples:
         empty = torch.zeros((0,), dtype=torch.float32, device=device)
         return empty, empty
-    if model.arch != "r3_hetero":
+    if model.arch not in _BATCHED_ARCHES:
         lps, ents = [], []
         for s in flat_samples:
             dist = model.masked_distribution(s.graph, s.flow_index, s.mask)
@@ -687,7 +690,11 @@ def _ppo_update_multi_env(
         if prefix_ids:
             prefix_events = [event_ids[i] for i in prefix_ids]
             prefix_targets = targets[prefix_events]
-            prefix_chunks = _prepare_critic_chunks(prefix_graphs, device) if model.arch == "r3_hetero" else None
+            prefix_chunks = (
+                _prepare_critic_chunks(prefix_graphs, device)
+                if model.arch in _BATCHED_ARCHES
+                else None
+            )
             with torch.no_grad():
                 old_prefix_values = _batched_critic_values(model, prefix_graphs, prepared_chunks=prefix_chunks)
             # 用旧轮首价值减去旧行动前价值来修正优势，固定采样时的基线与归一化尺度。
@@ -702,11 +709,13 @@ def _ppo_update_multi_env(
             flow_advantages[prefix_ids] += (old_values_all[prefix_events] - old_prefix_values) / scales[prefix_events]
 
     critic_chunks = (
-        _prepare_critic_chunks(env_graphs, device) if model.arch == "r3_hetero" else None
+        _prepare_critic_chunks(env_graphs, device)
+        if model.arch in _BATCHED_ARCHES
+        else None
     )
     actor_chunks = (
         _prepare_actor_chunks(flat_samples, device)
-        if (model.arch == "r3_hetero" and flat_samples)
+        if (model.arch in _BATCHED_ARCHES and flat_samples)
         else None
     )
 
@@ -884,6 +893,7 @@ def train_multi_d_branch(
     branch_name: str,
     *,
     mode: str = "contention",
+    arch: str = "r3_hetero",
     ablate_share: bool = False,
     ablate_port: bool = False,
     d_values: tuple[float, ...] = DEFAULT_D_VALUES,
@@ -949,7 +959,7 @@ def train_multi_d_branch(
         order_seed=order_seed,
         discount_rate=discount_rate,
         btrdr_candidates=True,
-        arch="r3_hetero",
+        arch=arch,
         ablate_share=ablate_share,
         ablate_port=ablate_port,
         use_lookahead=True,
@@ -986,14 +996,14 @@ def train_multi_d_branch(
 
     cpu_model = HeteroFlowActorCritic(
         hidden_dim=hidden_dim,
-        arch="r3_hetero",
+        arch=arch,
         ablate_share=ablate_share,
         ablate_port=ablate_port,
     )
     if resolved_dev.type == "cuda":
         train_model = HeteroFlowActorCritic(
             hidden_dim=hidden_dim,
-            arch="r3_hetero",
+            arch=arch,
             ablate_share=ablate_share,
             ablate_port=ablate_port,
         ).to(resolved_dev)
@@ -1086,6 +1096,7 @@ def train_multi_d_branch(
     summary = {
         "branch": branch_name,
         "mode": mode,
+        "arch": arch,
         "ablate_share": ablate_share,
         "ablate_port": ablate_port,
         "d_values": list(d_values),
@@ -1220,7 +1231,7 @@ def _run_forced_a_first_branch(
                     order_rng,
                     "random",
                     deterministic=deterministic_continuation,
-                    arch="r3_hetero",
+                    arch=model.arch,
                     use_lookahead=True,
                 )
                 res_k = env.step(cur_acts, order=cur_order, discount_rate=discount_rate)
@@ -1464,7 +1475,7 @@ def evaluate_flip_curve(
                     rng,
                     "random",
                     deterministic=True,
-                    arch="r3_hetero",
+                    arch=model.arch,
                     use_lookahead=True,
                 )
                 if acts0[0].path and _EDGE_A_BAK in acts0[0].path:
@@ -1483,7 +1494,7 @@ def evaluate_flip_curve(
                         rng,
                         "random",
                         deterministic=True,
-                        arch="r3_hetero",
+                        arch=model.arch,
                         use_lookahead=True,
                     )
                     res_k = env_r.step(cur_acts, order=cur_order)
@@ -1647,6 +1658,7 @@ def _run_contention_branch_job(job: dict) -> tuple[str, dict]:
     model, train_sum = train_multi_d_branch(
         progress_label,
         mode="contention",
+        arch=job.get("arch", "r3_hetero"),
         ablate_share=job["ablate_share"],
         ablate_port=job["ablate_port"],
         d_values=job["d_values"],
@@ -1783,10 +1795,12 @@ def run_gate2_verification(
         "show_progress": bool(show_progress and not use_parallel),
     }
 
-_BRANCH_ABLATIONS: dict[str, tuple[bool, bool]] = {
-    "hetero_full": (False, False),
-    "wo_port": (False, True),
-    "wo_share": (True, False),
+# 多种子 Gate 2 分支定义：分支名 -> (编码器架构, ablate_share, ablate_port)
+_BRANCH_SPECS: dict[str, tuple[str, bool, bool]] = {
+    "hetero_full": ("r3_hetero", False, False),
+    "wo_port": ("r3_hetero", False, True),
+    "wo_share": ("r3_hetero", True, False),
+    "attn_mappo": ("r2_attention", False, False),
 }
 
 
@@ -1924,7 +1938,7 @@ def run_multiseed_gate2_check(
 ) -> dict:
     """在多种子上联合跑指定消融分支，汇总翻转成功率、饱和比例与 d 敏感度，实时刷新 tqdm ETA。"""
     for b_name in branches:
-        if b_name not in _BRANCH_ABLATIONS:
+        if b_name not in _BRANCH_SPECS:
             raise ValueError(f"未知 Gate 2 分支名称：{b_name}")
     out_path = Path(output_dir)
     if out_path.exists() and any(out_path.iterdir()):
@@ -1937,12 +1951,13 @@ def run_multiseed_gate2_check(
 
     jobs: list[dict] = []
     for b_name in branches:
-        ab_share, ab_port = _BRANCH_ABLATIONS[b_name]
+        b_arch, ab_share, ab_port = _BRANCH_SPECS[b_name]
         for s in seeds:
             jobs.append(
                 {
                     "b_name": b_name,
                     "progress_label": f"{b_name}@s{s}",
+                    "arch": b_arch,
                     "ablate_share": ab_share,
                     "ablate_port": ab_port,
                     "d_values": d_values,
@@ -2222,9 +2237,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--branches",
         nargs="+",
-        choices=("hetero_full", "wo_port", "wo_share"),
+        choices=("hetero_full", "wo_port", "wo_share", "attn_mappo"),
         default=None,
-        help="多种子模式下仅运行指定消融分支",
+        help="多种子模式下仅运行指定分支",
     )
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--no-progress", action="store_true", help="关闭实时进度条显示")

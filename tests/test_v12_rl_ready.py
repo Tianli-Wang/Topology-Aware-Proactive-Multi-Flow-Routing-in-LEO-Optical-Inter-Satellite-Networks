@@ -1542,4 +1542,75 @@ def test_phi_r_checkpoint_migration_and_real_checkpoint_equivalence(tmp_path):
             assert float(probs_a[det_slot]) == pytest.approx(expected[d_val], abs=1e-5)
 
 
+def test_gate2_r2_attention_batched_equiv_and_smoke(tmp_path):
+    """验证 Gate 2 对 r2_attention（Attn-MAPPO）的合批前向等价性、冒烟训练与翻转评估流程。"""
+    from leo_routing.experiment.gate2 import (
+        _batched_actor_logprobs_and_entropy,
+        _batched_critic_values,
+        evaluate_flip_curve,
+        train_multi_d_branch,
+    )
+    from leo_routing.learning.trainer import collect_rollout
+
+    torch.manual_seed(41)
+    model = HeteroFlowActorCritic(16, arch="r2_attention")
+    cfg, geom, traf, _ = make_two_flow_contention_scenario(
+        parameters={
+            "mode": "contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "hold_q_s": 6.0,
+            "backup_d_s": 5.0,
+            "repeat_interval_s": 15.0,
+            "horizon_s": None,
+        }
+    )
+    env = RoutingEnv(cfg, geom, traf)
+    t_cfg = TrainConfig(
+        rollout_steps=6,
+        updates=1,
+        epochs=1,
+        hidden_dim=16,
+        order_mode="random",
+        arch="r2_attention",
+        btrdr_candidates=True,
+    )
+    rollout = collect_rollout(env, model, 6, t_cfg, random.Random(9))
+    flat_samples = [s for step_samples in rollout.flow_samples for s in step_samples]
+    assert rollout.graphs and flat_samples
+
+    with torch.no_grad():
+        b_vals = _batched_critic_values(model, rollout.graphs, chunk_size=3)
+        r_vals = torch.stack([model.value(g) for g in rollout.graphs])
+        torch.testing.assert_close(b_vals, r_vals, atol=1e-5, rtol=1e-5)
+
+        b_lp, b_ent = _batched_actor_logprobs_and_entropy(model, flat_samples, chunk_size=3)
+        r_lp, r_ent = [], []
+        for s in flat_samples:
+            d = model.masked_distribution(s.graph, s.flow_index, s.mask)
+            r_lp.append(d.log_prob(torch.tensor(s.action_index)))
+            r_ent.append(d.entropy())
+        torch.testing.assert_close(b_lp, torch.stack(r_lp), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(b_ent, torch.stack(r_ent), atol=1e-5, rtol=1e-5)
+
+    trained, summary = train_multi_d_branch(
+        "smoke_attn",
+        arch="r2_attention",
+        replicas_per_d=1,
+        updates=2,
+        rollout_steps=6,
+        epochs=1,
+        hidden_dim=16,
+        output_dir=tmp_path / "attn_smoke",
+    )
+    assert summary["arch"] == "r2_attention"
+    assert trained.arch == "r2_attention"
+    last = summary["last_update"]
+    for key in ("actor_tanh_mean_abs_u", "actor_tanh_sat_ratio", "a_first_d_sensitivity"):
+        assert math.isfinite(last[key]) and last[key] >= 0.0
+    curve = evaluate_flip_curve(trained, random_seeds=(11, 13))
+    assert all(row["invalid_random"] == 0 for row in curve)
+
+
+
 
