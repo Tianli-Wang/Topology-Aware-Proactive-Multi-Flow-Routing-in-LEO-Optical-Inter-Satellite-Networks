@@ -860,15 +860,16 @@ def train_multi_d_branch(
                         float(diag["a_first_d_sensitivity"]),
                     ))
                 elif use_local_pbar:
-                    pbar.update(1)
                     pbar.set_postfix(
                         ev=f"{diag['explained_variance']:.2f}",
                         u=f"{diag['actor_tanh_mean_abs_u']:.2f}",
                         sat=f"{diag['actor_tanh_sat_ratio']:.2f}",
                         D=f"{diag['a_first_d_sensitivity']:.2f}",
+                        refresh=False,
                     )
+                    pbar.update(1)
                 if verbose and ((update_idx + 1) % 20 == 0 or update_idx + 1 == updates):
-                    print(
+                    msg = (
                         f"[{branch_name}] upd={update_idx + 1}/{updates} "
                         f"dev={resolved_dev.type} "
                         f"ev={diag['explained_variance']:.3f} "
@@ -878,9 +879,12 @@ def train_multi_d_branch(
                         f"D={diag['a_first_d_sensitivity']:.2f} "
                         f"af_n={diag['a_first_fresh_events']} "
                         f"v_loss={diag['value_loss']:.3f} "
-                        f"ent={diag['entropy']:.3f}",
-                        flush=True,
+                        f"ent={diag['entropy']:.3f}"
                     )
+                    if use_local_pbar:
+                        pbar.write(msg)
+                    else:
+                        print(msg, flush=True)
     finally:
         torch.set_num_threads(previous_threads)
 
@@ -1603,13 +1607,14 @@ def _drain_progress_queue(pqueue, pbar, *, block: bool) -> bool:
     except queue.Empty:
         return False
     b_name, step_n, ev_v, _arr_ev_v, sat_v, sens_v = item
-    pbar.update(step_n)
     pbar.set_postfix(
         branch=b_name,
         ev=f"{ev_v:.2f}",
         sat=f"{sat_v:.2f}",
         D=f"{sens_v:.2f}",
+        refresh=False,
     )
+    pbar.update(step_n)
     return True
 
 

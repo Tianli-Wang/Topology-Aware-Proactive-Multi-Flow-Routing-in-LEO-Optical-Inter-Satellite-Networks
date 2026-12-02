@@ -541,13 +541,14 @@ def train(
                 history.append(metrics)
                 log_file.write(json.dumps(metrics, ensure_ascii=False, allow_nan=False) + "\n")
                 log_file.flush()
-                pbar.update(1)
                 pbar.set_postfix(
                     ev=f"{metrics['explained_variance']:.2f}",
                     v_loss=f"{metrics['value_loss']:.2f}",
                     ent=f"{metrics['entropy']:.2f}",
                     t=f"{env.time:.0f}s",
+                    refresh=False,
                 )
+                pbar.update(1)
         final = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
         final_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
         algo_name = f"continuous_time_sequential_{config.arch}_mappo"

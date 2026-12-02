@@ -704,12 +704,13 @@ def train_grouting(
                 history.append(row)
                 log_file.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
                 log_file.flush()
-                pbar.update(1)
                 pbar.set_postfix(
                     loss=f"{row['td_loss']:.2f}",
                     r=f"{row['mean_reward']:.1f}",
                     eps=f"{epsilon:.2f}",
+                    refresh=False,
                 )
+                pbar.update(1)
     finally:
         for conn in conns:
             try:

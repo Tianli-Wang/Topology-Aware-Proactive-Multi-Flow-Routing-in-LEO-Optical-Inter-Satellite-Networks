@@ -623,13 +623,14 @@ def train_parallel_mappo(
                 history.append(metrics)
                 log_file.write(json.dumps(metrics, ensure_ascii=False, allow_nan=False) + "\n")
                 log_file.flush()
-                pbar.update(1)
                 pbar.set_postfix(
                     ev=f"{metrics['explained_variance']:.2f}",
                     r=f"{metrics['mean_reward']:.1f}",
                     col=f"{t_collect:.2f}s",
                     upd=f"{t_update:.2f}s",
+                    refresh=False,
                 )
+                pbar.update(1)
             env_sum = pool.primary_env_summary()
 
         final = torch.cat([p.detach().flatten().clone() for p in model.parameters()])

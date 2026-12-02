@@ -242,7 +242,7 @@ def main(argv: list[str] | None = None) -> None:
                         result = (policy.step(env, snapshot) if (args.command == "evaluate" or hasattr(policy, "step"))
                                   else env.step(policy.select(snapshot)))
                         snapshot = result.snapshot
-                        pbar.set_postfix(t=f"{env.time:.1f}s", flows=len(env.flows))
+                        pbar.set_postfix(t=f"{env.time:.1f}s", flows=len(env.flows), refresh=False)
                         row = {"step": env.step_index, "time": env.time, "cost": result.cost,
                                "reward": result.reward, "components": result.components,
                                "events": result.events, "unfinished": len(env.flows)}

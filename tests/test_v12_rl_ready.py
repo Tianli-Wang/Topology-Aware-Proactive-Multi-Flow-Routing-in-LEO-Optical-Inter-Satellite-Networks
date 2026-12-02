@@ -967,7 +967,8 @@ def test_gate2_tf_verify_and_smoke_pipeline(tmp_path):
 
 
 def test_progress_bar_wrapper_and_cli_flags(tmp_path, monkeypatch):
-    """验证统一 tqdm 进度条封装、降级空包装器及各仿真/训练入口的进度条与 --no-progress 参数。"""
+    """验证统一 tqdm 进度条封装、非 TTY 静默、TTY 原地刷新及各入口的 --no-progress 参数。"""
+    import io
     from tqdm import tqdm as _tqdm_cls
 
     from leo_routing.cli import main as cli_main
@@ -983,11 +984,38 @@ def test_progress_bar_wrapper_and_cli_flags(tmp_path, monkeypatch):
         bar.set_postfix_str("ok")
         bar.update(1)
 
+    # 1b. 非 TTY（重定向日志/管道）必须自动静默且向流写入 0 字节
+    log_buf = io.StringIO()
+    with make_progress(total=3, desc="log-silent", unit="step", enabled=True, file=log_buf) as silent_bar:
+        assert silent_bar.disable is True
+        for _ in range(3):
+            silent_bar.set_postfix(ev="0.50", refresh=False)
+            silent_bar.update(1)
+    assert log_buf.getvalue() == ""
+
+    # 1c. 交互式 TTY 下采用 \r 原地刷新，中间更新不产生逐行 \n 刷屏
+    class _FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    tty_buf = _FakeTTY()
+    with make_progress(
+        total=3, desc="tty-refresh", unit="step", enabled=True, leave=False, mininterval=0.0, file=tty_buf
+    ) as tty_bar:
+        assert not tty_bar.disable
+        for step_i in range(3):
+            tty_bar.set_postfix(step=step_i, refresh=False)
+            tty_bar.update(1)
+        mid_output = tty_buf.getvalue()
+        assert "\r" in mid_output
+        assert "\n" not in mid_output
+
     with make_progress(total=3, desc="test-noop", unit="step", enabled=False) as noop_bar:
         assert isinstance(noop_bar, _NoOpProgress)
         noop_bar.update(2)
         noop_bar.set_postfix(ev="0.50")
         noop_bar.set_postfix_str("ok")
+        noop_bar.write("noop-msg", file=io.StringIO())
         assert list(make_progress([1, 2, 3], enabled=False)) == [1, 2, 3]
 
     # 2. 验证 cli simulate 支持默认进度条及 --no-progress 参数

@@ -439,12 +439,13 @@ def train_dga_ies(
                 history.append(row)
                 log_file.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
                 log_file.flush()
-                pbar.update(1)
                 pbar.set_postfix(
                     fit=f"{row['mean_fitness']:.1f}",
                     best=f"{row['max_fitness']:.1f}",
                     sig=f"{sigma:.3f}",
+                    refresh=False,
                 )
+                pbar.update(1)
     finally:
         if executor is not None:
             executor.shutdown(wait=True)

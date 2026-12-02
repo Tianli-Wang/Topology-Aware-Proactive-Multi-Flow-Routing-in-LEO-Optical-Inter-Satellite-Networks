@@ -139,7 +139,7 @@ def run_comparison(raw_config: dict, policies: list[str], seeds: list[int], step
         ) as pbar:
             for name in policies:
                 for seed in seeds:
-                    pbar.set_postfix(policy=name, seed=seed)
+                    pbar.set_postfix(policy=name, seed=seed, refresh=False)
                     env = _make_environment(seed, deepcopy(raw_config))
                     policy = make_policy(name, deepcopy(baseline_parameters.get(name)))
                     run_dir = output_dir / name / f'seed_{seed}'
