@@ -1,0 +1,1050 @@
+"""跨平台（Windows/Linux）多进程并行采样、GPU 合批更新与配对并行评估引擎。
+
+设计要点（针对本项目的串行单轨迹与高核数服务器分工）：
+1. 并行采样（CPU）：每个工作进程维护一个独立、持久的 RoutingEnv（不同随机种子与可选错开轨道相位），
+   单进程内部严格按连续时间事件与随机流序串行仿真；多核并行使每轮经验采集吞吐线性扩展；
+2. 合批更新（GPU/CUDA）：主进程将多条独立轨迹各自算完连续时间 GAE（绝不跨轨迹边界），
+   打包为分块不连通超图送到 GPU 做 Actor/Critic 解耦裁剪更新；
+3. 配对并发评估（CPU）：支持 BTRDR-Rand、Hetero-MAPPO、Attn-MAPPO、DGA-IES 与 GRouting
+   在相同外生种子（含 arrival SHA256 一致性校验）上的并行评测与 Section VI-C 全指标聚合。
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from copy import deepcopy
+import csv
+from dataclasses import asdict, is_dataclass
+import hashlib
+import json
+import math
+import multiprocessing
+import os
+from pathlib import Path
+import random
+from statistics import mean, stdev
+from time import perf_counter
+from typing import Any
+
+import torch
+
+from leo_routing.core.candidates import btrdr_candidate_snapshot
+from leo_routing.core.config import CostWeights, EnvConfig
+from leo_routing.core.environment import RoutingEnv
+from leo_routing.core.progress import make_progress
+from .batching import (
+    _BATCHED_ARCHES,
+    _batched_actor_logprobs_and_entropy,
+    _batched_critic_values,
+    _prepare_actor_chunks,
+    _prepare_critic_chunks,
+)
+from .hetero_model import build_actor_critic
+from .rollout import Rollout, continuous_time_gae
+from .trainer import (
+    TrainConfig,
+    _resolve_device,
+    collect_rollout,
+    load_policy,
+    split_actor_critic_params,
+)
+
+
+def _configure_worker_threads() -> None:
+    """强制工作进程内 BLAS 与 PyTorch 单线程运行，防止多进程拉起过多线程争锁。"""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    torch.set_num_threads(1)
+
+
+def build_env_from_raw(
+    seed: int,
+    raw_config: dict,
+    *,
+    start_time_offset_s: float = 0.0,
+) -> RoutingEnv:
+    """根据纯字典配置构造独立的 RoutingEnv（可供多进程 spawn 安全复用）。"""
+    from leo_routing.scenario.mega_constellation import make_mega_constellation
+    from leo_routing.scenario.scenario import make_small_constellation
+    from leo_routing.scenario.two_flow import make_two_flow_contention_scenario
+
+    cfg_copy = deepcopy(raw_config)
+    scenario = dict(cfg_copy.get("scenario", {"kind": "small_constellation"}))
+    kind = scenario.get("kind", "small_constellation")
+    if kind == "mega_constellation":
+        if start_time_offset_s > 0.0:
+            base_offset = float(scenario.get("start_time_offset_s", 0.0))
+            scenario["start_time_offset_s"] = base_offset + start_time_offset_s
+        default_env, geometry, traffic, resolved_scenario = make_mega_constellation(seed, scenario)
+    elif kind == "small_constellation":
+        default_env, geometry, traffic, resolved_scenario = make_small_constellation(seed, scenario)
+    elif kind == "two_flow":
+        default_env, geometry, traffic, resolved_scenario = make_two_flow_contention_scenario(
+            seed, scenario
+        )
+    else:
+        raise ValueError(f"未知场景类型：{kind}")
+
+    env_dict = {**asdict(default_env), **cfg_copy.get("environment", {})}
+    if isinstance(env_dict.get("weights"), dict):
+        env_dict["weights"] = CostWeights(**env_dict["weights"])
+    env = RoutingEnv(EnvConfig(**env_dict), geometry, traffic)
+    env.scenario_config = resolved_scenario
+    return env
+
+
+def _rollout_worker_loop(
+    conn,
+    raw_config: dict,
+    worker_id: int,
+    train_cfg_dict: dict,
+    base_seed: int,
+    base_order_seed: int,
+    phase_stride_s: float,
+) -> None:
+    """持久化 CPU 采样工作进程：跨多次 PPO 更新持续推进各自独立的连续时间环境。"""
+    try:
+        _configure_worker_threads()
+        cfg = TrainConfig(**{**train_cfg_dict, "device": "cpu", "torch_num_threads": 1})
+        worker_seed = base_seed + worker_id * 1009
+        worker_order_seed = base_order_seed + worker_id * 1009
+        random.seed(worker_seed)
+        torch.manual_seed(worker_seed)
+        env = build_env_from_raw(
+            worker_seed,
+            raw_config,
+            start_time_offset_s=worker_id * phase_stride_s,
+        )
+        if not env.config.event_driven:
+            raise ValueError("逐流异构图 MAPPO 并行训练需要启用 event_driven")
+        model = build_actor_critic(
+            arch=cfg.arch,
+            hidden_dim=cfg.hidden_dim,
+            ablate_share=cfg.ablate_share,
+            ablate_port=cfg.ablate_port,
+        ).to("cpu")
+        model.eval()
+        order_rng = random.Random(worker_order_seed)
+        conn.send(("ready", worker_id))
+
+        while True:
+            msg = conn.recv()
+            if msg is None:
+                break
+            state_dict_cpu, rollout_steps = msg
+            model.load_state_dict(state_dict_cpu)
+            rollout = collect_rollout(env, model, rollout_steps, cfg, order_rng)
+            conn.send(
+                (
+                    "ok",
+                    rollout,
+                    {
+                        "env_time": float(env.time),
+                        "arrivals": int(env.totals["arrivals"]),
+                        "completions": int(env.totals["completions"]),
+                        "invalid": int(env.totals["invalid"]),
+                    },
+                )
+            )
+    except BaseException as exc:  # pragma: no cover - 仅在子进程异常时将堆栈传回主进程
+        conn.send(("error", f"{type(exc).__name__}: {exc}"))
+    finally:
+        conn.close()
+
+
+class ParallelRolloutPool:
+    """持久化多环境并行采样池（num_workers=1 时自动退化为零拷贝进程内模式）。"""
+
+    def __init__(
+        self,
+        raw_config: dict,
+        config: TrainConfig,
+        *,
+        num_workers: int = 1,
+        phase_stride_s: float = 0.0,
+    ) -> None:
+        if isinstance(num_workers, bool) or num_workers < 1:
+            raise ValueError("num_workers 必须是正整数")
+        self.raw_config = deepcopy(raw_config)
+        self.config = config
+        self.num_workers = int(num_workers)
+        self.phase_stride_s = float(phase_stride_s)
+        self._processes: list = []
+        self._conns: list = []
+        self._single_env: RoutingEnv | None = None
+        self._single_model = None
+        self._single_order_rng = None
+
+        if self.num_workers == 1:
+            self._single_env = build_env_from_raw(config.seed, self.raw_config)
+            if not self._single_env.config.event_driven:
+                raise ValueError("逐流异构图 MAPPO 训练需要启用 event_driven")
+            self._single_order_rng = random.Random(config.order_seed)
+        else:
+            ctx = multiprocessing.get_context("spawn")
+            cfg_dict = asdict(config)
+            for wid in range(self.num_workers):
+                parent_conn, child_conn = ctx.Pipe()
+                proc = ctx.Process(
+                    target=_rollout_worker_loop,
+                    args=(
+                        child_conn,
+                        self.raw_config,
+                        wid,
+                        cfg_dict,
+                        config.seed,
+                        config.order_seed,
+                        self.phase_stride_s,
+                    ),
+                    daemon=True,
+                )
+                proc.start()
+                child_conn.close()
+                self._processes.append(proc)
+                self._conns.append(parent_conn)
+            for wid, conn in enumerate(self._conns):
+                tag = conn.recv()
+                if not isinstance(tag, tuple) or tag[0] != "ready":
+                    raise RuntimeError(f"采样进程 {wid} 初始化失败：{tag}")
+
+    def collect(
+        self, model: torch.nn.Module, rollout_steps: int
+    ) -> tuple[list[Rollout], list[dict]]:
+        """将当前权重同步到各采样环境并收集 num_workers 条独立串行轨迹。"""
+        if self.num_workers == 1:
+            assert self._single_env is not None and self._single_order_rng is not None
+            # 单进程下若主模型在 CUDA，为消除小图单步跨 PCIe 开销且与多进程严格一致，保留 CPU 影子模型采样
+            device = next(model.parameters()).device
+            if device.type == "cpu":
+                sample_model = model
+            else:
+                if self._single_model is None:
+                    self._single_model = build_actor_critic(
+                        arch=self.config.arch,
+                        hidden_dim=self.config.hidden_dim,
+                        ablate_share=self.config.ablate_share,
+                        ablate_port=self.config.ablate_port,
+                    ).to("cpu")
+                    self._single_model.eval()
+                self._single_model.load_state_dict(
+                    {k: v.detach().cpu() for k, v in model.state_dict().items()}
+                )
+                sample_model = self._single_model
+            rollout = collect_rollout(
+                self._single_env,
+                sample_model,
+                rollout_steps,
+                self.config,
+                self._single_order_rng,
+            )
+            stats = {
+                "env_time": float(self._single_env.time),
+                "arrivals": int(self._single_env.totals["arrivals"]),
+                "completions": int(self._single_env.totals["completions"]),
+                "invalid": int(self._single_env.totals["invalid"]),
+            }
+            return [rollout], [stats]
+
+        state_cpu = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        for conn in self._conns:
+            conn.send((state_cpu, rollout_steps))
+        rollouts: list[Rollout] = []
+        worker_stats: list[dict] = []
+        for wid, conn in enumerate(self._conns):
+            reply = conn.recv()
+            if not isinstance(reply, tuple) or reply[0] != "ok":
+                raise RuntimeError(f"采样进程 {wid} 运行失败：{reply}")
+            rollouts.append(reply[1])
+            worker_stats.append(reply[2])
+        return rollouts, worker_stats
+
+    def primary_env_summary(self) -> dict | None:
+        if self._single_env is not None:
+            return self._single_env.summary()
+        return None
+
+    def primary_env_configs(self) -> tuple[dict, dict | None]:
+        env = self._single_env or build_env_from_raw(self.config.seed, self.raw_config)
+        env_cfg = asdict(env.config) if is_dataclass(env.config) else vars(env.config).copy()
+        sc_cfg = getattr(env, "scenario_config", None)
+        return env_cfg, sc_cfg
+
+    def close(self) -> None:
+        for conn in self._conns:
+            try:
+                conn.send(None)
+                conn.close()
+            except OSError:
+                pass
+        for proc in self._processes:
+            proc.join(timeout=3.0)
+            if proc.is_alive():
+                proc.terminate()
+        self._conns.clear()
+        self._processes.clear()
+
+    def __enter__(self) -> ParallelRolloutPool:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def update_mappo_from_rollouts(
+    model,
+    actor_optimizer: torch.optim.Optimizer,
+    critic_optimizer: torch.optim.Optimizer,
+    actor_params: list[torch.nn.Parameter],
+    critic_params: list[torch.nn.Parameter],
+    rollouts: list[Rollout],
+    config: TrainConfig,
+    *,
+    normalize_per_env: bool = True,
+    chunk_size: int = 32,
+) -> dict:
+    """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
+    device = next(model.parameters()).device
+    env_advantages: list[torch.Tensor] = []
+    env_targets: list[torch.Tensor] = []
+    env_graphs: list = []
+    env_samples: list = []
+    all_rewards: list[float] = []
+    all_old_values: list[float] = []
+
+    for rollout in rollouts:
+        rewards = torch.tensor(rollout.rewards, dtype=torch.float32, device=device)
+        old_values = torch.tensor(rollout.values, dtype=torch.float32, device=device)
+        durations = torch.tensor(rollout.durations, dtype=torch.float32, device=device)
+        raw_adv, targets = continuous_time_gae(
+            rewards,
+            old_values,
+            durations,
+            rollout.bootstrap_value,
+            config.discount_rate,
+            config.gae_lambda,
+        )
+        env_advantages.append(raw_adv.detach())
+        env_targets.append(targets.detach())
+        env_graphs.extend(rollout.graphs)
+        env_samples.extend(rollout.flow_samples)
+        all_rewards.extend(rollout.rewards)
+        all_old_values.extend(rollout.values)
+
+    raw_advantages = torch.cat(env_advantages, dim=0)
+    targets = torch.cat(env_targets, dim=0)
+    old_values_all = torch.tensor(all_old_values, dtype=torch.float32, device=device)
+    rewards_all = torch.tensor(all_rewards, dtype=torch.float32, device=device)
+
+    if config.normalize_advantage:
+        if normalize_per_env:
+            norm_chunks = []
+            for chunk in env_advantages:
+                if chunk.numel() > 1 and float(chunk.std(unbiased=False)) > 1e-8:
+                    norm_chunks.append((chunk - chunk.mean()) / (chunk.std(unbiased=False) + 1e-8))
+                else:
+                    norm_chunks.append(chunk)
+            actor_advantages = torch.cat(norm_chunks, dim=0)
+        elif raw_advantages.numel() > 1 and float(raw_advantages.std(unbiased=False)) > 1e-8:
+            actor_advantages = (raw_advantages - raw_advantages.mean()) / (
+                raw_advantages.std(unbiased=False) + 1e-8
+            )
+        else:
+            actor_advantages = raw_advantages
+    else:
+        actor_advantages = raw_advantages
+
+    target_var = float(targets.var(unbiased=False)) if targets.numel() > 1 else 0.0
+    explained_var = (
+        1.0 - float((targets - old_values_all).var(unbiased=False)) / target_var
+        if target_var > 1e-12
+        else 0.0
+    )
+
+    flat_samples: list = []
+    event_sample_ranges: list[tuple[int, int]] = []
+    for samples in env_samples:
+        s_start = len(flat_samples)
+        flat_samples.extend(samples)
+        event_sample_ranges.append((s_start, len(flat_samples)))
+
+    # r2_attention 包含 O(U^2) 稠密掩码，显式收紧单块需求边上限确保 12 GB 显卡不 OOM
+    max_demands = 1536 if model.arch == "r2_attention" else 4096
+    critic_chunks = (
+        _prepare_critic_chunks(
+            env_graphs, device, chunk_size=chunk_size, max_demands_per_chunk=max_demands
+        )
+        if model.arch in _BATCHED_ARCHES
+        else None
+    )
+    actor_chunks = (
+        _prepare_actor_chunks(
+            flat_samples, device, chunk_size=chunk_size, max_demands_per_chunk=max_demands
+        )
+        if (model.arch in _BATCHED_ARCHES and flat_samples)
+        else None
+    )
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    model.train()
+    last_diag: dict = {}
+    for _ in range(config.epochs):
+        values = _batched_critic_values(
+            model,
+            env_graphs,
+            chunk_size=chunk_size,
+            max_demands_per_chunk=max_demands,
+            prepared_chunks=critic_chunks,
+        )
+        new_lps_all, ent_all = _batched_actor_logprobs_and_entropy(
+            model,
+            flat_samples,
+            chunk_size=chunk_size,
+            max_demands_per_chunk=max_demands,
+            prepared_chunks=actor_chunks,
+        )
+        actor_sum = values.new_zeros(())
+        entropy_sum = ent_all.sum() if ent_all.numel() > 0 else values.new_zeros(())
+        total_flows = len(flat_samples)
+        clipped_flows = 0
+        clipped_by_k: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+        approx_kl_sum = 0.0
+        joint_abs_log_ratio_sum = 0.0
+        non_empty_events = 0
+
+        for (s_start, s_end), adv in zip(event_sample_ranges, actor_advantages):
+            k_flows = s_end - s_start
+            if k_flows <= 0:
+                continue
+            non_empty_events += 1
+            event_log_diff = values.new_zeros(())
+            for idx in range(s_start, s_end):
+                sample = flat_samples[idx]
+                new_lp = new_lps_all[idx]
+                log_diff = new_lp - sample.old_log_prob
+                ratio = log_diff.exp()
+                event_log_diff = event_log_diff + log_diff
+                if config.clip_mode == "per_flow":
+                    clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
+                    actor_sum = actor_sum + torch.minimum(ratio * adv, clipped * adv)
+                    is_clipped = int(abs(float(ratio.detach()) - 1.0) > config.clip_epsilon)
+                    clipped_flows += is_clipped
+                    clipped_by_k[str(k_flows)][0] += is_clipped
+                    clipped_by_k[str(k_flows)][1] += 1
+                approx_kl_sum += float(((ratio - 1.0) - log_diff).detach())
+            joint_abs_log_ratio_sum += abs(float(event_log_diff.detach()))
+            if config.clip_mode == "joint":
+                joint_ratio = event_log_diff.exp()
+                clipped_j = joint_ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
+                actor_sum = actor_sum + torch.minimum(joint_ratio * adv, clipped_j * adv)
+                is_clipped = int(abs(float(joint_ratio.detach()) - 1.0) > config.clip_epsilon)
+                clipped_flows += is_clipped
+                clipped_by_k[str(k_flows)][0] += is_clipped
+                clipped_by_k[str(k_flows)][1] += 1
+
+        actor_loss = -actor_sum / len(rewards_all)
+        entropy = entropy_sum / len(rewards_all)
+        value_loss = (values - targets).square().mean()
+        loss = (
+            actor_loss
+            + config.value_coefficient * value_loss
+            - config.entropy_coefficient * entropy
+        )
+        if not torch.isfinite(loss):
+            raise FloatingPointError("并行 MAPPO 损失出现非有限值")
+        actor_optimizer.zero_grad()
+        critic_optimizer.zero_grad()
+        loss.backward()
+        actor_norm = torch.nn.utils.clip_grad_norm_(
+            actor_params, config.max_grad_norm, error_if_nonfinite=True
+        )
+        critic_norm = torch.nn.utils.clip_grad_norm_(
+            critic_params, config.max_grad_norm, error_if_nonfinite=True
+        )
+        actor_optimizer.step()
+        critic_optimizer.step()
+
+        denom_clip = total_flows if config.clip_mode == "per_flow" else non_empty_events
+        last_diag = {
+            "loss": float(loss.detach()),
+            "actor_loss": float(actor_loss.detach()),
+            "value_loss": float(value_loss.detach()),
+            "entropy": float(entropy.detach()),
+            "gradient_norm": math.hypot(float(actor_norm), float(critic_norm)),
+            "actor_gradient_norm": float(actor_norm),
+            "critic_gradient_norm": float(critic_norm),
+            "mean_reward": float(rewards_all.mean()),
+            "bootstrap_value": float(mean([r.bootstrap_value for r in rollouts])),
+            "explained_variance": explained_var,
+            "clip_fraction": (clipped_flows / denom_clip) if denom_clip > 0 else 0.0,
+            "clip_fraction_by_k": {
+                k: (cnt[0] / cnt[1])
+                for k, cnt in sorted(clipped_by_k.items(), key=lambda item: int(item[0]))
+            },
+            "approx_kl": (approx_kl_sum / total_flows) if total_flows > 0 else 0.0,
+            "joint_log_ratio_abs_mean": (
+                joint_abs_log_ratio_sum / non_empty_events if non_empty_events > 0 else 0.0
+            ),
+        }
+
+    # 抽样测量打分头 tanh 前幅值与饱和率（复用首批轮首图，开销极小）
+    abs_u_vals: list[torch.Tensor] = []
+    sat_vals: list[torch.Tensor] = []
+    if critic_chunks is not None:
+        with torch.no_grad():
+            bg0 = critic_chunks[0][0]
+            hf, hp, _ = model.actor_encoder.encode(bg0)
+            if hp.shape[0] > 0:
+                _, u0 = model.score_paths(hf[bg0.path_owner_flow], hp)
+                abs_u_vals.append(u0.abs())
+                sat_vals.append((1.0 - torch.tanh(u0).pow(2) < 0.01).to(torch.float32))
+    if abs_u_vals:
+        u_cat = torch.cat(abs_u_vals, dim=0)
+        s_cat = torch.cat(sat_vals, dim=0)
+        last_diag["actor_tanh_mean_abs_u"] = float(u_cat.mean())
+        last_diag["actor_tanh_sat_ratio"] = float(s_cat.mean())
+    else:
+        last_diag["actor_tanh_mean_abs_u"] = 0.0
+        last_diag["actor_tanh_sat_ratio"] = 0.0
+
+    peak_vram_mb = (
+        float(torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0))
+        if device.type == "cuda"
+        else 0.0
+    )
+
+    total_cand = sum(s.total_candidates for s in flat_samples)
+    masked_cand = sum(s.masked_candidates for s in flat_samples)
+    only_keep_cnt = sum(1 for s in flat_samples if s.only_keep)
+    only_kc_cnt = sum(1 for s in flat_samples if s.only_keep_or_cancel)
+    seq_sum = sum(s.distinct_node_sequences for s in flat_samples)
+    cand_ms = [ms for r in rollouts for ms in r.candidate_gen_ms]
+    dec_ms = [ms for r in rollouts for ms in r.round_decode_ms]
+    num_events = len(event_sample_ranges)
+    last_diag.update(
+        mean_k_flows=(len(flat_samples) / num_events) if num_events > 0 else 0.0,
+        mean_candidates_per_flow=(total_cand / len(flat_samples)) if flat_samples else 0.0,
+        mean_distinct_node_sequences=(seq_sum / len(flat_samples)) if flat_samples else 0.0,
+        only_keep_ratio=(only_keep_cnt / len(flat_samples)) if flat_samples else 0.0,
+        only_keep_or_cancel_ratio=(only_kc_cnt / len(flat_samples)) if flat_samples else 0.0,
+        masked_candidate_ratio=(masked_cand / total_cand) if total_cand > 0 else 0.0,
+        mean_candidate_gen_ms=(sum(cand_ms) / len(cand_ms)) if cand_ms else 0.0,
+        mean_round_decode_ms=(sum(dec_ms) / len(dec_ms)) if dec_ms else 0.0,
+        peak_vram_mb=peak_vram_mb,
+        num_workers=len(rollouts),
+    )
+    return last_diag
+
+
+def train_parallel_mappo(
+    raw_config: dict,
+    config: TrainConfig,
+    output_dir: Path | str,
+    *,
+    num_workers: int = 1,
+    phase_stride_s: float = 0.0,
+    normalize_per_env: bool = True,
+    show_progress: bool = False,
+) -> dict:
+    """运行多进程并行采集 + GPU 合批更新的连续时间 MAPPO 训练并保存标准检查点。"""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    artifacts = [output_dir / name for name in ("checkpoint.pt", "training.jsonl", "summary.json")]
+    if any(path.exists() for path in artifacts):
+        raise FileExistsError(f"实验输出已存在，请指定新目录：{output_dir}")
+
+    random.seed(config.seed)
+    torch.manual_seed(config.seed)
+    device = _resolve_device(config.device)
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(config.torch_num_threads)
+
+    try:
+        model = build_actor_critic(
+            arch=config.arch,
+            hidden_dim=config.hidden_dim,
+            ablate_share=config.ablate_share,
+            ablate_port=config.ablate_port,
+        ).to(device)
+        actor_params, critic_params = split_actor_critic_params(model)
+        critic_lr = (
+            config.critic_learning_rate
+            if config.critic_learning_rate is not None
+            else config.learning_rate
+        )
+        actor_optimizer = torch.optim.Adam(actor_params, lr=config.learning_rate)
+        critic_optimizer = torch.optim.Adam(critic_params, lr=critic_lr)
+        initial = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
+        initial_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
+        history: list[dict] = []
+
+        t_train_start = perf_counter()
+        with ParallelRolloutPool(
+            raw_config,
+            config,
+            num_workers=num_workers,
+            phase_stride_s=phase_stride_s,
+        ) as pool, artifacts[1].open("x", encoding="utf-8") as log_file, make_progress(
+            total=config.updates,
+            desc=f"parallel_train({config.arch},w={num_workers})",
+            unit="upd",
+            enabled=show_progress,
+        ) as pbar:
+            env_config_dict, scenario_config_dict = pool.primary_env_configs()
+            allow_rej = bool(env_config_dict.get("allow_rejection", False))
+            for update_index in range(config.updates):
+                t0 = perf_counter()
+                rollouts, worker_stats = pool.collect(model, config.rollout_steps)
+                t_collect = perf_counter() - t0
+                t1 = perf_counter()
+                metrics = update_mappo_from_rollouts(
+                    model,
+                    actor_optimizer,
+                    critic_optimizer,
+                    actor_params,
+                    critic_params,
+                    rollouts,
+                    config,
+                    normalize_per_env=normalize_per_env,
+                )
+                t_update = perf_counter() - t1
+                metrics.update(
+                    update=update_index + 1,
+                    environment_time=worker_stats[0]["env_time"],
+                    steps=(update_index + 1) * config.rollout_steps * num_workers,
+                    rollout_collect_s=t_collect,
+                    ppo_update_s=t_update,
+                    total_invalid=sum(ws["invalid"] for ws in worker_stats),
+                )
+                history.append(metrics)
+                log_file.write(json.dumps(metrics, ensure_ascii=False, allow_nan=False) + "\n")
+                log_file.flush()
+                pbar.update(1)
+                pbar.set_postfix(
+                    ev=f"{metrics['explained_variance']:.2f}",
+                    r=f"{metrics['mean_reward']:.1f}",
+                    col=f"{t_collect:.2f}s",
+                    upd=f"{t_update:.2f}s",
+                )
+            env_sum = pool.primary_env_summary()
+
+        final = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
+        final_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
+        algo_name = f"continuous_time_sequential_{config.arch}_mappo"
+        summary = {
+            "algorithm": algo_name,
+            "config": asdict(config),
+            "num_workers": int(num_workers),
+            "phase_stride_s": float(phase_stride_s),
+            "resolved_device": str(device),
+            "total_wall_seconds": perf_counter() - t_train_start,
+            "total_steps": config.rollout_steps * config.updates * num_workers,
+            "parameter_l2_change": float((final - initial).norm().cpu()),
+            "actor_parameter_l2_change": float((final_actor - initial_actor).norm().cpu()),
+            "last_update": history[-1],
+        }
+        if env_sum is not None:
+            summary["environment"] = env_sum
+        summary["environment_config"] = env_config_dict
+        summary["scenario_config"] = scenario_config_dict
+        (output_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "scenario": scenario_config_dict,
+                    "environment": env_config_dict,
+                    "training": asdict(config),
+                    "num_workers": int(num_workers),
+                },
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        torch.save(
+            {
+                "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "optimizer_state": {
+                    "actor": actor_optimizer.state_dict(),
+                    "critic": critic_optimizer.state_dict(),
+                },
+                "config": asdict(config),
+                "environment_config": env_config_dict,
+                "scenario_config": scenario_config_dict,
+                "allow_rejection": allow_rej,
+                "summary": summary,
+            },
+            artifacts[0],
+        )
+        artifacts[2].write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
+        return summary
+    finally:
+        torch.set_num_threads(previous_threads)
+
+
+def load_any_policy(
+    checkpoint: Path | str,
+    *,
+    deterministic: bool = True,
+    order_seed: int | None = None,
+    device: str = "cpu",
+):
+    """按 checkpoint.pt 内的算法标签统一加载 Hetero/Attn-MAPPO、GRouting 或 DGA-IES 策略。"""
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    algo = str(saved.get("summary", {}).get("algorithm", "") or saved.get("algorithm", ""))
+    if algo == "grouting_dqn":
+        from .grouting import load_grouting_policy
+
+        return load_grouting_policy(
+            checkpoint, deterministic=deterministic, order_seed=order_seed, device=device
+        )
+    if algo == "dga_ies":
+        from .dga_ies import load_dga_ies_policy
+
+        return load_dga_ies_policy(
+            checkpoint, deterministic=deterministic, order_seed=order_seed, device=device
+        )
+    return load_policy(
+        checkpoint,
+        deterministic=deterministic,
+        order_seed=order_seed,
+        device=device,
+    )
+
+
+def _record_arrivals_for_fingerprint(snapshot, observed: dict) -> None:
+    """只记录当前快照中已揭示的到达流元组，构造配对到达序列 SHA256 指纹。"""
+    for task in snapshot.flows.values():
+        if task.id not in observed:
+            observed[task.id] = (
+                int(task.id),
+                int(task.source),
+                int(task.destination),
+                float(task.arrival_time),
+                float(task.total_data),
+                float(task.rate),
+            )
+
+
+def _eval_single_seed_worker(args: tuple) -> dict:
+    """单个 (method, seed) 配对有限窗评测任务，运行于单线程 CPU 工作进程。"""
+    (
+        method_name,
+        policy_spec,
+        raw_config,
+        seed,
+        steps,
+        until_s,
+        max_steps,
+        order_seed,
+    ) = args
+    _configure_worker_threads()
+    random.seed(seed)
+    torch.manual_seed(seed)
+
+    env = build_env_from_raw(seed, raw_config)
+    kind = policy_spec["kind"]
+    if kind == "btrdr_rand":
+        from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
+
+        policy = BTRDRRandPolicy(
+            order_seed=order_seed if order_seed is not None else int(policy_spec.get("order_seed", 17)),
+            proactive_trigger_s=float(policy_spec.get("proactive_trigger_s", 5.0)),
+            use_lookahead=bool(policy_spec.get("use_lookahead", True)),
+            max_paths=env.config.max_paths,
+        )
+    elif kind == "checkpoint":
+        policy = load_any_policy(
+            policy_spec["path"],
+            deterministic=bool(policy_spec.get("deterministic", True)),
+            order_seed=order_seed,
+            device="cpu",
+        )
+    else:
+        raise ValueError(f"未知评测策略类型：{kind}")
+
+    observed: dict[int, tuple] = {}
+    snapshot = env.observe()
+    _record_arrivals_for_fingerprint(snapshot, observed)
+    total_cost = 0.0
+    comp_totals = defaultdict(float)
+    round_ms_list: list[float] = []
+    k_flows_sum = 0
+    cand_total = 0
+    cand_masked = 0
+    only_keep_cnt = 0
+    only_kc_cnt = 0
+    seq_sum = 0
+    decision_rounds = 0
+
+    t_eval_start = perf_counter()
+    hit_max_steps = False
+    if until_s is not None:
+        eff_max_steps = max_steps if max_steps is not None else max(200, int(until_s * 6))
+        step_cnt = 0
+        while env.time < until_s - 1e-9:
+            if step_cnt >= eff_max_steps:
+                hit_max_steps = True
+                break
+            t_r = perf_counter()
+            result = policy.step(env, snapshot, until=until_s)
+            round_ms_list.append((perf_counter() - t_r) * 1000.0)
+            step_cnt += 1
+            snapshot = result.snapshot
+            _record_arrivals_for_fingerprint(snapshot, observed)
+            total_cost += result.cost
+            for ck, cv in result.components.items():
+                comp_totals[ck] += cv
+            stats = getattr(policy, "last_round_stats", None)
+            if stats:
+                decision_rounds += 1
+                k_flows_sum += stats.get("k_flows", 0)
+                cand_total += stats.get("total_candidates", 0)
+                cand_masked += stats.get("masked_candidates", 0)
+                only_keep_cnt += stats.get("only_keep", 0)
+                only_kc_cnt += stats.get("only_keep_or_cancel", 0)
+                seq_sum += stats.get("distinct_node_sequences", 0)
+    else:
+        for _ in range(steps):
+            t_r = perf_counter()
+            result = policy.step(env, snapshot)
+            round_ms_list.append((perf_counter() - t_r) * 1000.0)
+            snapshot = result.snapshot
+            _record_arrivals_for_fingerprint(snapshot, observed)
+            total_cost += result.cost
+            for ck, cv in result.components.items():
+                comp_totals[ck] += cv
+            stats = getattr(policy, "last_round_stats", None)
+            if stats:
+                decision_rounds += 1
+                k_flows_sum += stats.get("k_flows", 0)
+                cand_total += stats.get("total_candidates", 0)
+                cand_masked += stats.get("masked_candidates", 0)
+                only_keep_cnt += stats.get("only_keep", 0)
+                only_kc_cnt += stats.get("only_keep_or_cancel", 0)
+                seq_sum += stats.get("distinct_node_sequences", 0)
+
+    elapsed = perf_counter() - t_eval_start
+    arrival_rows = sorted(observed.values(), key=lambda row: (row[3], row[0]))
+    fingerprint = hashlib.sha256(
+        json.dumps(arrival_rows, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+    env_sum = env.summary()
+    time_s = float(env_sum["time_seconds"])
+    return {
+        "method": method_name,
+        "seed": int(seed),
+        "order_seed": order_seed,
+        "time_seconds": time_s,
+        "steps": int(env_sum["steps"]),
+        "hit_max_steps": hit_max_steps,
+        "arrivals": int(env_sum["arrivals"]),
+        "completions": int(env_sum["completions"]),
+        "unfinished": int(env_sum["unfinished"]),
+        "completion_rate": float(env_sum["completion_rate"]),
+        "total_cost": float(total_cost),
+        "cost_per_physical_second": float(env_sum["cost_per_physical_second"] or 0.0),
+        "waiting_flow_seconds": float(env_sum["waiting_flow_seconds"]),
+        "interruption_flow_seconds": float(env_sum["interruption_flow_seconds"]),
+        "mean_completion_seconds": env_sum["mean_completion_seconds"],
+        "mean_propagation_seconds": env_sum["mean_propagation_seconds"],
+        "mean_end_to_end_seconds": env_sum["mean_end_to_end_seconds"],
+        "tx_utilization": env_sum["tx_utilization"],
+        "used_utilization": env_sum["used_utilization"],
+        "switches": int(env_sum["switches"]),
+        "switches_per_second": float(env_sum["switches"]) / max(time_s, 1e-6),
+        "pat_starts": int(env_sum["pat_starts"]),
+        "isl_starts": int(env_sum["isl_starts"]),
+        "gsl_starts": int(env_sum["gsl_starts"]),
+        "pat_failures": int(env_sum["pat_failures"]),
+        "invalid": int(env_sum["invalid"]),
+        "delivered_bits": float(env_sum["delivered_bits"]),
+        "mean_k_flows": (k_flows_sum / decision_rounds) if decision_rounds > 0 else 0.0,
+        "mean_candidates_per_flow": (cand_total / k_flows_sum) if k_flows_sum > 0 else 0.0,
+        "mean_distinct_node_sequences": (seq_sum / k_flows_sum) if k_flows_sum > 0 else 0.0,
+        "only_keep_ratio": (only_keep_cnt / k_flows_sum) if k_flows_sum > 0 else 0.0,
+        "only_keep_or_cancel_ratio": (only_kc_cnt / k_flows_sum) if k_flows_sum > 0 else 0.0,
+        "masked_candidate_ratio": (cand_masked / cand_total) if cand_total > 0 else 0.0,
+        "mean_step_wall_ms": (sum(round_ms_list) / len(round_ms_list)) if round_ms_list else 0.0,
+        "elapsed_seconds": float(elapsed),
+        "actual_arrivals_sha256": fingerprint,
+        "_arrival_rows": arrival_rows,
+    }
+
+
+def evaluate_methods_parallel(
+    raw_config: dict,
+    methods: dict[str, dict],
+    seeds: list[int],
+    *,
+    steps: int = 120,
+    until_s: float | None = None,
+    max_steps: int | None = None,
+    order_seeds: list[int] | None = None,
+    num_workers: int = 1,
+    show_progress: bool = False,
+) -> dict:
+    """在配对随机种子上并行评测多类路由方法并检验外生到达序列完全一致。"""
+    if not methods:
+        raise ValueError("待评测方法集合不能为空")
+    if not seeds:
+        raise ValueError("评测随机种子列表不能为空")
+    o_seeds = list(order_seeds) if order_seeds else [17]
+    tasks = []
+    for method_name, spec in methods.items():
+        for seed in seeds:
+            for o_seed in o_seeds:
+                tasks.append(
+                    (
+                        method_name,
+                        spec,
+                        raw_config,
+                        int(seed),
+                        int(steps),
+                        until_s,
+                        max_steps,
+                        int(o_seed),
+                    )
+                )
+
+    runs: list[dict] = []
+    if num_workers <= 1 or len(tasks) == 1:
+        with make_progress(
+            total=len(tasks),
+            desc="eval_main_perf",
+            unit="run",
+            enabled=show_progress,
+        ) as pbar:
+            for task in tasks:
+                runs.append(_eval_single_seed_worker(task))
+                pbar.update(1)
+    else:
+        ctx = multiprocessing.get_context("spawn")
+        max_w = min(int(num_workers), len(tasks))
+        with ProcessPoolExecutor(max_workers=max_w, mp_context=ctx) as pool, make_progress(
+            total=len(tasks),
+            desc=f"eval_main_perf(w={max_w})",
+            unit="run",
+            enabled=show_progress,
+        ) as pbar:
+            for row in pool.map(_eval_single_seed_worker, tasks):
+                runs.append(row)
+                pbar.update(1)
+
+    # 校验同一种子下外生到达序列一致性：
+    # - 全部完整跑满 until_s（hit_max_steps=False）的运行必须具有完全一致的到达 SHA256；
+    # - 若存在触及步数保护上限（hit_max_steps=True）的提前停止运行，其已观察到达序列须为完整到达序列的严格前缀。
+    rows_by_seed: dict[int, list[dict]] = defaultdict(list)
+    for row in runs:
+        rows_by_seed[row["seed"]].append(row)
+    paired_prefix_verified = True
+    strict_until_sha_match = True
+    for seed, group in rows_by_seed.items():
+        full_fps = {r["actual_arrivals_sha256"] for r in group if not r["hit_max_steps"]}
+        if len(full_fps) > 1:
+            strict_until_sha_match = False
+            paired_prefix_verified = False
+        if len({r["actual_arrivals_sha256"] for r in group}) > 1:
+            strict_until_sha_match = False
+        ref_row = max(group, key=lambda r: (not r["hit_max_steps"], len(r["_arrival_rows"])))
+        ref_arrivals = ref_row["_arrival_rows"]
+        for r in group:
+            sub_arrivals = r["_arrival_rows"]
+            if len(sub_arrivals) > len(ref_arrivals) or ref_arrivals[: len(sub_arrivals)] != sub_arrivals:
+                paired_prefix_verified = False
+    for row in runs:
+        row.pop("_arrival_rows", None)
+
+    # 先对排列种子取均值得到轨迹级样本，再汇总跨轨迹均值与标准差（对齐论文第 VI-A 节口径）
+    traj_groups: dict[tuple[str, int], list[dict]] = defaultdict(list)
+    for row in runs:
+        traj_groups[(row["method"], row["seed"])].append(row)
+
+    traj_rows: list[dict] = []
+    numeric_keys = (
+        "time_seconds",
+        "arrivals",
+        "completions",
+        "unfinished",
+        "completion_rate",
+        "total_cost",
+        "cost_per_physical_second",
+        "waiting_flow_seconds",
+        "interruption_flow_seconds",
+        "mean_completion_seconds",
+        "mean_propagation_seconds",
+        "mean_end_to_end_seconds",
+        "tx_utilization",
+        "used_utilization",
+        "switches",
+        "switches_per_second",
+        "pat_starts",
+        "isl_starts",
+        "gsl_starts",
+        "pat_failures",
+        "invalid",
+        "mean_k_flows",
+        "mean_candidates_per_flow",
+        "mean_distinct_node_sequences",
+        "only_keep_ratio",
+        "only_keep_or_cancel_ratio",
+        "masked_candidate_ratio",
+        "mean_step_wall_ms",
+        "elapsed_seconds",
+    )
+    for (method_name, seed), sub_rows in sorted(traj_groups.items()):
+        t_row: dict[str, Any] = {"method": method_name, "seed": seed, "n_order_seeds": len(sub_rows)}
+        for k in numeric_keys:
+            vals = [r[k] for r in sub_rows if r.get(k) is not None]
+            t_row[k] = mean(vals) if vals else None
+        traj_rows.append(t_row)
+
+    summary_rows: list[dict] = []
+    for method_name in methods:
+        m_trajs = [r for r in traj_rows if r["method"] == method_name]
+        s_row: dict[str, Any] = {
+            "method": method_name,
+            "n_seeds": len(m_trajs),
+            "hit_max_steps_runs": sum(1 for r in runs if r["method"] == method_name and r["hit_max_steps"]),
+        }
+        for k in numeric_keys:
+            vals = [r[k] for r in m_trajs if r.get(k) is not None]
+            s_row[f"{k}_mean"] = mean(vals) if vals else None
+            s_row[f"{k}_std"] = stdev(vals) if len(vals) > 1 else None
+        summary_rows.append(s_row)
+
+    return {
+        "paired_arrivals_verified": paired_prefix_verified,
+        "strict_until_sha_match": strict_until_sha_match,
+        "total_invalid": sum(r["invalid"] for r in runs),
+        "runs": runs,
+        "trajectory_means": traj_rows,
+        "summary": summary_rows,
+    }
+
+
+def write_eval_outputs(report: dict, output_dir: Path | str) -> None:
+    """将评测逐次明晰、均值摘要与 JSON 报告统一落盘。"""
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for fname, rows in (
+        ("main_perf_runs.csv", report.get("runs", [])),
+        ("main_perf_summary.csv", report.get("summary", [])),
+    ):
+        if rows:
+            with (out / fname).open("w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+    (out / "main_perf_report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )

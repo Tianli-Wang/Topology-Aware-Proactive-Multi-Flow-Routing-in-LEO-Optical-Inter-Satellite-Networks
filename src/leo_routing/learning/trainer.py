@@ -23,7 +23,12 @@ import torch
 from leo_routing.core.candidates import btrdr_candidate_snapshot, path_node_sequence
 from leo_routing.core.models import ActionKind
 from leo_routing.core.progress import make_progress
-from .graph import HETERO_EDGE_DIM, HETERO_FLOW_DIM, build_hetero_graph
+from .graph import (
+    HETERO_EDGE_DIM,
+    HETERO_FLOW_DIM,
+    build_hetero_graph,
+    compute_endpoint_avail_ratios,
+)
 from .hetero_model import build_actor_critic
 from .rollout import Rollout, continuous_time_gae
 
@@ -61,6 +66,7 @@ class TrainConfig:
     normalize_advantage: bool = True
     clip_mode: str = "per_flow"
     device: str = "cpu"
+    compact_graph: bool | None = None
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -148,9 +154,11 @@ def sample_round(
     *,
     arch: str = "r3_hetero",
     use_lookahead: bool = True,
+    compact_edges: bool | None = None,
 ):
     """按给定轮内顺位逐流生成动作，每步后立即刷新临时资源记录与图消息。"""
     del arch
+    use_compact = (len(snapshot.links) > 500) if compact_edges is None else compact_edges
     flow_ids = sorted(snapshot.flows)
     if order_mode == "random":
         order = tuple(order_rng.sample(flow_ids, len(flow_ids)))
@@ -162,9 +170,16 @@ def sample_round(
                 reverse=(order_mode == "reverse"),
             )
         )
+    ep_ratios = compute_endpoint_avail_ratios(snapshot) if use_compact else None
     actions, samples = {}, []
     for fid in order:
-        graph = build_hetero_graph(snapshot, allow_cancel=True, use_lookahead=use_lookahead)
+        graph = build_hetero_graph(
+            snapshot,
+            allow_cancel=True,
+            use_lookahead=use_lookahead,
+            compact_edges=use_compact,
+            endpoint_avail_ratios=ep_ratios,
+        )
         index = graph.flow_ids.index(fid)
         options = graph.actions[index]
         previews = [env.preview_action(snapshot, fid, option) for option in options]
@@ -232,12 +247,24 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 snapshot = btrdr_candidate_snapshot(
                     snapshot,
                     processing_s=env.config.relay_processing_s,
+                    max_paths=env.config.max_paths,
                     use_lookahead=cfg.use_lookahead,
+                    max_hops=env.config.max_hops,
                 )
                 rollout.candidate_gen_ms.append((perf_counter() - t_cand) * 1000.0)
             else:
                 rollout.candidate_gen_ms.append(0.0)
-            graph = build_hetero_graph(snapshot, allow_cancel=True, use_lookahead=cfg.use_lookahead)
+            use_compact = (
+                (len(snapshot.links) > 500)
+                if cfg.compact_graph is None
+                else cfg.compact_graph
+            )
+            graph = build_hetero_graph(
+                snapshot,
+                allow_cancel=True,
+                use_lookahead=cfg.use_lookahead,
+                compact_edges=use_compact,
+            )
             # 集中 Critic 在抽取排列前读取轮首全网图，自然对均匀排列取期望。
             rollout.values.append(float(model.value(graph)))
             t_start = perf_counter()
@@ -249,6 +276,7 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 cfg.order_mode,
                 arch=cfg.arch,
                 use_lookahead=cfg.use_lookahead,
+                compact_edges=use_compact,
             )
             rollout.round_decode_ms.append((perf_counter() - t_start) * 1000.0)
             result = env.step(actions, order=order, discount_rate=cfg.discount_rate)
@@ -264,10 +292,20 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
             last_snapshot = btrdr_candidate_snapshot(
                 last_snapshot,
                 processing_s=env.config.relay_processing_s,
+                max_paths=env.config.max_paths,
                 use_lookahead=cfg.use_lookahead,
+                max_hops=env.config.max_hops,
             )
+        use_compact = (
+            (len(last_snapshot.links) > 500)
+            if cfg.compact_graph is None
+            else cfg.compact_graph
+        )
         last_graph = build_hetero_graph(
-            last_snapshot, allow_cancel=True, use_lookahead=cfg.use_lookahead
+            last_snapshot,
+            allow_cancel=True,
+            use_lookahead=cfg.use_lookahead,
+            compact_edges=use_compact,
         )
         rollout.bootstrap_value = float(model.value(last_graph))
     return rollout
@@ -583,16 +621,18 @@ class LoadedPolicy:
         self.arch = arch
         self.use_lookahead = use_lookahead
 
-    def step(self, env, snapshot):
+    def step(self, env, snapshot, *, until: float | None = None):
         """按检查点对应的逐流顺序执行协议推进环境。"""
         if self.btrdr_candidates:
             snapshot = btrdr_candidate_snapshot(
                 snapshot,
                 processing_s=env.config.relay_processing_s,
+                max_paths=env.config.max_paths,
                 use_lookahead=self.use_lookahead,
+                max_hops=env.config.max_hops,
             )
         with torch.no_grad():
-            order, actions, _ = sample_round(
+            order, actions, samples = sample_round(
                 env,
                 self.model,
                 snapshot,
@@ -601,7 +641,18 @@ class LoadedPolicy:
                 self.deterministic,
                 arch=self.arch,
                 use_lookahead=self.use_lookahead,
+                compact_edges=(len(snapshot.links) > 500),
             )
+        self.last_round_stats = {
+            "k_flows": len(samples),
+            "total_candidates": sum(s.total_candidates for s in samples),
+            "masked_candidates": sum(s.masked_candidates for s in samples),
+            "only_keep": sum(1 for s in samples if s.only_keep),
+            "only_keep_or_cancel": sum(1 for s in samples if s.only_keep_or_cancel),
+            "distinct_node_sequences": sum(s.distinct_node_sequences for s in samples),
+        }
+        if until is not None:
+            return env.step(actions, order=order, until=until)
         return env.step(actions, order=order)
 
 

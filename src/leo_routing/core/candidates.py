@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 
-from leo_routing.baseline.baseline_search import _ranked_routes, setup_seconds
+from leo_routing.baseline.baseline_search import _build_btrdr_adjacency, _ranked_routes, setup_seconds
 from leo_routing.core.models import LinkStatus, Path, Snapshot
 from leo_routing.core.pat import ConditionalRemCDF, joint_max_mean_and_quantile
 
@@ -21,6 +21,8 @@ def btrdr_candidate_snapshot(
     capture_probabilities=None,
     max_paths: int = 8,
     use_lookahead: bool = True,
+    max_hops: int | None = None,
+    fast_mode: bool | None = None,
 ) -> Snapshot:
     """从轮首状态生成每流前 max_paths 条新路径，保留潜在跨流竞争路径。
 
@@ -28,11 +30,14 @@ def btrdr_candidate_snapshot(
     snapshot.pat_descriptors 中的可观测一轮捕获概率与条件期望建链时长；
     当尚未提供 FOU 描述符时，自动退化为名义 PAT 与零捕获风险惩罚。
     当 use_lookahead=False（用于 E5b 星历前瞻消融）时，完全屏蔽 future_lifetime，
-    仅依据当前可用性与当前建链进度排序生成候选池。
+    仅依据当前可用性与当前建链进度排序生成候选池；千星巨型图（links > 500）
+    自动复用预构邻接表并启用快速支配裁剪，显著压缩搜索耗时。
     """
     if not snapshot.flows:
         return replace(snapshot, candidates={})
     proc_s = snapshot.relay_processing_s if processing_s is None else processing_s
+    use_fast = (len(snapshot.links) > 500) if fast_mode is None else fast_mode
+    eff_max_hops = max_hops if max_hops is not None else (24 if use_fast else None)
     costs = {}
     for edge, state in snapshot.links.items():
         if not snapshot.available.get(edge, False):
@@ -67,22 +72,41 @@ def btrdr_candidate_snapshot(
             distance / snapshot.light_speed + proc_s - math.log(probability),
             setup_s + stability_penalty,
         )
+    shared_adj = _build_btrdr_adjacency(snapshot, costs)
     candidates = {}
     cache = {}
     for fid, flow in snapshot.flows.items():
         # KEEP 已表达在服与在建安排，多枚举出若干条以补足过滤造成的缺口。
         existing = frozenset(path for path in (flow.service_path, flow.target_path) if path)
-        key = flow.source, flow.destination, existing
-        if key not in cache:
-            paths = _ranked_routes(
-                snapshot,
-                flow.source,
-                flow.destination,
-                limit=max_paths + len(existing),
-                edge_costs=costs,
-            )
-            cache[key] = [path for path in paths if path not in existing][:max_paths]
-        candidates[fid] = list(cache[key])
+        if use_fast:
+            sd_key = (flow.source, flow.destination)
+            if sd_key not in cache:
+                cache[sd_key] = _ranked_routes(
+                    snapshot,
+                    flow.source,
+                    flow.destination,
+                    limit=max_paths + 2,
+                    edge_costs=costs,
+                    max_hops=eff_max_hops,
+                    precomputed_adjacency=shared_adj,
+                    fast_dominance=True,
+                    max_expansions=6000,
+                )
+            candidates[fid] = [path for path in cache[sd_key] if path not in existing][:max_paths]
+        else:
+            key = flow.source, flow.destination, existing
+            if key not in cache:
+                paths = _ranked_routes(
+                    snapshot,
+                    flow.source,
+                    flow.destination,
+                    limit=max_paths + len(existing),
+                    edge_costs=costs,
+                    max_hops=eff_max_hops,
+                    precomputed_adjacency=shared_adj,
+                )
+                cache[key] = [path for path in paths if path not in existing][:max_paths]
+            candidates[fid] = list(cache[key])
     return replace(snapshot, candidates=candidates)
 
 

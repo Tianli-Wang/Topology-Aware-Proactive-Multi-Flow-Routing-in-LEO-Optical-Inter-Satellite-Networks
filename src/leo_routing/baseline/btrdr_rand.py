@@ -1,0 +1,122 @@
+"""论文 v12 工程参考基线：随机顺位动态光星间链路路由（BTRDR-Rand [3]）。
+
+设计对齐论文第 VI-B 节第 1 项：
+1. 与全部学习方法共享完全相同的 BTRDR 候选路径池（每流前 8 条绑定物理路径）；
+2. 在同一随机排列 sigma_n 下按顺序决策，并实时通过 env.preview_action 执行轮内临时
+   端口互斥与链路容量（4 槽位）物理掩码核验，严保零物理约束违例；
+3. 对正在建链（target_path）或剩余寿命充足的在服流保持当前安排，其余需要规划的流
+   直接选取通过物理掩码的 BTRDR 综合评分最高候选路径，用于度量 RL 策略相对领域规则的净收益。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+import random
+
+from leo_routing.core.candidates import btrdr_candidate_snapshot, path_node_sequence
+from leo_routing.core.models import Action, Snapshot
+
+
+@dataclass
+class BTRDRRandPolicy:
+    """随机顺位顺序掩码 BTRDR 工程参考策略（支持 step 与 select_ordered 双接口）。"""
+
+    order_seed: int = 17
+    proactive_trigger_s: float = 5.0
+    use_lookahead: bool = True
+    max_paths: int = 8
+    allow_rejection: bool = False
+    _order_rng: random.Random = field(init=False, repr=False)
+    last_round_stats: dict = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._order_rng = random.Random(int(self.order_seed))
+
+    def select_ordered(
+        self, env, snapshot: Snapshot
+    ) -> tuple[tuple[int, ...], dict[int, Action]]:
+        """按随机排列顺序选择每条流通过物理掩码的最优 BTRDR 候选路径。"""
+        work_snap = snapshot
+        if not work_snap.candidates and work_snap.flows:
+            work_snap = btrdr_candidate_snapshot(
+                work_snap,
+                processing_s=env.config.relay_processing_s,
+                max_paths=self.max_paths,
+                use_lookahead=self.use_lookahead,
+                max_hops=env.config.max_hops,
+            )
+
+        flow_ids = sorted(work_snap.flows)
+        order = tuple(self._order_rng.sample(flow_ids, len(flow_ids)))
+        actions: dict[int, Action] = {}
+
+        total_cand = 0
+        masked_cand = 0
+        only_keep_cnt = 0
+        only_kc_cnt = 0
+        seq_sum = 0
+
+        for fid in order:
+            flow = work_snap.flows[fid]
+            cands = work_snap.candidates.get(fid, ())
+            total_cand += len(cands)
+            seq_sum += len(
+                {path_node_sequence(flow.source, p) for p in cands if p}
+            )
+
+            # 统计物理掩码诊断口径（与 RL 策略评估严格对齐）
+            valid_cands = []
+            for p in cands:
+                nxt = env.preview_action(work_snap, fid, Action.route(p))
+                if nxt is not None:
+                    valid_cands.append((p, nxt))
+                else:
+                    masked_cand += 1
+
+            if not valid_cands:
+                only_kc_cnt += 1
+                if flow.target_path is None:
+                    only_keep_cnt += 1
+
+            # 已存在在建目标，或在服路径几何寿命充足时，保持当前安排避免不必要重配
+            if flow.target_path is not None:
+                actions[fid] = Action.keep()
+                continue
+            if flow.service_path is not None and self.use_lookahead:
+                min_life = min(
+                    (work_snap.future_lifetime.get(e, 0.0) for e in flow.service_path),
+                    default=0.0,
+                )
+                rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+                if min_life > self.proactive_trigger_s or rem_tx <= min_life:
+                    actions[fid] = Action.keep()
+                    continue
+
+            if valid_cands:
+                chosen_path, next_snap = valid_cands[0]
+                actions[fid] = Action.route(chosen_path)
+                work_snap = replace(
+                    next_snap,
+                    candidates={
+                        k: v for k, v in next_snap.candidates.items() if k != fid
+                    },
+                )
+            else:
+                actions[fid] = Action.keep()
+
+        self.last_round_stats = {
+            "k_flows": len(order),
+            "total_candidates": total_cand,
+            "masked_candidates": masked_cand,
+            "only_keep": only_keep_cnt,
+            "only_keep_or_cancel": only_kc_cnt,
+            "distinct_node_sequences": seq_sum,
+        }
+        return order, actions
+
+    def step(self, env, snapshot: Snapshot, *, until: float | None = None):
+        """统一策略步进接口：生成带物理掩码的 BTRDR-Rand 联合动作并推进环境。"""
+        order, actions = self.select_ordered(env, snapshot)
+        if until is not None:
+            return env.step(actions, order=order, until=until)
+        return env.step(actions, order=order)

@@ -11,6 +11,7 @@ import math
 from leo_routing.core.models import Action, LinkStatus, Path, Snapshot
 from leo_routing.core.shortest_path import shortest_distance_path
 from leo_routing.baseline.baseline_search import path_metrics, route_score, setup_seconds, weighted_route
+from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
 
 
 class ShortestPathPolicy:
@@ -268,12 +269,13 @@ class CentralizedGreedyPolicy(PATAwarePolicy):
         return result
 
 
-# 核心比较组包含六种信息/协调层次。
+# 核心比较组包含六种信息/协调层次及 Phase 3 工程参考 BTRDR-Rand。
 BASELINE_NAMES = ('shortest', 'persistent_shortest', 'delay_bounded', 'pat_aware',
-                  'geometry_aware', 'centralized_greedy')
+                  'geometry_aware', 'centralized_greedy', 'btrdr_rand')
 POLICY_REGISTRY = dict(zip(BASELINE_NAMES, (ShortestPathPolicy, PersistentShortestPolicy,
                                           DelayBoundedPolicy, PATAwarePolicy,
-                                          GeometryAwarePolicy, CentralizedGreedyPolicy)))
+                                          GeometryAwarePolicy, CentralizedGreedyPolicy,
+                                          BTRDRRandPolicy)))
 
 
 def make_policy(name: str, parameters: dict | None = None):

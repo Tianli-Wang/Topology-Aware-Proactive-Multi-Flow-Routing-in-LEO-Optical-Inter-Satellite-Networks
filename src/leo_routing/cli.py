@@ -17,6 +17,7 @@ import sys
 from leo_routing.core.config import CostWeights, EnvConfig
 from leo_routing.core.environment import RoutingEnv
 from leo_routing.core.progress import make_progress
+from leo_routing.scenario.mega_constellation import make_mega_constellation
 from leo_routing.scenario.scenario import make_small_constellation
 from leo_routing.scenario.two_flow import make_two_flow_contention_scenario
 from leo_routing.baseline.baselines import BASELINE_NAMES, POLICY_REGISTRY, make_policy
@@ -53,10 +54,12 @@ def _make_environment(seed: int, raw: dict) -> RoutingEnv:
     kind = scenario.get('kind', 'small_constellation')
     if kind == 'small_constellation':
         default, geometry, traffic, resolved_scenario = make_small_constellation(seed, scenario)
+    elif kind == 'mega_constellation':
+        default, geometry, traffic, resolved_scenario = make_mega_constellation(seed, scenario)
     elif kind == 'two_flow':
         default, geometry, traffic, resolved_scenario = make_two_flow_contention_scenario(seed, scenario)
     else:
-        raise ValueError('未知场景类型：当前支持 small_constellation 与 two_flow')
+        raise ValueError('未知场景类型：当前支持 small_constellation、mega_constellation 与 two_flow')
     config = {**asdict(default), **raw.get("environment", {})}
     config["weights"] = CostWeights(**config["weights"])
     env = RoutingEnv(EnvConfig(**config), geometry, traffic)
@@ -105,8 +108,8 @@ def main(argv: list[str] | None = None) -> None:
         else:
             command.add_argument("--seed", type=int, default=7, help="输入业务及策略的随机种子")
         command.add_argument("--config", type=Path, help="JSON 配置；命令行选项优先")
-        command.add_argument('--scenario', choices=('small_constellation', 'two_flow'), default=None,
-                             help='72星地面接入场景或两流 Gate 2 验收场景')
+        command.add_argument('--scenario', choices=('small_constellation', 'mega_constellation', 'two_flow'), default=None,
+                             help='72星场景、1584星全球场景或两流 Gate 2 验收场景')
         command.add_argument("--output", type=Path, help="输出目录；默认 outputs/命令_时间戳")
         command.add_argument("--no-progress", action="store_true", help="关闭实时进度条显示")
         if name in ("simulate", "evaluate", 'compare'):
@@ -232,7 +235,7 @@ def main(argv: list[str] | None = None) -> None:
                     enabled=not args.no_progress,
                 ) as pbar:
                     for _ in pbar:
-                        result = (policy.step(env, snapshot) if args.command == "evaluate"
+                        result = (policy.step(env, snapshot) if (args.command == "evaluate" or hasattr(policy, "step"))
                                   else env.step(policy.select(snapshot)))
                         snapshot = result.snapshot
                         pbar.set_postfix(t=f"{env.time:.1f}s", flows=len(env.flows))

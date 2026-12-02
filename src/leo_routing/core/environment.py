@@ -127,52 +127,133 @@ class RoutingEnv:
                                             {'arrivals': 0, 'completions': 0, 'rejections': 0,
                                              'completion_time_sum': 0.0})
 
+    def _ensure_link(self, edge: Edge) -> LinkState:
+        """按需延迟注册动态星地边，避免跨预计算窗口延长后出现缺键。"""
+        state = self.links.get(edge)
+        if state is None:
+            has_edge = getattr(self.geometry, "has_edge", None)
+            if has_edge is not None and has_edge(edge):
+                state = LinkState(edge=edge)
+                self.links[edge] = state
+            else:
+                raise KeyError(f"物理边 {edge} 不属于当前拓扑")
+        return state
+
     def observe(self) -> Snapshot:
         """返回独立快照；策略无法通过修改观测对象改变真实网络状态。"""
         from leo_routing.core.routing import candidate_paths
 
-        visible_provider = getattr(self.geometry, 'visible_edges', None)
-        edges = visible_provider(self.time) if visible_provider else self.links.keys()
-        # 几何提供器可压缩不可见 OFF 边；所有正在占用的边仍必须保留。
-        edges = set(edges) | self._occupied
-        slots = self._slot_counts()
-        distances = {e: self.geometry.distance(e, self.time) for e in edges}
-        angular_rates = {
-            e: getattr(self.geometry, 'angular_rate_rad_s', lambda edge, t: 0.0)(e, self.time)
-            for e in edges
-        }
         ground_nodes = getattr(self.geometry, 'ground_nodes', frozenset())
-        pat_descriptors = {}
-        # 策略使用建链名义耗时和已用时间。随机采样得到的实际倒计时与成败
-        # 不放入快照；确定性 PAT 的剩余量可由当前时间和启动时刻精确计算。
-        nominal = {e: self._nominal_pat(e) for e in edges}
-        if self._fou_model is not None:
-            for e in edges:
-                if e in self._pat_descriptors:
-                    desc = self._pat_descriptors[e]
-                else:
-                    is_gsl = e.i in ground_nodes or e.j in ground_nodes
-                    desc = self._fou_model.descriptor(distances[e], angular_rates[e], is_gsl=is_gsl)
-                pat_descriptors[e] = desc
-                nominal[e] = desc.nominal_mean_s()
-        links = {e: deepcopy(self.links[e]) for e in sorted(edges)}
+        frame_provider = getattr(self.geometry, 'frame_static_data', None)
         elapsed = {e: self.time - start for e, start in self._pat_started.items()}
+
+        if frame_provider is not None:
+            # 快路径：复用几何提供器缓存的帧级静态表，避免每步遍历上万条 OFF 物理边
+            frame_data = frame_provider(
+                self.time, self.config.lookahead, self.config.pat_duration, self._fou_model
+            )
+            edges = set(frame_data["edges"]) | self._occupied
+            available = frame_data["available"]
+            distances = frame_data["distance_m"]
+            angular_rates = frame_data["angular_rate_rad_s"]
+            future_lifetime = frame_data["future_lifetime"]
+            nominal = frame_data["pat_duration_s"]
+            pat_descriptors = frame_data["pat_descriptors"]
+            for e in edges:
+                self._ensure_link(e)
+            for e in self._occupied:
+                if e not in available:
+                    available[e] = self.geometry.available(e, self.time)
+                if e not in distances:
+                    distances[e] = self.geometry.distance(e, self.time)
+                if e not in angular_rates:
+                    angular_rates[e] = getattr(
+                        self.geometry, 'angular_rate_rad_s', lambda edge, t: 0.0
+                    )(e, self.time)
+                if e not in future_lifetime:
+                    future_lifetime[e] = self.geometry.lifetime(
+                        e, self.time, self.config.lookahead
+                    )
+                is_gsl = e.i in ground_nodes or e.j in ground_nodes
+                nom_pat = self._nominal_pat(e)
+                if self._fou_model is not None:
+                    if e in self._pat_descriptors:
+                        desc = self._pat_descriptors[e]
+                        pat_descriptors[e] = desc
+                        nominal[e] = desc.nominal_mean_s()
+                    elif is_gsl and nom_pat == 0.0:
+                        pat_descriptors.pop(e, None)
+                        nominal[e] = 0.0
+                    else:
+                        desc = self._fou_model.descriptor(
+                            distances[e], angular_rates[e], is_gsl=is_gsl
+                        )
+                        pat_descriptors[e] = desc
+                        nominal[e] = desc.nominal_mean_s()
+                elif e not in nominal:
+                    nominal[e] = nom_pat
+
+            # 仅为可见/占用边构造独立 LinkState 副本（无需 deepcopy 上万 OFF 边）
+            links = {}
+            for e in sorted(edges):
+                orig = self.links[e]
+                links[e] = LinkState(e, orig.status, orig.remaining_pat)
+        else:
+            visible_provider = getattr(self.geometry, 'visible_edges', None)
+            edges = visible_provider(self.time) if visible_provider else self.links.keys()
+            # 几何提供器可压缩不可见 OFF 边；所有正在占用的边仍必须保留。
+            edges = set(edges) | self._occupied
+            for e in edges:
+                self._ensure_link(e)
+            available = {e: self.geometry.available(e, self.time) for e in edges}
+            future_lifetime = {
+                e: self.geometry.lifetime(e, self.time, self.config.lookahead) for e in edges
+            }
+            distances = {e: self.geometry.distance(e, self.time) for e in edges}
+            angular_rates = {
+                e: getattr(self.geometry, 'angular_rate_rad_s', lambda edge, t: 0.0)(e, self.time)
+                for e in edges
+            }
+            pat_descriptors = {}
+            # 策略使用建链名义耗时和已用时间。随机采样得到的实际倒计时与成败
+            # 不放入快照；确定性 PAT 的剩余量可由当前时间和启动时刻精确计算。
+            nominal = {e: self._nominal_pat(e) for e in edges}
+            if self._fou_model is not None:
+                for e in edges:
+                    if e in self._pat_descriptors:
+                        desc = self._pat_descriptors[e]
+                        pat_descriptors[e] = desc
+                        nominal[e] = desc.nominal_mean_s()
+                    else:
+                        is_gsl = e.i in ground_nodes or e.j in ground_nodes
+                        # 当简化 GSL 名义 PAT 为 0 s 时旁路 FOU 模型，实现“可见即可零耗时连接”
+                        if is_gsl and nominal[e] == 0.0:
+                            continue
+                        desc = self._fou_model.descriptor(distances[e], angular_rates[e], is_gsl=is_gsl)
+                        pat_descriptors[e] = desc
+                        nominal[e] = desc.nominal_mean_s()
+            links = {e: LinkState(e, self.links[e].status, self.links[e].remaining_pat) for e in sorted(edges)}
+
+        slots = self._slot_counts()
         if self._fou_model is not None:
             for edge, age in elapsed.items():
                 if edge in links and links[edge].status == LinkStatus.PAT:
                     # 因果边界：仅凭启动冻结描述符与已用时长估计条件剩余期望，不泄露内部倒计时。
-                    links[edge].remaining_pat = pat_descriptors[edge].conditional_stats(
-                        age, self.config.lookahead
-                    )[1]
+                    desc = pat_descriptors.get(edge)
+                    if desc is not None:
+                        links[edge].remaining_pat = desc.conditional_stats(
+                            age, self.config.lookahead
+                        )[1]
         elif self.sample_pat is not None:
             for edge, age in elapsed.items():
-                links[edge].remaining_pat = max(0.0, nominal[edge] - age)
+                if edge in links:
+                    links[edge].remaining_pat = max(0.0, nominal[edge] - age)
         active = Counter(e for flow in self.flows.values() for e in (flow.service_path or ()))
         snapshot = Snapshot(
             time=self.time, step_index=self.step_index,
             links=links, flows=deepcopy(self.flows), candidates={},
-            available={e: self.geometry.available(e, self.time) for e in edges},
-            future_lifetime={e: self.geometry.lifetime(e, self.time, self.config.lookahead) for e in edges},
+            available=available,
+            future_lifetime=future_lifetime,
             horizon=self.config.lookahead, phase=self.geometry.phase(self.time),
             distance_m=distances,
             ground_nodes=ground_nodes,
@@ -237,8 +318,14 @@ class RoutingEnv:
             return False
         node = flow.source
         seen = {node}
+        has_edge = getattr(self.geometry, "has_edge", None)
         for edge in path:
-            if edge not in self.links or not self.geometry.available(edge, self.time):
+            if edge not in self.links:
+                if has_edge is not None and has_edge(edge):
+                    self.links[edge] = LinkState(edge=edge)
+                else:
+                    return False
+            if not self.geometry.available(edge, self.time):
                 return False
             if node == edge.i:
                 node = edge.j
@@ -268,6 +355,11 @@ class RoutingEnv:
         """以物理边及边内尝试序号配对随机数，避免其他边的调用顺序改变样本。"""
         duration = self._nominal_pat(edge)
         success = True
+        ground_nodes = getattr(self.geometry, 'ground_nodes', ())
+        is_gsl = any(n in ground_nodes for n in (edge.i, edge.j))
+        # 当简化 GSL 名义 PAT 为 0 s 时直接零耗时成功建链，仅对星间光链路执行 FOU 随机扫描
+        if is_gsl and duration == 0.0:
+            return 0.0, True
         if self.sample_pat is not None:
             attempt = self._pat_attempts[edge]
             rng = random.Random(f"{self._seed}:{edge.i}:{edge.k}:{edge.j}:{edge.m}:{attempt}")
@@ -277,7 +369,6 @@ class RoutingEnv:
             rng = random.Random(f"{self._seed}:{edge.i}:{edge.k}:{edge.j}:{edge.m}:{attempt}")
             distance_m = self.geometry.distance(edge, self.time)
             angular_rate = getattr(self.geometry, 'angular_rate_rad_s', lambda e, t: 0.0)(edge, self.time)
-            is_gsl = any(n in getattr(self.geometry, 'ground_nodes', ()) for n in (edge.i, edge.j))
             duration, success, _ = self._fou_model.sample_edge(distance_m, angular_rate, rng, is_gsl=is_gsl)
         if not math.isfinite(duration) or duration < 0 or not isinstance(success, bool):
             raise ValueError("PAT 采样器须返回非负有限耗时及布尔成败")
@@ -285,18 +376,20 @@ class RoutingEnv:
 
     def _start_pat(self, edge: Edge, duration: float, success: bool) -> None:
         """提交已验证的建链结果。同一物理边的并发流共用一次建链。"""
-        if self.sample_pat is not None or self._fou_model is not None:
+        ground_nodes = getattr(self.geometry, 'ground_nodes', ())
+        is_gsl = any(n in ground_nodes for n in (edge.i, edge.j))
+        nominal_d = self._nominal_pat(edge)
+        bypass_fou_gsl = is_gsl and nominal_d == 0.0
+        if not bypass_fou_gsl and (self.sample_pat is not None or self._fou_model is not None):
             self._pat_attempts[edge] += 1
-        if self._fou_model is not None:
+        if not bypass_fou_gsl and self._fou_model is not None:
             distance_m = self.geometry.distance(edge, self.time)
             angular_rate = getattr(self.geometry, 'angular_rate_rad_s', lambda e, t: 0.0)(edge, self.time)
-            is_gsl = any(n in getattr(self.geometry, 'ground_nodes', ()) for n in (edge.i, edge.j))
             self._pat_descriptors[edge] = self._fou_model.descriptor(distance_m, angular_rate, is_gsl=is_gsl)
         self.edge_pat_starts[edge] += 1
         self._count("pat_starts")
-        self._count('gsl_starts' if any(n in getattr(self.geometry, 'ground_nodes', ())
-                                       for n in (edge.i, edge.j)) else 'isl_starts')
-        link = self.links[edge]
+        self._count('gsl_starts' if is_gsl else 'isl_starts')
+        link = self._ensure_link(edge)
         link.remaining_pat = duration
         link.status = LinkStatus.PAT
         self._pat_started[edge] = self.time

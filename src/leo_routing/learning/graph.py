@@ -229,11 +229,40 @@ class HeteroGraphInput:
     """各流当前是否具备 `CANCEL` 动作槽位的布尔标志元组，长度 `N_flow`。"""
 
 
+def compute_endpoint_avail_ratios(snapshot: Snapshot) -> dict[int, float]:
+    """为当前快照的全部活跃流源/宿节点一次性预计算可用物理边比例。
+
+    在轮内逐流顺序决策期间，几何可用集合 snapshot.available 保持恒定，
+    因此每轮首部计算一次即可被本轮全部流复用，避免千星场景下每流重扫全网万边。
+    """
+    active_endpoints = {
+        n for f in snapshot.flows.values() for n in (f.source, f.destination)
+    }
+    if not active_endpoints:
+        return {}
+    node_total: dict[int, int] = {}
+    node_avail: dict[int, int] = {}
+    for e in snapshot.links:
+        if e.i in active_endpoints or e.j in active_endpoints:
+            avail = bool(snapshot.available.get(e, False))
+            for n in (e.i, e.j):
+                if n in active_endpoints:
+                    node_total[n] = node_total.get(n, 0) + 1
+                    if avail:
+                        node_avail[n] = node_avail.get(n, 0) + 1
+    return {
+        n: node_avail.get(n, 0) / max(1, node_total.get(n, 1))
+        for n in active_endpoints
+    }
+
+
 def build_hetero_graph(
     snapshot: Snapshot,
     *,
     allow_cancel: bool = True,
     use_lookahead: bool = True,
+    compact_edges: bool = False,
+    endpoint_avail_ratios: dict[int, float] | None = None,
 ) -> HeteroGraphInput:
     """将当前快照构建为支持式(29)–(30)双通路消息传递的异构拓扑信息图。
 
@@ -256,11 +285,58 @@ def build_hetero_graph(
     slot_denom = max(channel_slots, 1)
 
     # 1. 构建终端硬件节点及其物理状态特征 x_t
+    # 当千星巨型图启用 compact_edges 时，仅提取活跃边/占用边/候选边涉及的局部资源子图，
+    # 保证与全图 Actor 前向消息传递数学严格等价的同时将图规模压降 2 个数量级。
     occupied_terminals: set[tuple[int, int]] = set()
-    for edge, state in snapshot.links.items():
-        if state.status != LinkStatus.OFF:
-            occupied_terminals.update(edge.endpoints)
-    sorted_terminals = sorted({t for e in snapshot.links for t in e.endpoints})
+    node_total_edges: dict[int, int] = {}
+    node_avail_edges: dict[int, int] = {}
+    if compact_edges:
+        # 大图（>500 边）直接按 occupied_slots 定位在占物理边，严格达到 O(|E_compact|) 复杂度；
+        # 较小的单元测试快照仍扫描 snapshot.links 兼容未显式填充 occupied_slots 的合成用例。
+        if len(snapshot.links) > 500:
+            relevant_edges = {
+                e
+                for e in snapshot.occupied_slots
+                if e in snapshot.links and snapshot.links[e].status != LinkStatus.OFF
+            }
+            for e in relevant_edges:
+                occupied_terminals.update(e.endpoints)
+        else:
+            relevant_edges = {
+                e
+                for e, st in snapshot.links.items()
+                if st.status != LinkStatus.OFF or snapshot.occupied_slots.get(e, 0) > 0
+            }
+            for e, st in snapshot.links.items():
+                if st.status != LinkStatus.OFF:
+                    occupied_terminals.update(e.endpoints)
+
+        for f in snapshot.flows.values():
+            if f.service_path:
+                relevant_edges.update(f.service_path)
+            if f.target_path:
+                relevant_edges.update(f.target_path)
+        for paths in snapshot.candidates.values():
+            for p in paths:
+                if p:
+                    relevant_edges.update(p)
+
+        ep_ratios = (
+            endpoint_avail_ratios
+            if endpoint_avail_ratios is not None
+            else compute_endpoint_avail_ratios(snapshot)
+        )
+        sorted_links = sorted(
+            (e, snapshot.links[e]) for e in relevant_edges if e in snapshot.links
+        )
+    else:
+        ep_ratios = None
+        for edge, state in snapshot.links.items():
+            if state.status != LinkStatus.OFF:
+                occupied_terminals.update(edge.endpoints)
+        sorted_links = sorted(snapshot.links.items())
+
+    sorted_terminals = sorted({t for e, _ in sorted_links for t in e.endpoints})
     terminal_to_idx = {t: idx for idx, t in enumerate(sorted_terminals)}
     term_rows = [
         [
@@ -279,18 +355,16 @@ def build_hetero_graph(
     )
 
     # 2. 构建物理边节点特征 x_e 与 边—终端 绑定索引
-    sorted_links = sorted(snapshot.links.items())
     edge_to_idx = {e: idx for idx, (e, _) in enumerate(sorted_links)}
     edge_rows: list[list[float]] = []
     edge_term_rows: list[list[int]] = []
-    node_total_edges: dict[int, int] = {}
-    node_avail_edges: dict[int, int] = {}
     for e, state in sorted_links:
         avail = bool(snapshot.available.get(e, False))
-        for n in (e.i, e.j):
-            node_total_edges[n] = node_total_edges.get(n, 0) + 1
-            if avail:
-                node_avail_edges[n] = node_avail_edges.get(n, 0) + 1
+        if not compact_edges:
+            for n in (e.i, e.j):
+                node_total_edges[n] = node_total_edges.get(n, 0) + 1
+                if avail:
+                    node_avail_edges[n] = node_avail_edges.get(n, 0) + 1
         used = snapshot.occupied_slots.get(e, 0)
         srv = snapshot.active_slots.get(e, 0)
         desc = snapshot.pat_descriptors.get(e)
@@ -345,8 +419,12 @@ def build_hetero_graph(
 
     for f_idx, (fid, flow) in enumerate(sorted(snapshot.flows.items())):
         flow_ids.append(fid)
-        src_ratio = node_avail_edges.get(flow.source, 0) / max(1, node_total_edges.get(flow.source, 1))
-        dst_ratio = node_avail_edges.get(flow.destination, 0) / max(1, node_total_edges.get(flow.destination, 1))
+        if ep_ratios is not None:
+            src_ratio = ep_ratios.get(flow.source, 0.0)
+            dst_ratio = ep_ratios.get(flow.destination, 0.0)
+        else:
+            src_ratio = node_avail_edges.get(flow.source, 0) / max(1, node_total_edges.get(flow.source, 1))
+            dst_ratio = node_avail_edges.get(flow.destination, 0) / max(1, node_total_edges.get(flow.destination, 1))
         if flow.service_path and use_lookahead:
             srv_min_life = min(snapshot.future_lifetime.get(e, 0.0) for e in flow.service_path)
             srv_life_norm = min(srv_min_life / horizon, 1.0)

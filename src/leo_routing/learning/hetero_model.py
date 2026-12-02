@@ -287,14 +287,15 @@ class HeteroDualPathEncoder(nn.Module):
             es_sum = _scatter_sum(c_both, es_idx, 2 * num_edges)
             es_cnt = _scatter_sum(ones_both, es_idx, 2 * num_edges)
 
-            ft_size = num_flows * num_terms
-            ft_sum = _scatter_sum(c_both, ft_idx, ft_size)
-            ft_cnt = _scatter_sum(ones_both, ft_idx, ft_size)
+            # 仅对实际出现的 (flow, terminal) 稀疏键做聚合，避免构造 num_flows * num_terms 稠密张量引发千星合批显存暴涨
+            uniq_ft, inv_ft = torch.unique(ft_idx, return_inverse=True)
+            ft_sum_sparse = _scatter_sum(c_both, inv_ft, uniq_ft.shape[0])
+            ft_cnt_sparse = _scatter_sum(ones_both, inv_ft, uniq_ft.shape[0])
 
             # 容斥原理：sum_{e'!=e, g!=f} = sum_term - sum_{edge,side}(e,s) - sum_{flow,term}(f,t) + self(f,e,s)
             # 因 Edge 强制 i < j，单条边两端终端严格不同，故 (f, e) 在同一终端至多出现一次。
-            inc_msg = term_sum[t_both] - es_sum[es_idx] - ft_sum[ft_idx] + c_both
-            inc_cnt = term_cnt[t_both] - es_cnt[es_idx] - ft_cnt[ft_idx] + 1.0
+            inc_msg = term_sum[t_both] - es_sum[es_idx] - ft_sum_sparse[inv_ft] + c_both
+            inc_cnt = term_cnt[t_both] - es_cnt[es_idx] - ft_cnt_sparse[inv_ft] + 1.0
             inc_msg = inc_msg * (inc_cnt > 0.5).to(inc_msg.dtype)
             total_port_msg = inc_msg[:num_demands] + inc_msg[num_demands:]
             total_port_cnt = inc_cnt[:num_demands] + inc_cnt[num_demands:]
