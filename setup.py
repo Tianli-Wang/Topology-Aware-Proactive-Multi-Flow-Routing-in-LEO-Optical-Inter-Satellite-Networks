@@ -14,8 +14,8 @@ extra_compile_args = (
 
 ext_modules = [
     Extension(
-        name="leo_routing.core._btrdr_cpp",
-        sources=["src/leo_routing/core/_btrdr_cpp.cpp"],
+        name="leo_routing.core.btrdr_search",
+        sources=["src/leo_routing/core/btrdr_search.cpp"],
         language="c++",
         extra_compile_args=extra_compile_args,
     )

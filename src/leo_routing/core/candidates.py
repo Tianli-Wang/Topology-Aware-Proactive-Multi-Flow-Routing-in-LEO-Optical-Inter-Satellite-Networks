@@ -17,15 +17,15 @@ from leo_routing.core.pat import ConditionalRemCDF, joint_max_mean_and_quantile
 
 try:
     import numpy as _np
-    from leo_routing.core import _btrdr_cpp as _btrdr_cpp_ext
+    from leo_routing.core import btrdr_search as _btrdr_search_ext
 except ImportError:  # pragma: no cover - 未编译 C++ 扩展时自动回退至纯 Python A*
     _np = None
-    _btrdr_cpp_ext = None
+    _btrdr_search_ext = None
 
 
 def has_cpp_btrdr() -> bool:
     """返回当前运行时是否已成功加载 C++17 BTRDR 加速扩展。"""
-    return _btrdr_cpp_ext is not None and _np is not None
+    return _btrdr_search_ext is not None and _np is not None
 
 
 def setup_seconds(snapshot: Snapshot, edge: Edge) -> float:
@@ -307,7 +307,7 @@ def _solve_btrdr_fast_cpp(
     eff_mh = -1 if max_hops is None else int(max_hops)
     eff_me = -1 if max_expansions is None else int(max_expansions)
     queries = [(int(s), int(d), int(limit), eff_mh, eff_me) for s, d in search_pairs]
-    raw_batch = _btrdr_cpp_ext.ranked_routes_fast_edges(
+    raw_batch = _btrdr_search_ext.ranked_routes_fast_edges(
         num_nodes,
         u_arr,
         v_arr,
@@ -418,7 +418,7 @@ def _solve_btrdr_fast_frame_cpp(
     eff_mh = -1 if max_hops is None else int(max_hops)
     eff_me = -1 if max_expansions is None else int(max_expansions)
     queries = [(int(s), int(d), int(limit), eff_mh, eff_me) for s, d in search_pairs]
-    raw_batch = _btrdr_cpp_ext.ranked_routes_fast_frame(
+    raw_batch = _btrdr_search_ext.ranked_routes_fast_frame(
         num_nodes,
         frame["u"],
         frame["v"],
@@ -472,7 +472,7 @@ def btrdr_candidate_snapshot(
         and has_cpp_btrdr()
         and capture_probabilities is None
         and snapshot.btrdr_frame is not None
-        and hasattr(_btrdr_cpp_ext, "ranked_routes_fast_frame")
+        and hasattr(_btrdr_search_ext, "ranked_routes_fast_frame")
     ):
         sd_pairs = list(dict.fromkeys((flow.source, flow.destination) for flow in snapshot.flows.values()))
         cache = _solve_btrdr_fast_frame_cpp(

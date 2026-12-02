@@ -1009,9 +1009,9 @@ static PyMethodDef BtrdrCppMethods[] = {
     {nullptr, nullptr, 0, nullptr},
 };
 
-static struct PyModuleDef btrdr_cpp_module = {
+static struct PyModuleDef btrdr_search_module = {
     PyModuleDef_HEAD_INIT,
-    "_btrdr_cpp",
+    "btrdr_search",
     "C++17 加速的 BTRDR A* 批量候选路径搜索引擎。",
     -1,
     BtrdrCppMethods,
@@ -1019,6 +1019,6 @@ static struct PyModuleDef btrdr_cpp_module = {
 
 }  // namespace
 
-PyMODINIT_FUNC PyInit__btrdr_cpp(void) {
-    return PyModule_Create(&btrdr_cpp_module);
+PyMODINIT_FUNC PyInit_btrdr_search(void) {
+    return PyModule_Create(&btrdr_search_module);
 }
