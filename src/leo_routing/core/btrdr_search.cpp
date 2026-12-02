@@ -405,6 +405,33 @@ static PyObject* py_ranked_routes_fast_batch(PyObject* /*self*/, PyObject* args)
     const auto* conflicts = static_cast<const int32_t*>(b_conflicts.view.buf);
     const auto* is_ground = static_cast<const uint8_t*>(b_is_ground.view.buf);
 
+    // 释放 GIL 前校验 CSR 行偏移单调性、终点与邻居节点范围，防止错误输入引发越界崩溃
+    if (indptr[0] != 0 || indptr[num_nodes] != static_cast<int32_t>(m_len)) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "CSR indptr 首尾须满足 indptr[0]==0 且 indptr[num_nodes]==len(neighbors)"
+        );
+        return nullptr;
+    }
+    for (int32_t i = 0; i < num_nodes; ++i) {
+        if (indptr[i] > indptr[i + 1]) {
+            PyErr_SetString(PyExc_ValueError, "CSR indptr 必须单调非降");
+            return nullptr;
+        }
+    }
+    for (Py_ssize_t p = 0; p < m_len; ++p) {
+        if (neighbors[p] < 0 || neighbors[p] >= num_nodes) {
+            PyErr_SetString(PyExc_ValueError, "CSR neighbors 节点索引超出 num_nodes 范围");
+            return nullptr;
+        }
+    }
+    for (const auto& q : parsed_queries) {
+        if (q.source < 0 || q.source >= num_nodes || q.destination < 0 || q.destination >= num_nodes) {
+            PyErr_SetString(PyExc_ValueError, "查询起终点索引超出 num_nodes 范围");
+            return nullptr;
+        }
+    }
+
     std::vector<std::vector<int32_t>> batch_raw;
     batch_raw.resize(static_cast<size_t>(num_queries));
     // 释放 GIL 执行整批反向 Dijkstra 与 A* 路径搜索
@@ -560,6 +587,22 @@ static PyObject* py_ranked_routes_fast_edges(PyObject* /*self*/, PyObject* args)
     const auto* set_arr = static_cast<const double*>(b_set.view.buf);
     const auto* conf_arr = static_cast<const int32_t*>(b_conf.view.buf);
     const auto* is_ground = static_cast<const uint8_t*>(b_is_ground.view.buf);
+
+    // 释放 GIL 前校验每条无向边端点及查询节点范围，避免异常输入越界写入 indptr
+    for (Py_ssize_t eid = 0; eid < e_len; ++eid) {
+        const int32_t u = u_arr[eid];
+        const int32_t v = v_arr[eid];
+        if (u < 0 || u >= num_nodes || v < 0 || v >= num_nodes) {
+            PyErr_SetString(PyExc_ValueError, "无向边端点索引超出 num_nodes 范围");
+            return nullptr;
+        }
+    }
+    for (const auto& q : parsed_queries) {
+        if (q.source < 0 || q.source >= num_nodes || q.destination < 0 || q.destination >= num_nodes) {
+            PyErr_SetString(PyExc_ValueError, "查询起终点索引超出 num_nodes 范围");
+            return nullptr;
+        }
+    }
 
     std::vector<std::vector<int32_t>> batch_raw(static_cast<size_t>(num_queries));
     Py_BEGIN_ALLOW_THREADS

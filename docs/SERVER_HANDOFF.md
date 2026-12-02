@@ -9,7 +9,8 @@
 - **已完成**：
   - 论文 v12 主体环境与算法：`WalkerMegaGeometry`（1,584 星 72×22 星座、36 热门 OD、FOU-PAT 因果模型、连续时间事件驱动仿真）、单一 BTRDR 候选引擎、`Main-Perf` 五方对比与消融、以及 `Proto-Order` 四协议族；
   - Gate 2 两流竞争与协议反转多种子验证，以及 Phase 3 1,584 星本地冒烟联调；
-  - 全量测试 `pytest -q` **137 项全部通过**（`97948dd` 后新增共享内存、C++ BTRDR 及公平性回归测试均已覆盖）。
+  - 迁往服务器前的全部审阅修复与对齐均已落地：C++ 原生入口索引/CSR 越界校验、各轨迹独立派生 `pat_seed`、DGA-IES `elite_state` 深拷贝保存与按 `workers` 对齐交互预算、`setup.py` 可选编译回退与 `--require-cpp` 严格校验；
+  - 全量测试 `pytest -q` 全部通过（含完整列表与 10 路等价并列排序校验、越界/CSR 异常校验、`pat_seed` 独立派生及 `elite_state` 校验）。
 - **待开展（当前正要进入的阶段）**：
   - 在 Linux 多核服务器上开展 **Phase 3 正式全量实验**：三档负载（`configs/v12_phase3_mega_{light,medium,heavy}.json`）× 5 个训练种子（`7, 17, 42, 73, 101`）的训练、`600s` 配对评估（含 `compute_delay` 对照）与 `Proto-Order` 评估。
 
@@ -23,6 +24,7 @@
 | `97948dd` | 修复 4 项公平性与统计严谨性问题：<br>1. **GRouting** 按物理执行顺序使用带前序流占用的下一步图/掩码做 Double-DQN bootstrap；<br>2. **DGA-IES** `_centered_ranks` 对并列回报采用平均秩，消除全员同分伪梯度；<br>3. **评估截尾隔离**（`parallel.py`）：正式汇总仅纳入同一种子组内全部方法均未触及 `hit_max_steps` 且到达指纹严格一致的运行，截尾组进入 `truncated_seeds`；<br>4. **`Proto-Order` 顺位等待分箱**：直接归组环境精确物理积分 `env.flow_waiting_seconds`，保证早/中/晚三箱之和与环境总等待流秒严格守恒。 |
 | `dce4e7f` | 新增 `SharedWalkerGeometryTable`（`multiprocessing.shared_memory` 跨进程只读零拷贝共享 1,584 星帧表，已接入 `parallel.py`、`grouting.py`、`dga_ies.py`、`proto_order.py`）。 |
 | `cf6d1bf` / `b5d3462` | 新增并重命名 C++17 扩展 `leo_routing.core.btrdr_search`（`src/leo_routing/core/btrdr_search.cpp`）：利用 `Snapshot.btrdr_frame` 帧静态底表 + 仅几十条占用边增量覆写 + C++ 原地 CSR 构建与释放 GIL 的批量 Dijkstra/A*，将 1,584 星 BTRDR 从 `98.86 ms/step` 压缩至 `1.74 ms/step`（**`56.97x`**），端到端决策提速 **`9.64x`**。 |
+| 迁移前审阅修复（本轮） | 1. **C++ 边界校验**：`ranked_routes_fast_edges` / `ranked_routes_fast_batch` 在进无锁搜索前校验边端点、CSR `indptr` 单调性与终点、邻居与查询节点范围，越界统一抛 `ValueError`；<br>2. **独立 PAT 随机种子**：`build_env_from_raw` 从轨迹种子派生 `traffic_seed` 与 `pat_seed = seed * 1000003 + 17` 传入 `RoutingEnv(..., pat_seed=...)`，不再共用 `_seed=0`；<br>3. **DGA-IES 预算与精英修复**：`base_vec = theta_param.detach().clone()` 修复 `elite_state` 漂移；`phase3.py` 未传 `--population-size` 时默认按 `workers` 偶数对齐（如 24 workers → 种群 24），使环境交互步数预算与 MAPPO 对齐；<br>4. **可选编译与后端护栏**：`setup.py` 无编译器时允许回退纯 Python（设 `LEO_REQUIRE_CPP_EXT=1` 强制编译）；`phase3.py` 与 `run_phase3_server.sh` 统一记录 `btrdr_backend` 并支持 `--require-cpp`。 |
 
 ---
 
@@ -41,19 +43,22 @@
 
 ## 4. Linux 服务器首次部署与运行 Checklist
 
-### 第一步：编译 C++17 扩展（必做！）
-`.pyd` / `.so` 被 `.gitignore` 忽略，拉取代码后必须在服务器激活对应 Python/Conda 环境并编译 `.so`：
+### 第一步：编译 C++17 扩展与检查共享内存容量（必做！）
+`.pyd` / `.so` 被 `.gitignore` 忽略，拉取代码后必须在服务器激活对应 Python/Conda 环境并编译 `.so`（设 `LEO_REQUIRE_CPP_EXT=1` 确保失败不静默跳过）：
 
 ```bash
-python setup.py build_ext --inplace
+LEO_REQUIRE_CPP_EXT=1 python setup.py build_ext --inplace
 python -c "from leo_routing.core.candidates import has_cpp_btrdr; print('has_cpp_btrdr =', has_cpp_btrdr())"
+df -h /dev/shm
 ```
-**务必确认输出 `has_cpp_btrdr = True`**（即生成 `src/leo_routing/core/btrdr_search.*.so`），否则会静默回退到纯 Python BTRDR。
+**务必确认输出 `has_cpp_btrdr = True`**（即生成 `src/leo_routing/core/btrdr_search.*.so`），且 `/dev/shm` 有充足空闲空间（`DGA-IES` 默认 100 代 × `phase_stride_s=30` 会额外覆盖 2,970 秒几何表）。`scripts/run_phase3_server.sh` 已全量开启 `--require-cpp`，缺失扩展会在启动时立即报错。
 
-### 第二步：单组基准核验与冒烟测试
+### 第二步：单组基准核验、24-worker 共享内存短跑校验（开长任务前先做）
 ```bash
 pytest -q tests/test_phase3_mega_and_baselines.py
-python -m leo_routing.experiment.phase3 benchmark --config configs/v12_phase3_mega_medium.json --workers 24 --device cuda
+python -m leo_routing.experiment.phase3 benchmark --config configs/v12_phase3_mega_medium.json --workers 24 --device cuda --require-cpp
+# 24-worker 短跑确认服务器 /dev/shm 能完整挂载 DGA-IES + 正式几何表规模：
+python -m leo_routing.experiment.phase3 train --config configs/v12_phase3_mega_medium.json --method dga_ies --seed 7 --workers 24 --updates 2 --rollout-steps 4 --phase-stride-s 30 --require-cpp --output /tmp/shm_probe_dga
 ```
 
 ### 第三步：启动 Phase 3 仿真（建议先跑单种子摸底，再跑全量 5 种子）

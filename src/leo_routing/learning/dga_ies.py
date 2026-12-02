@@ -400,7 +400,8 @@ def train_dga_ies(
             for gen in range(config.updates):
                 t0 = perf_counter()
                 eps = torch.randn((half_pop, param_dim), generator=es_rng, dtype=torch.float32)
-                base_vec = theta_param.detach()
+                # 必须深拷贝本代起点中心，防止随后的 optimizer.step() 原地改写 theta_param 时污染 elite_state
+                base_vec = theta_param.detach().clone()
                 # 每代使用共随机数（CRN）配对种子评估正反全部扰动个体，显著压缩 ES 梯度方差
                 gen_env_seed = config.seed + gen * 101
                 gen_order_seed = config.order_seed + gen * 101

@@ -66,6 +66,7 @@ def build_env_from_raw(
     *,
     start_time_offset_s: float = 0.0,
     shared_table_spec: dict | None = None,
+    pat_seed: int | None = None,
 ) -> RoutingEnv:
     """根据纯字典配置构造独立的 RoutingEnv（可供多进程 spawn 安全复用）。"""
     from leo_routing.scenario.mega_constellation import make_mega_constellation
@@ -75,18 +76,21 @@ def build_env_from_raw(
     cfg_copy = deepcopy(raw_config)
     scenario = dict(cfg_copy.get("scenario", {"kind": "small_constellation"}))
     kind = scenario.get("kind", "small_constellation")
+    traffic_seed = int(seed)
+    # 显式从轨迹种子派生独立 PAT 种子（不同实验种子各自独立抽样，同轨迹种子跨方法配对一致）
+    eff_pat_seed = (traffic_seed * 1_000_003 + 17) if pat_seed is None else int(pat_seed)
     if kind == "mega_constellation":
         if start_time_offset_s > 0.0:
             base_offset = float(scenario.get("start_time_offset_s", 0.0))
             scenario["start_time_offset_s"] = base_offset + start_time_offset_s
         default_env, geometry, traffic, resolved_scenario = make_mega_constellation(
-            seed, scenario, shared_table_spec=shared_table_spec
+            traffic_seed, scenario, shared_table_spec=shared_table_spec
         )
     elif kind == "small_constellation":
-        default_env, geometry, traffic, resolved_scenario = make_small_constellation(seed, scenario)
+        default_env, geometry, traffic, resolved_scenario = make_small_constellation(traffic_seed, scenario)
     elif kind == "two_flow":
         default_env, geometry, traffic, resolved_scenario = make_two_flow_contention_scenario(
-            seed, scenario
+            traffic_seed, scenario
         )
     else:
         raise ValueError(f"未知场景类型：{kind}")
@@ -94,8 +98,10 @@ def build_env_from_raw(
     env_dict = {**asdict(default_env), **cfg_copy.get("environment", {})}
     if isinstance(env_dict.get("weights"), dict):
         env_dict["weights"] = CostWeights(**env_dict["weights"])
-    env = RoutingEnv(EnvConfig(**env_dict), geometry, traffic)
+    env = RoutingEnv(EnvConfig(**env_dict), geometry, traffic, pat_seed=eff_pat_seed)
     env.scenario_config = resolved_scenario
+    env.traffic_seed = traffic_seed
+    env.pat_seed = eff_pat_seed
     return env
 
 
@@ -1027,6 +1033,8 @@ def _eval_single_seed_with_env(
     return {
         "method": method_name,
         "seed": int(seed),
+        "traffic_seed": int(getattr(env, "traffic_seed", seed)),
+        "pat_seed": int(getattr(env, "pat_seed", getattr(env, "_seed", 0))),
         "order_seed": order_seed,
         "time_seconds": time_s,
         "steps": int(env_sum["steps"]),

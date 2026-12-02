@@ -23,7 +23,7 @@ from time import perf_counter
 
 import torch
 
-from leo_routing.core.candidates import btrdr_candidate_snapshot
+from leo_routing.core.candidates import btrdr_candidate_snapshot, has_cpp_btrdr
 from leo_routing.core.progress import make_progress
 from leo_routing.learning.dga_ies import DGAIESTrainConfig, train_dga_ies
 from leo_routing.learning.graph import build_hetero_graph
@@ -192,6 +192,7 @@ def run_benchmark(
 
     report = {
         "config": str(config_path),
+        "btrdr_backend": "cpp_btrdr_search" if has_cpp_btrdr() else "python_fallback",
         "satellites": env.geometry.n_sat if hasattr(env.geometry, "n_sat") else len(env.geometry.nodes),
         "total_links_registered": len(env.geometry.edges),
         "active_flows_after_warmup": len(env.flows),
@@ -222,6 +223,16 @@ def run_benchmark(
     return report
 
 
+def _ensure_cpp_backend(require_cpp: bool) -> str:
+    """检查当前激活的 BTRDR 搜索后端；启用严格模式时缺失原生扩展直接报错。"""
+    backend = "cpp_btrdr_search" if has_cpp_btrdr() else "python_fallback"
+    if require_cpp and backend != "cpp_btrdr_search":
+        raise RuntimeError(
+            "已启用 --require-cpp，但 C++17 扩展 btrdr_search 未加载；请先运行 python setup.py build_ext --inplace。"
+        )
+    return backend
+
+
 def run_train_method(
     config_path: Path,
     method: str,
@@ -233,7 +244,7 @@ def run_train_method(
     rollout_steps: int | None = None,
     device: str = "auto",
     phase_stride_s: float = 30.0,
-    population_size: int = 8,
+    population_size: int | None = None,
     show_progress: bool = True,
 ) -> dict:
     """按方法名称启动 Phase 3 并行训练并落盘标准检查点。"""
@@ -325,10 +336,17 @@ def run_train_method(
         )
 
     if method == "dga_ies":
+        # 未显式指定种群大小时按 workers 对齐偶种群，保证 DGA-IES 与 MAPPO 环境交互步数口径一致
+        raw_pop = tr_raw.get("population_size")
+        eff_pop_size = (
+            int(population_size)
+            if population_size is not None
+            else (int(raw_pop) if raw_pop is not None else max(2, (int(workers) // 2) * 2))
+        )
         d_cfg = DGAIESTrainConfig(
             rollout_steps=int(rollout_steps or tr_raw.get("rollout_steps", 16)),
             updates=int(updates or tr_raw.get("updates", 20)),
-            population_size=int(population_size),
+            population_size=eff_pop_size,
             hidden_dim=int(tr_raw.get("hidden_dim", 64)),
             discount_rate=float(tr_raw.get("discount_rate", 0.01)),
             seed=int(seed),
@@ -553,6 +571,7 @@ def main(argv: list[str] | None = None) -> None:
     p_bench.add_argument("--workers", type=int, default=4)
     p_bench.add_argument("--rollout-steps", type=int, default=8)
     p_bench.add_argument("--device", choices=("cpu", "cuda", "auto"), default="auto")
+    p_bench.add_argument("--require-cpp", action="store_true", help="强制要求 C++17 btrdr_search 后端已加载")
     p_bench.add_argument("--no-progress", action="store_true")
 
     p_train = sub.add_parser("train", help="按方法名执行 Phase 3 并行训练")
@@ -579,9 +598,15 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--seed", type=int, default=7)
     p_train.add_argument("--updates", type=int, default=None)
     p_train.add_argument("--rollout-steps", type=int, default=None)
-    p_train.add_argument("--population-size", type=int, default=12)
+    p_train.add_argument(
+        "--population-size",
+        type=int,
+        default=None,
+        help="DGA-IES 种群大小；未指定时按 workers 对齐，保证环境交互步数预算与 MAPPO 一致",
+    )
     p_train.add_argument("--phase-stride-s", type=float, default=30.0)
     p_train.add_argument("--device", choices=("cpu", "cuda", "auto"), default="auto")
+    p_train.add_argument("--require-cpp", action="store_true", help="强制要求 C++17 btrdr_search 后端已加载")
     p_train.add_argument("--no-progress", action="store_true")
 
     p_eval = sub.add_parser("eval", help="在配对种子上并行评估全部基线与检查点")
@@ -601,6 +626,7 @@ def main(argv: list[str] | None = None) -> None:
     p_eval.add_argument("--per-flow-delay-ms", type=float, default=15.0)
     p_eval.add_argument("--base-delay-ms", type=float, default=5.0)
     p_eval.add_argument("--workers", type=int, default=4)
+    p_eval.add_argument("--require-cpp", action="store_true", help="强制要求 C++17 btrdr_search 后端已加载")
     p_eval.add_argument("--no-progress", action="store_true")
 
     p_smoke = sub.add_parser("smoke", help="本地 1584 星五方方法端到端验证（CUDA + 多进程）")
@@ -635,6 +661,7 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
     if args.command == "benchmark":
+        _ensure_cpp_backend(bool(args.require_cpp))
         rep = run_benchmark(
             args.config,
             workers=args.workers,
@@ -644,6 +671,8 @@ def main(argv: list[str] | None = None) -> None:
         )
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     elif args.command == "train":
+        backend = _ensure_cpp_backend(bool(args.require_cpp))
+        print(f"[phase3] train method={args.method} btrdr_backend={backend}", flush=True)
         res = run_train_method(
             args.config,
             args.method,
@@ -659,6 +688,8 @@ def main(argv: list[str] | None = None) -> None:
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.command == "eval":
+        backend = _ensure_cpp_backend(bool(args.require_cpp))
+        print(f"[phase3] eval btrdr_backend={backend}", flush=True)
         raw = _load_raw_config(args.config)
         methods: dict[str, dict] = {}
         if args.include_btrdr_rand and not args.no_btrdr_rand:

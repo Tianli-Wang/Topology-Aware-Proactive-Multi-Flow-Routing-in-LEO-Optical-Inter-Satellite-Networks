@@ -720,7 +720,8 @@ def test_btrdr_cpp_matches_python_fast_mode_scores():
             for fid in py_snap.candidates:
                 cpp_paths = cpp_snap.candidates[fid]
                 py_paths = py_snap.candidates[fid]
-                assert len(cpp_paths) == len(py_paths)
+                # 校验完整有序候选列表一致，防止替补路径变化被漏检
+                assert cpp_paths == py_paths
                 if py_paths:
                     assert _mixed_score(snap, cpp_paths[0], use_lookahead=lookahead_flag) == pytest.approx(
                         _mixed_score(snap, py_paths[0], use_lookahead=lookahead_flag), rel=1e-6, abs=1e-9
@@ -781,3 +782,214 @@ def test_shared_walker_geometry_table_zero_copy_and_offset_slice():
         # 退出 with 释放共享内存前主动解除子视图导出指针，验证 Windows 下无 BufferError
         geom_shared.close()
     geom_standalone.close()
+
+
+def test_btrdr_cpp_bounds_validation_and_tie_breaking():
+    """验证 C++17 原生入口对越界索引/非法 CSR 抛 ValueError，以及 9+ 等价路径竞争 Top-8 时顺序与 Python 一致。"""
+    from array import array
+    from leo_routing.core import btrdr_search
+    from leo_routing.core.models import LinkState, Snapshot
+
+    # 1) ranked_routes_fast_edges 端点越界与查询越界检查
+    with pytest.raises(ValueError):
+        btrdr_search.ranked_routes_fast_edges(
+            4,
+            array("i", [0]),
+            array("i", [5]),
+            array("i", [0]),
+            array("i", [0]),
+            array("d", [1.0]),
+            array("d", [0.0]),
+            array("i", [0]),
+            bytearray(4),
+            [(0, 1, 4, 8, 100)],
+            1.0,
+        )
+    with pytest.raises(ValueError):
+        btrdr_search.ranked_routes_fast_edges(
+            4,
+            array("i", [0]),
+            array("i", [1]),
+            array("i", [0]),
+            array("i", [0]),
+            array("d", [1.0]),
+            array("d", [0.0]),
+            array("i", [0]),
+            bytearray(4),
+            [(0, 9, 4, 8, 100)],
+            1.0,
+        )
+
+    # 2) ranked_routes_fast_batch 非单调 indptr / 终点不等长 / 越界邻居检查
+    with pytest.raises(ValueError):
+        btrdr_search.ranked_routes_fast_batch(
+            3,
+            array("i", [0, 2, 1, 2]),
+            array("i", [1, 0]),
+            array("i", [0, 0]),
+            array("i", [0, 0]),
+            array("i", [0, 0]),
+            array("d", [1.0, 1.0]),
+            array("d", [0.0, 0.0]),
+            array("i", [0, 0]),
+            bytearray(3),
+            [(0, 1, 4, 8, 100)],
+            1.0,
+        )
+    with pytest.raises(ValueError):
+        btrdr_search.ranked_routes_fast_batch(
+            2,
+            array("i", [0, 1, 1]),
+            array("i", [1, 0]),
+            array("i", [0, 0]),
+            array("i", [0, 0]),
+            array("i", [0, 0]),
+            array("d", [1.0, 1.0]),
+            array("d", [0.0, 0.0]),
+            array("i", [0, 0]),
+            bytearray(2),
+            [(0, 1, 4, 8, 100)],
+            1.0,
+        )
+    with pytest.raises(ValueError):
+        btrdr_search.ranked_routes_fast_batch(
+            2,
+            array("i", [0, 1, 2]),
+            array("i", [1, 7]),
+            array("i", [0, 0]),
+            array("i", [0, 0]),
+            array("i", [0, 0]),
+            array("d", [1.0, 1.0]),
+            array("d", [0.0, 0.0]),
+            array("i", [0, 0]),
+            bytearray(2),
+            [(0, 1, 4, 8, 100)],
+            1.0,
+        )
+
+    # 3) 10 条等代价简单路径中 1 条存在端口冲突、其余 9 条纯并列竞争前 8 名，验证 C++ 与 Python 排序严格一致
+    links = {}
+    available = {}
+    distance_m = {}
+    lifetime = {}
+    pat_s = {}
+    for r in range(1, 11):
+        e1 = Edge(0, r, r, 0)
+        e2 = Edge(r, 1, 11, r)
+        for e in (e1, e2):
+            links[e] = LinkState(e)
+            available[e] = True
+            distance_m[e] = 1_000_000.0
+            lifetime[e] = 100.0
+            pat_s[e] = 2.0
+    # 用不可见已占用边占住 (0, 2) 端口，使 r=2 路径冲突计数为 1，其余 9 条路径纯并列抢 8 个槽位
+    occ_edge = Edge(0, 2, 12, 0)
+    links[occ_edge] = LinkState(occ_edge, LinkStatus.ACTIVE, 0.0)
+    available[occ_edge] = False
+    distance_m[occ_edge] = 1_000_000.0
+    lifetime[occ_edge] = 100.0
+    pat_s[occ_edge] = 2.0
+
+    snap = Snapshot(
+        time=0.0,
+        step_index=0,
+        links=links,
+        flows={1: Flow(1, 0, 11, 0.0, 1e6, 1e6, 1e6)},
+        candidates={},
+        available=available,
+        future_lifetime=lifetime,
+        horizon=300.0,
+        phase=0.0,
+        distance_m=distance_m,
+        ground_nodes=frozenset((0, 11)),
+        pat_duration_s=pat_s,
+    )
+    cpp_paths = btrdr_candidate_snapshot(
+        snap, max_paths=8, fast_mode=True, use_cpp=True
+    ).candidates[1]
+    py_paths = btrdr_candidate_snapshot(
+        snap, max_paths=8, fast_mode=True, use_cpp=False
+    ).candidates[1]
+    assert len(cpp_paths) == 8
+    assert cpp_paths == py_paths
+    assert all(Edge(0, 2, 2, 0) not in p for p in cpp_paths)
+
+
+def test_pat_seed_derived_per_trajectory_and_paired_across_methods():
+    """验证 build_env_from_raw 从轨迹种子显式派生独立 PAT 种子：同种子配对一致，换种子发生变化。"""
+    from leo_routing.learning.parallel import build_env_from_raw
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "constellation_small.json"
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw.setdefault("environment", {})["pat_mode"] = "fou"
+
+    e201_a = build_env_from_raw(201, raw)
+    e201_b = build_env_from_raw(201, raw)
+    e202 = build_env_from_raw(202, raw)
+
+    assert e201_a.pat_seed == e201_b.pat_seed
+    assert e201_a.pat_seed != e202.pat_seed
+    assert e201_a._seed != 0 and e202._seed != 0
+
+    edge = next(iter(e201_a.geometry.edges))
+    assert e201_a._sample_attempt(edge) == e201_b._sample_attempt(edge)
+    samples_201 = [e201_a._sample_attempt(e) for e in list(e201_a.geometry.edges)[:8]]
+    samples_202 = [e202._sample_attempt(e) for e in list(e202.geometry.edges)[:8]]
+    assert samples_201 != samples_202
+
+
+def test_dga_ies_elite_state_uses_pre_step_center(tmp_path: Path):
+    """验证 DGA-IES 保存的 elite_state 精确等于更新前中心+最优扰动，且默认种群按 workers 对齐。"""
+    from torch.nn.utils import parameters_to_vector
+    from leo_routing.learning.dga_ies import DeepGraphAttentionPolicy
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "v12_rl_small.json"
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    # 1) 验证默认 population_size=None 在 run_train_method 下自动按 workers 对齐预算
+    out_align = tmp_path / "dga_align"
+    sum_align = run_train_method(
+        cfg_path, "dga_ies", out_align, workers=4, seed=7, updates=1, rollout_steps=4, show_progress=False
+    )
+    assert sum_align["config"]["population_size"] == 4
+    assert sum_align["total_steps"] == 4 * 1 * 4
+
+    # 2) 验证 elite_state 来自更新前中心 base_vec + delta_vec，而非更新后的 theta_param
+    out_elite = tmp_path / "dga_elite"
+    cfg = DGAIESTrainConfig(
+        rollout_steps=6,
+        updates=1,
+        population_size=4,
+        hidden_dim=16,
+        num_heads=2,
+        num_layers=1,
+        learning_rate=0.5,
+        sigma_init=0.25,
+        seed=7,
+    )
+    train_dga_ies(raw, cfg, out_elite, num_workers=1, show_progress=False)
+
+    torch.manual_seed(cfg.seed)
+    init_policy = DeepGraphAttentionPolicy(
+        hidden_dim=cfg.hidden_dim, num_heads=cfg.num_heads, num_layers=cfg.num_layers
+    ).to("cpu")
+    theta_0 = parameters_to_vector(init_policy.parameters()).detach().clone()
+    es_rng = torch.Generator(device="cpu")
+    es_rng.manual_seed(cfg.seed + 997)
+    eps = torch.randn((2, theta_0.numel()), generator=es_rng, dtype=torch.float32)
+    cands = [
+        theta_0 + cfg.sigma_init * eps[0],
+        theta_0 - cfg.sigma_init * eps[0],
+        theta_0 + cfg.sigma_init * eps[1],
+        theta_0 - cfg.sigma_init * eps[1],
+    ]
+
+    ckpt = torch.load(out_elite / "checkpoint.pt", map_location="cpu", weights_only=True)
+    elite_p = DeepGraphAttentionPolicy(
+        hidden_dim=cfg.hidden_dim, num_heads=cfg.num_heads, num_layers=cfg.num_layers
+    ).to("cpu")
+    elite_p.load_state_dict(ckpt["elite_state"])
+    elite_vec = parameters_to_vector(elite_p.parameters()).detach()
+
+    min_err = min(float(torch.max(torch.abs(elite_vec - c)).item()) for c in cands)
+    assert min_err < 1e-6

@@ -38,7 +38,7 @@ class RoutingEnv:
     单位统一为秒、米、bit、bit/s；终端和卫星编号在代码内从零开始。
     """
 
-    def __init__(self, config: EnvConfig, geometry, traffic, *, sample_pat=None):
+    def __init__(self, config: EnvConfig, geometry, traffic, *, sample_pat=None, pat_seed: int | None = None):
         """可选采样器返回本次 PAT 的停止时长与成败，结果仅供环境结算。"""
         self.config = config
         self.geometry = geometry
@@ -49,7 +49,9 @@ class RoutingEnv:
             if (sample_pat is None and config.pat_mode == "fou")
             else None
         )
-        self._seed = 0
+        # 显式支持独立 PAT 种子；未传时默认 0 以兼容单场景历史测试
+        self._seed = 0 if pat_seed is None else int(pat_seed)
+        self.pat_seed = self._seed
         self.channel_slots = config.channel_slots
         if self.channel_slots is None and config.event_driven:
             self.channel_slots = 4
@@ -66,7 +68,8 @@ class RoutingEnv:
         self._seen_ids: set[int] = set()
         self.traffic.reset(seed)
         if seed is not None:
-            self._seed = seed
+            self._seed = int(seed)
+            self.pat_seed = self._seed
         self._pat_attempts: Counter[Edge] = Counter()
         # 逐物理边统计 PAT 启动次数（含确定性与随机 PAT），不改变全网 totals["pat_starts"] 口径。
         self.edge_pat_starts: Counter[Edge] = Counter()

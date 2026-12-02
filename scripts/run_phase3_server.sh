@@ -31,11 +31,12 @@ fi
 echo "=== Phase 3 服务器运行配置 ==="
 echo "Tier=${TIER} | Config=${CONFIG} | GPU=${GPU_ID} | NUMA=${NUMA_NODE} | Workers=${WORKERS}"
 echo "Output Root=${OUT_ROOT}"
+df -h /dev/shm || true
 mkdir -p "${OUT_ROOT}"
 
-# 0) 吞吐与显存基准校验
+# 0) 吞吐与显存基准校验（强制要求 C++17 btrdr_search 扩展已加载）
 ${RUN_PREFIX} python -m leo_routing.experiment.phase3 benchmark \
-  --config "${CONFIG}" --workers "${WORKERS}" --device cuda \
+  --config "${CONFIG}" --workers "${WORKERS}" --device cuda --require-cpp \
   | tee "${OUT_ROOT}/benchmark.json"
 
 # 1) Main-Perf 多种子训练与 600s 配对评估
@@ -49,6 +50,7 @@ for SEED in ${SEEDS}; do
       --seed "${SEED}" \
       --workers "${WORKERS}" \
       --device cuda \
+      --require-cpp \
       --output "${OUT_DIR}"
   done
 
@@ -57,6 +59,7 @@ for SEED in ${SEEDS}; do
     --output "${OUT_ROOT}/eval/train_seed_${SEED}" \
     --workers "${WORKERS}" \
     --until 600.0 \
+    --require-cpp \
     --seeds 201 202 203 204 205 \
     --order-seeds 17 29 43 \
     --checkpoint "hetero_mappo=${OUT_ROOT}/train/hetero_mappo/seed_${SEED}/checkpoint.pt" \
@@ -72,6 +75,7 @@ for SEED in ${SEEDS}; do
       --output "${OUT_ROOT}/eval_compute_delay/train_seed_${SEED}" \
       --workers "${WORKERS}" \
       --until 600.0 \
+      --require-cpp \
       --seeds 201 202 203 204 205 \
       --order-seeds 17 29 43 \
       --compute-delay-mode measured \
@@ -92,6 +96,7 @@ for SEED in ${SEEDS}; do
         --seed "${SEED}" \
         --workers "${WORKERS}" \
         --device cuda \
+        --require-cpp \
         --output "${POUT_DIR}"
     done
 
@@ -100,6 +105,7 @@ for SEED in ${SEEDS}; do
       --output "${OUT_ROOT}/eval_proto/train_seed_${SEED}" \
       --workers "${WORKERS}" \
       --until 600.0 \
+      --require-cpp \
       --seeds 201 202 203 204 205 \
       --order-seeds 17 29 43 \
       --no-btrdr-rand \
