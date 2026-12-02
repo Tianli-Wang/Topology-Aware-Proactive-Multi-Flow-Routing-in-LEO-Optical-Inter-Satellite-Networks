@@ -163,3 +163,5 @@ class Snapshot:
     angular_rate_rad_s: dict[Edge, float] = field(default_factory=dict)
     pat_descriptors: dict[Edge, Any] = field(default_factory=dict)
     relay_processing_s: float = 0.0
+    # 巨型星座几何帧静态压缩缓存（仅供 C++ BTRDR 增量覆盖路径只读复用，外部勿修改）
+    btrdr_frame: dict[str, Any] | None = None

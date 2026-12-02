@@ -671,6 +671,322 @@ static PyObject* py_ranked_routes_fast_edges(PyObject* /*self*/, PyObject* args)
     return outer;
 }
 
+static PyObject* py_ranked_routes_fast_frame(PyObject* /*self*/, PyObject* args) {
+    int32_t num_nodes = 0;
+    PyObject* u_obj = nullptr;
+    PyObject* v_obj = nullptr;
+    PyObject* k_obj = nullptr;
+    PyObject* m_obj = nullptr;
+    PyObject* base_add_obj = nullptr;
+    PyObject* base_setup_obj = nullptr;
+    PyObject* boundary_end_obj = nullptr;
+    PyObject* is_ground_obj = nullptr;
+    PyObject* overrides_obj = nullptr;
+    PyObject* occ_terms_obj = nullptr;
+    double cur_time = 0.0;
+    double horizon = 0.0;
+    int use_lookahead = 1;
+    PyObject* queries_obj = nullptr;
+    double setup_weight = 1.0;
+
+    if (!PyArg_ParseTuple(
+            args,
+            "iOOOOOOOOOOddiOd",
+            &num_nodes,
+            &u_obj,
+            &v_obj,
+            &k_obj,
+            &m_obj,
+            &base_add_obj,
+            &base_setup_obj,
+            &boundary_end_obj,
+            &is_ground_obj,
+            &overrides_obj,
+            &occ_terms_obj,
+            &cur_time,
+            &horizon,
+            &use_lookahead,
+            &queries_obj,
+            &setup_weight
+        )) {
+        return nullptr;
+    }
+
+    BufferGuard b_u, b_v, b_k, b_m, b_add, b_set, b_bnd, b_is_ground;
+    if (!b_u.acquire(u_obj, sizeof(int32_t)) ||
+        !b_v.acquire(v_obj, sizeof(int32_t)) ||
+        !b_k.acquire(k_obj, sizeof(int32_t)) ||
+        !b_m.acquire(m_obj, sizeof(int32_t)) ||
+        !b_add.acquire(base_add_obj, sizeof(double)) ||
+        !b_set.acquire(base_setup_obj, sizeof(double)) ||
+        !b_bnd.acquire(boundary_end_obj, sizeof(double)) ||
+        !b_is_ground.acquire(is_ground_obj, sizeof(uint8_t))) {
+        return nullptr;
+    }
+    if (num_nodes <= 0 || b_is_ground.view.len != static_cast<Py_ssize_t>(num_nodes)) {
+        PyErr_SetString(PyExc_ValueError, "节点数与 is_ground 长度不匹配");
+        return nullptr;
+    }
+    const Py_ssize_t e_len = b_u.view.len / static_cast<Py_ssize_t>(sizeof(int32_t));
+    if (b_v.view.len / static_cast<Py_ssize_t>(sizeof(int32_t)) != e_len ||
+        b_k.view.len / static_cast<Py_ssize_t>(sizeof(int32_t)) != e_len ||
+        b_m.view.len / static_cast<Py_ssize_t>(sizeof(int32_t)) != e_len ||
+        b_add.view.len / static_cast<Py_ssize_t>(sizeof(double)) != e_len ||
+        b_set.view.len / static_cast<Py_ssize_t>(sizeof(double)) != e_len ||
+        b_bnd.view.len / static_cast<Py_ssize_t>(sizeof(double)) != e_len) {
+        PyErr_SetString(PyExc_ValueError, "帧级静态边属性数组长度不一致");
+        return nullptr;
+    }
+
+    // 解析几十条被占用边的增量覆写列表与终端占用冲突列表
+    struct EdgeOverride {
+        int32_t idx;
+        double add;
+        double setup;
+    };
+    PyObject* overrides_seq = PySequence_Fast(overrides_obj, "overrides 必须是序列");
+    if (!overrides_seq) {
+        return nullptr;
+    }
+    const Py_ssize_t num_overrides = PySequence_Fast_GET_SIZE(overrides_seq);
+    PyObject** override_items = PySequence_Fast_ITEMS(overrides_seq);
+    std::vector<EdgeOverride> parsed_overrides;
+    parsed_overrides.reserve(static_cast<size_t>(num_overrides));
+    for (Py_ssize_t oi = 0; oi < num_overrides; ++oi) {
+        int32_t idx = -1;
+        double oa = 0.0, os = 0.0;
+        if (!PyArg_ParseTuple(override_items[oi], "idd", &idx, &oa, &os)) {
+            Py_DECREF(overrides_seq);
+            return nullptr;
+        }
+        parsed_overrides.push_back(EdgeOverride{idx, oa, os});
+    }
+    Py_DECREF(overrides_seq);
+
+    struct OccTerm {
+        int32_t node;
+        int32_t port;
+        int32_t occ_eid;
+    };
+    PyObject* occ_seq = PySequence_Fast(occ_terms_obj, "occ_terms 必须是序列");
+    if (!occ_seq) {
+        return nullptr;
+    }
+    const Py_ssize_t num_occ = PySequence_Fast_GET_SIZE(occ_seq);
+    PyObject** occ_items = PySequence_Fast_ITEMS(occ_seq);
+    std::vector<OccTerm> parsed_occ_terms;
+    parsed_occ_terms.reserve(static_cast<size_t>(num_occ));
+    for (Py_ssize_t ti = 0; ti < num_occ; ++ti) {
+        int32_t node = -1, port = -1, occ_eid = -1;
+        if (!PyArg_ParseTuple(occ_items[ti], "iii", &node, &port, &occ_eid)) {
+            Py_DECREF(occ_seq);
+            return nullptr;
+        }
+        parsed_occ_terms.push_back(OccTerm{node, port, occ_eid});
+    }
+    Py_DECREF(occ_seq);
+
+    PyObject* queries_seq = PySequence_Fast(queries_obj, "queries 必须是序列");
+    if (!queries_seq) {
+        return nullptr;
+    }
+    const Py_ssize_t num_queries = PySequence_Fast_GET_SIZE(queries_seq);
+    PyObject** query_items = PySequence_Fast_ITEMS(queries_seq);
+    struct QuerySpec {
+        int32_t source;
+        int32_t destination;
+        int32_t limit;
+        int32_t max_hops;
+        int32_t max_expansions;
+    };
+    std::vector<QuerySpec> parsed_queries;
+    parsed_queries.reserve(static_cast<size_t>(num_queries));
+    for (Py_ssize_t qi = 0; qi < num_queries; ++qi) {
+        int32_t src = 0, dst = 0, lim = 0, mh = -1, me = -1;
+        if (!PyArg_ParseTuple(query_items[qi], "iiiii", &src, &dst, &lim, &mh, &me)) {
+            Py_DECREF(queries_seq);
+            return nullptr;
+        }
+        parsed_queries.push_back(QuerySpec{src, dst, lim, mh, me});
+    }
+    Py_DECREF(queries_seq);
+
+    const auto* u_arr = static_cast<const int32_t*>(b_u.view.buf);
+    const auto* v_arr = static_cast<const int32_t*>(b_v.view.buf);
+    const auto* k_arr = static_cast<const int32_t*>(b_k.view.buf);
+    const auto* m_arr = static_cast<const int32_t*>(b_m.view.buf);
+    const auto* base_add_ptr = static_cast<const double*>(b_add.view.buf);
+    const auto* base_setup_ptr = static_cast<const double*>(b_set.view.buf);
+    const auto* boundary_end_ptr = static_cast<const double*>(b_bnd.view.buf);
+    const auto* is_ground = static_cast<const uint8_t*>(b_is_ground.view.buf);
+
+    std::vector<std::vector<int32_t>> batch_raw(static_cast<size_t>(num_queries));
+    Py_BEGIN_ALLOW_THREADS
+    // 拷贝底表静态权值并就地应用数十条增量覆写，随后在 C++ 内补足 1/life 与 CSR 构建
+    std::vector<double> add(base_add_ptr, base_add_ptr + e_len);
+    std::vector<double> set(base_setup_ptr, base_setup_ptr + e_len);
+    for (const auto& ov : parsed_overrides) {
+        if (ov.idx >= 0 && ov.idx < e_len) {
+            add[static_cast<size_t>(ov.idx)] = ov.add;
+            set[static_cast<size_t>(ov.idx)] = ov.setup;
+        }
+    }
+
+    std::vector<uint8_t> keep(static_cast<size_t>(e_len), 0);
+    std::vector<int32_t> indptr(static_cast<size_t>(num_nodes) + 1, 0);
+    for (Py_ssize_t eid = 0; eid < e_len; ++eid) {
+        const double a = add[static_cast<size_t>(eid)];
+        double s = set[static_cast<size_t>(eid)];
+        if (!std::isfinite(a) || !std::isfinite(s)) {
+            continue;
+        }
+        if (use_lookahead != 0) {
+            double life = boundary_end_ptr[eid] - cur_time;
+            if (life < 0.0) {
+                life = 0.0;
+            }
+            if (life > horizon) {
+                life = horizon;
+            }
+            if (life <= 0.0) {
+                continue;
+            }
+            s += 1.0 / life;
+            set[static_cast<size_t>(eid)] = s;
+        }
+        const int32_t u = u_arr[eid];
+        const int32_t v = v_arr[eid];
+        if (u < 0 || u >= num_nodes || v < 0 || v >= num_nodes) {
+            continue;
+        }
+        keep[static_cast<size_t>(eid)] = 1;
+        ++indptr[static_cast<size_t>(u) + 1];
+        ++indptr[static_cast<size_t>(v) + 1];
+    }
+    for (int32_t i = 0; i < num_nodes; ++i) {
+        indptr[static_cast<size_t>(i) + 1] += indptr[static_cast<size_t>(i)];
+    }
+
+    const size_t total_dir = static_cast<size_t>(indptr[static_cast<size_t>(num_nodes)]);
+    std::vector<int32_t> neighbors(total_dir);
+    std::vector<int32_t> edge_ids(total_dir);
+    std::vector<int32_t> u_ports(total_dir);
+    std::vector<int32_t> v_ports(total_dir);
+    std::vector<double> additives(total_dir);
+    std::vector<double> setups(total_dir);
+    std::vector<int32_t> conflicts(total_dir, 0);
+    std::vector<int32_t> cursor = indptr;
+
+    for (Py_ssize_t eid = 0; eid < e_len; ++eid) {
+        if (!keep[static_cast<size_t>(eid)]) {
+            continue;
+        }
+        const int32_t u = u_arr[eid];
+        const int32_t v = v_arr[eid];
+        const int32_t k = k_arr[eid];
+        const int32_t m = m_arr[eid];
+        const double a = add[static_cast<size_t>(eid)];
+        const double s = set[static_cast<size_t>(eid)];
+
+        const size_t pu = static_cast<size_t>(cursor[static_cast<size_t>(u)]++);
+        neighbors[pu] = v;
+        edge_ids[pu] = static_cast<int32_t>(eid);
+        u_ports[pu] = k;
+        v_ports[pu] = m;
+        additives[pu] = a;
+        setups[pu] = s;
+
+        const size_t pv = static_cast<size_t>(cursor[static_cast<size_t>(v)]++);
+        neighbors[pv] = u;
+        edge_ids[pv] = static_cast<int32_t>(eid);
+        u_ports[pv] = m;
+        v_ports[pv] = k;
+        additives[pv] = a;
+        setups[pv] = s;
+    }
+
+    // 仅扫描被占用终端对应节点的邻接边（每节点 ~5 条边）累计精确端口冲突数
+    if (!parsed_occ_terms.empty() && e_len > 0) {
+        std::vector<int32_t> edge_conf(static_cast<size_t>(e_len), 0);
+        for (const auto& ot : parsed_occ_terms) {
+            if (ot.node < 0 || ot.node >= num_nodes) {
+                continue;
+            }
+            const int32_t beg = indptr[static_cast<size_t>(ot.node)];
+            const int32_t end = indptr[static_cast<size_t>(ot.node) + 1];
+            for (int32_t pos = beg; pos < end; ++pos) {
+                if (u_ports[static_cast<size_t>(pos)] == ot.port &&
+                    edge_ids[static_cast<size_t>(pos)] != ot.occ_eid) {
+                    ++edge_conf[static_cast<size_t>(edge_ids[static_cast<size_t>(pos)])];
+                }
+            }
+        }
+        for (size_t pos = 0; pos < total_dir; ++pos) {
+            conflicts[pos] = edge_conf[static_cast<size_t>(edge_ids[pos])];
+        }
+    }
+
+    std::vector<double> lower_buf(static_cast<size_t>(num_nodes));
+    for (Py_ssize_t qi = 0; qi < num_queries; ++qi) {
+        const auto& q = parsed_queries[static_cast<size_t>(qi)];
+        batch_raw[static_cast<size_t>(qi)] = solve_single_query(
+            num_nodes,
+            indptr.data(),
+            neighbors.data(),
+            edge_ids.data(),
+            u_ports.data(),
+            v_ports.data(),
+            additives.data(),
+            setups.data(),
+            conflicts.data(),
+            is_ground,
+            q.source,
+            q.destination,
+            q.limit,
+            q.max_hops,
+            q.max_expansions,
+            setup_weight,
+            lower_buf
+        );
+    }
+    Py_END_ALLOW_THREADS
+
+    PyObject* outer = PyList_New(num_queries);
+    if (!outer) {
+        return nullptr;
+    }
+    for (Py_ssize_t qi = 0; qi < num_queries; ++qi) {
+        const auto& flat = batch_raw[static_cast<size_t>(qi)];
+        PyObject* q_paths = PyList_New(0);
+        if (!q_paths) {
+            Py_DECREF(outer);
+            return nullptr;
+        }
+        size_t pos = 0;
+        while (pos < flat.size()) {
+            const int32_t plen = flat[pos++];
+            PyObject* tup = PyTuple_New(plen);
+            if (!tup) {
+                Py_DECREF(q_paths);
+                Py_DECREF(outer);
+                return nullptr;
+            }
+            for (int32_t k = 0; k < plen; ++k) {
+                PyTuple_SET_ITEM(tup, k, PyLong_FromLong(flat[pos++]));
+            }
+            if (PyList_Append(q_paths, tup) != 0) {
+                Py_DECREF(tup);
+                Py_DECREF(q_paths);
+                Py_DECREF(outer);
+                return nullptr;
+            }
+            Py_DECREF(tup);
+        }
+        PyList_SET_ITEM(outer, qi, q_paths);
+    }
+    return outer;
+}
+
 static PyMethodDef BtrdrCppMethods[] = {
     {
         "ranked_routes_fast_batch",
@@ -683,6 +999,12 @@ static PyMethodDef BtrdrCppMethods[] = {
         py_ranked_routes_fast_edges,
         METH_VARARGS,
         "直接从无向边缓冲在 C++ 内构造 CSR 并批量求解 Top-K 路径（释放 GIL）。",
+    },
+    {
+        "ranked_routes_fast_frame",
+        py_ranked_routes_fast_frame,
+        METH_VARARGS,
+        "从按帧静态缓存数组 + 占用边增量覆写直接构建 CSR 并批量求解 Top-K 路径（释放 GIL）。",
     },
     {nullptr, nullptr, 0, nullptr},
 };

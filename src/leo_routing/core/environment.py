@@ -159,6 +159,7 @@ class RoutingEnv:
             future_lifetime = frame_data["future_lifetime"]
             nominal = frame_data["pat_duration_s"]
             pat_descriptors = frame_data["pat_descriptors"]
+            btrdr_frame = frame_data.get("btrdr_frame")
             for e in edges:
                 self._ensure_link(e)
             for e in self._occupied:
@@ -233,6 +234,7 @@ class RoutingEnv:
                         pat_descriptors[e] = desc
                         nominal[e] = desc.nominal_mean_s()
             links = {e: LinkState(e, self.links[e].status, self.links[e].remaining_pat) for e in sorted(edges)}
+            btrdr_frame = None
 
         slots = self._slot_counts()
         if self._fou_model is not None:
@@ -267,6 +269,7 @@ class RoutingEnv:
             angular_rate_rad_s=angular_rates,
             pat_descriptors=pat_descriptors,
             relay_processing_s=self.config.relay_processing_s,
+            btrdr_frame=btrdr_frame,
         )
         if not self.config.generate_candidates or not snapshot.flows:
             return snapshot

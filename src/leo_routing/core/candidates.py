@@ -325,6 +325,122 @@ def _solve_btrdr_fast_cpp(
     return results
 
 
+def _solve_btrdr_fast_frame_cpp(
+    snapshot: Snapshot,
+    proc_s: float,
+    sd_pairs: list[tuple[int, int]],
+    *,
+    limit: int,
+    max_hops: int | None,
+    max_expansions: int | None,
+    use_lookahead: bool,
+) -> dict[tuple[int, int], list[Path]]:
+    """复用几何帧静态数组并在几十条占用边上增量覆写，直接由 C++17 完成 A* 搜索。"""
+    if snapshot.light_speed <= 0 or snapshot.delta_t <= 0:
+        raise ValueError("光速和决策间隔必须为正")
+    results: dict[tuple[int, int], list[Path]] = {}
+    search_pairs: list[tuple[int, int]] = []
+    for src, dst in sd_pairs:
+        if src == dst:
+            results[(src, dst)] = [()]
+        else:
+            search_pairs.append((src, dst))
+    if not search_pairs:
+        return results
+
+    frame = snapshot.btrdr_frame
+    assert frame is not None
+    edges = frame["edges"]
+    if not edges:
+        for pair in search_pairs:
+            results[pair] = []
+        return results
+
+    scale_key = (float(snapshot.light_speed), float(proc_s))
+    scaled = frame["scaled_cache"].get(scale_key)
+    if scaled is None:
+        prop_proc = frame["dist_m"] / float(snapshot.light_speed) + float(proc_s)
+        base_add = prop_proc + frame["neg_log_prob"]
+        scaled = (prop_proc, base_add)
+        frame["scaled_cache"][scale_key] = scaled
+    else:
+        prop_proc, base_add = scaled
+
+    edge_to_idx = frame["edge_to_idx"]
+    links = snapshot.links
+    descs = snapshot.pat_descriptors
+    elapsed_map = snapshot.pat_elapsed_s
+    overrides: list[tuple[int, float, float]] = []
+    occupied_map: dict[tuple[int, int], int] = {}
+
+    for edge in snapshot.occupied_slots:
+        state = links.get(edge)
+        if state is None:
+            continue
+        idx = edge_to_idx.get(edge)
+        if state.status != LinkStatus.OFF:
+            occ_eid = -1 if idx is None else int(idx)
+            occupied_map[(edge.i, edge.k)] = occ_eid
+            occupied_map[(edge.j, edge.m)] = occ_eid
+        if idx is None:
+            continue
+        if state.status == LinkStatus.ACTIVE:
+            overrides.append((int(idx), float(prop_proc[idx]), 0.0))
+        elif state.status == LinkStatus.PAT:
+            desc = descs.get(edge)
+            if desc is not None:
+                prob = desc.scan_success_prob
+                if not math.isfinite(prob) or not 0 <= prob <= 1:
+                    raise ValueError("BTRDR 捕获概率须位于 [0, 1]")
+                new_add = math.inf if prob == 0.0 else float(prop_proc[idx]) - math.log(prob)
+                age = elapsed_map.get(edge, 0.0)
+                new_setup = float(desc.conditional_rem_cdf(age).mean())
+            else:
+                new_add = float(prop_proc[idx])
+                new_setup = float(setup_seconds(snapshot, edge))
+            overrides.append((int(idx), new_add, new_setup))
+
+    occ_terms = [(node, port, occ_eid) for (node, port), occ_eid in occupied_map.items()]
+
+    num_nodes = int(frame["num_nodes"])
+    is_ground = frame["is_ground"]
+    max_flow_node = max(max(s, d) for s, d in search_pairs)
+    if max_flow_node >= num_nodes:
+        ext_nodes = max_flow_node + 1
+        ext_ground = bytearray(ext_nodes)
+        ext_ground[:num_nodes] = is_ground.tobytes()
+        for gn in snapshot.ground_nodes:
+            if 0 <= gn < ext_nodes:
+                ext_ground[gn] = 1
+        num_nodes = ext_nodes
+        is_ground = ext_ground
+
+    eff_mh = -1 if max_hops is None else int(max_hops)
+    eff_me = -1 if max_expansions is None else int(max_expansions)
+    queries = [(int(s), int(d), int(limit), eff_mh, eff_me) for s, d in search_pairs]
+    raw_batch = _btrdr_cpp_ext.ranked_routes_fast_frame(
+        num_nodes,
+        frame["u"],
+        frame["v"],
+        frame["k"],
+        frame["m"],
+        base_add,
+        frame["base_setup"],
+        frame["boundary_end"],
+        is_ground,
+        overrides,
+        occ_terms,
+        float(snapshot.time),
+        float(snapshot.horizon),
+        1 if use_lookahead else 0,
+        queries,
+        1.0,
+    )
+    for pair, raw_paths in zip(search_pairs, raw_batch):
+        results[pair] = [tuple(edges[eid] for eid in eid_tup) for eid_tup in raw_paths]
+    return results
+
+
 def btrdr_candidate_snapshot(
     snapshot: Snapshot,
     *,
@@ -350,6 +466,32 @@ def btrdr_candidate_snapshot(
     proc_s = snapshot.relay_processing_s if processing_s is None else processing_s
     use_fast = (len(snapshot.links) > 500) if fast_mode is None else fast_mode
     eff_max_hops = max_hops if max_hops is not None else (24 if use_fast else None)
+    if (
+        use_fast
+        and use_cpp
+        and has_cpp_btrdr()
+        and capture_probabilities is None
+        and snapshot.btrdr_frame is not None
+        and hasattr(_btrdr_cpp_ext, "ranked_routes_fast_frame")
+    ):
+        sd_pairs = list(dict.fromkeys((flow.source, flow.destination) for flow in snapshot.flows.values()))
+        cache = _solve_btrdr_fast_frame_cpp(
+            snapshot,
+            proc_s,
+            sd_pairs,
+            limit=max_paths + 2,
+            max_hops=eff_max_hops,
+            max_expansions=6000,
+            use_lookahead=use_lookahead,
+        )
+        candidates = {}
+        for fid, flow in snapshot.flows.items():
+            existing = frozenset(path for path in (flow.service_path, flow.target_path) if path)
+            candidates[fid] = [path for path in cache[(flow.source, flow.destination)] if path not in existing][
+                :max_paths
+            ]
+        return replace(snapshot, candidates=candidates)
+
     costs = {}
     for edge, state in snapshot.links.items():
         if not snapshot.available.get(edge, False):

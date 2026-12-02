@@ -682,18 +682,73 @@ class WalkerMegaGeometry:
 
             if len(self._frame_edge_cache) >= 24:
                 self._frame_edge_cache.clear()
+            edges_t = tuple(edges_list)
+            step_s = self.geometry_step_seconds
+            frame_base_s = frame * step_s
+            m_edges = len(edges_t)
+            edge_to_idx = {e: idx for idx, e in enumerate(edges_t)}
+            u_arr = np.array([e.i for e in edges_t], dtype=np.int32)
+            v_arr = np.array([e.j for e in edges_t], dtype=np.int32)
+            k_arr = np.array([e.k for e in edges_t], dtype=np.int32)
+            m_arr = np.array([e.m for e in edges_t], dtype=np.int32)
+            dist_arr = np.array([dist_map[e] for e in edges_t], dtype=np.float64)
+            neg_log_prob = np.array(
+                [
+                    (
+                        0.0
+                        if e not in desc_map
+                        else (
+                            math.inf
+                            if desc_map[e].scan_success_prob == 0.0
+                            else -math.log(desc_map[e].scan_success_prob)
+                        )
+                    )
+                    for e in edges_t
+                ],
+                dtype=np.float64,
+            )
+            base_setup = np.array([nominal_map[e] for e in edges_t], dtype=np.float64)
+            boundary_end = np.array(
+                [
+                    (frame_base_s + life_frames_map[e] * step_s) if life_frames_map[e] > 0 else -1.0
+                    for e in edges_t
+                ],
+                dtype=np.float64,
+            )
+            max_uv = max(int(u_arr.max()), int(v_arr.max())) + 1 if m_edges > 0 else 1
+            num_nodes = max(self.n_sat + len(self.stations), max_uv)
+            is_ground = np.zeros(num_nodes, dtype=np.uint8)
+            for gn in self.ground_nodes:
+                if 0 <= gn < num_nodes:
+                    is_ground[gn] = 1
+            btrdr_frame = {
+                "edges": edges_t,
+                "edge_to_idx": edge_to_idx,
+                "num_nodes": int(num_nodes),
+                "u": u_arr,
+                "v": v_arr,
+                "k": k_arr,
+                "m": m_arr,
+                "dist_m": dist_arr,
+                "neg_log_prob": neg_log_prob,
+                "base_setup": base_setup,
+                "boundary_end": boundary_end,
+                "is_ground": is_ground,
+                "scaled_cache": {},
+            }
             cached = (
-                tuple(edges_list),
+                edges_t,
                 avail_map,
                 dist_map,
                 omega_map,
                 life_frames_map,
                 nominal_map,
                 desc_map,
+                btrdr_frame,
             )
             self._frame_edge_cache[key] = cached
 
-        edges_t, avail_m, dist_m, omega_m, life_frames_m, nom_m, desc_m = cached
+        edges_t, avail_m, dist_m, omega_m, life_frames_m, nom_m, desc_m, btrdr_frame = cached
         # 按帧内偏移校准连续剩余几何寿命，确保同一帧内不同时刻查询精确一致
         step_s = self.geometry_step_seconds
         base_life_offset = frame * step_s - time
@@ -709,6 +764,7 @@ class WalkerMegaGeometry:
             "future_lifetime": life_map,
             "pat_duration_s": dict(nom_m),
             "pat_descriptors": dict(desc_m),
+            "btrdr_frame": btrdr_frame,
         }
 
 

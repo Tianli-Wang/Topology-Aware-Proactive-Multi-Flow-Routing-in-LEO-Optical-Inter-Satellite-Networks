@@ -670,26 +670,13 @@ def test_btrdr_cpp_matches_python_fast_mode_scores():
     try:
         # 推进 15 步使 1,584 星网络形成含活跃链路、建链中链路与多流竞争的真实快照
         snap = env.observe()
+        assert snap.btrdr_frame is not None
         for _ in range(15):
             order, actions = policy.decide(env, snap)
             snap = env.step(actions, order=order).snapshot
+        assert snap.btrdr_frame is not None
 
-        cpp_snap = btrdr_candidate_snapshot(
-            snap,
-            max_paths=env.config.max_paths,
-            use_lookahead=True,
-            max_hops=env.config.max_hops,
-            use_cpp=True,
-        )
-        py_snap = btrdr_candidate_snapshot(
-            snap,
-            max_paths=env.config.max_paths,
-            use_lookahead=True,
-            max_hops=env.config.max_hops,
-            use_cpp=False,
-        )
-
-        def _mixed_score(s, path):
+        def _mixed_score(s, path, *, use_lookahead: bool):
             add_sum = 0.0
             max_setup = 0.0
             for e in path:
@@ -706,22 +693,38 @@ def test_btrdr_cpp_matches_python_fast_mode_scores():
                         setup_s = desc.nominal_mean_s()
                 else:
                     prob, setup_s = 1.0, setup_seconds(s, e)
-                lifetime = s.future_lifetime[e]
+                stab = (1.0 / s.future_lifetime[e]) if use_lookahead else 0.0
                 add_sum += s.distance_m[e] / s.light_speed + s.relay_processing_s - math.log(prob)
-                max_setup = max(max_setup, setup_s + (1.0 / lifetime))
+                max_setup = max(max_setup, setup_s + stab)
             return add_sum + max_setup
 
-        assert set(cpp_snap.candidates.keys()) == set(py_snap.candidates.keys())
-        non_empty = [fid for fid, paths in py_snap.candidates.items() if paths]
-        assert len(non_empty) >= 1
-        for fid in py_snap.candidates:
-            cpp_paths = cpp_snap.candidates[fid]
-            py_paths = py_snap.candidates[fid]
-            assert len(cpp_paths) == len(py_paths)
-            if py_paths:
-                assert _mixed_score(snap, cpp_paths[0]) == pytest.approx(
-                    _mixed_score(snap, py_paths[0]), rel=1e-6, abs=1e-9
-                )
+        for lookahead_flag in (True, False):
+            cpp_snap = btrdr_candidate_snapshot(
+                snap,
+                max_paths=env.config.max_paths,
+                use_lookahead=lookahead_flag,
+                max_hops=env.config.max_hops,
+                use_cpp=True,
+            )
+            py_snap = btrdr_candidate_snapshot(
+                snap,
+                max_paths=env.config.max_paths,
+                use_lookahead=lookahead_flag,
+                max_hops=env.config.max_hops,
+                use_cpp=False,
+            )
+
+            assert set(cpp_snap.candidates.keys()) == set(py_snap.candidates.keys())
+            non_empty = [fid for fid, paths in py_snap.candidates.items() if paths]
+            assert len(non_empty) >= 1
+            for fid in py_snap.candidates:
+                cpp_paths = cpp_snap.candidates[fid]
+                py_paths = py_snap.candidates[fid]
+                assert len(cpp_paths) == len(py_paths)
+                if py_paths:
+                    assert _mixed_score(snap, cpp_paths[0], use_lookahead=lookahead_flag) == pytest.approx(
+                        _mixed_score(snap, py_paths[0], use_lookahead=lookahead_flag), rel=1e-6, abs=1e-9
+                    )
     finally:
         if hasattr(env.geometry, "close"):
             env.geometry.close()
