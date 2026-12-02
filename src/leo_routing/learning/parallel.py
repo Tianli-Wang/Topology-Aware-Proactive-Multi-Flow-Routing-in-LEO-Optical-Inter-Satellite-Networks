@@ -65,6 +65,7 @@ def build_env_from_raw(
     raw_config: dict,
     *,
     start_time_offset_s: float = 0.0,
+    shared_table_spec: dict | None = None,
 ) -> RoutingEnv:
     """根据纯字典配置构造独立的 RoutingEnv（可供多进程 spawn 安全复用）。"""
     from leo_routing.scenario.mega_constellation import make_mega_constellation
@@ -78,7 +79,9 @@ def build_env_from_raw(
         if start_time_offset_s > 0.0:
             base_offset = float(scenario.get("start_time_offset_s", 0.0))
             scenario["start_time_offset_s"] = base_offset + start_time_offset_s
-        default_env, geometry, traffic, resolved_scenario = make_mega_constellation(seed, scenario)
+        default_env, geometry, traffic, resolved_scenario = make_mega_constellation(
+            seed, scenario, shared_table_spec=shared_table_spec
+        )
     elif kind == "small_constellation":
         default_env, geometry, traffic, resolved_scenario = make_small_constellation(seed, scenario)
     elif kind == "two_flow":
@@ -104,8 +107,10 @@ def _rollout_worker_loop(
     base_seed: int,
     base_order_seed: int,
     phase_stride_s: float,
+    shared_table_spec: dict | None = None,
 ) -> None:
     """持久化 CPU 采样工作进程：跨多次 PPO 更新持续推进各自独立的连续时间环境。"""
+    env = None
     try:
         _configure_worker_threads()
         cfg = TrainConfig(**{**train_cfg_dict, "device": "cpu", "torch_num_threads": 1})
@@ -117,6 +122,7 @@ def _rollout_worker_loop(
             worker_seed,
             raw_config,
             start_time_offset_s=worker_id * phase_stride_s,
+            shared_table_spec=shared_table_spec,
         )
         if not env.config.event_driven:
             raise ValueError("逐流异构图 MAPPO 并行训练需要启用 event_driven")
@@ -152,6 +158,8 @@ def _rollout_worker_loop(
     except BaseException as exc:  # pragma: no cover - 仅在子进程异常时将堆栈传回主进程
         conn.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
+        if env is not None and hasattr(env.geometry, "close"):
+            env.geometry.close()
         conn.close()
 
 
@@ -174,6 +182,7 @@ class ParallelRolloutPool:
         self.phase_stride_s = float(phase_stride_s)
         self._processes: list = []
         self._conns: list = []
+        self._shared_table = None
         self._single_env: RoutingEnv | None = None
         self._single_model = None
         self._single_order_rng = None
@@ -184,31 +193,43 @@ class ParallelRolloutPool:
                 raise ValueError("逐流异构图 MAPPO 训练需要启用 event_driven")
             self._single_order_rng = random.Random(config.order_seed)
         else:
+            from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable
+
+            self._shared_table = SharedWalkerGeometryTable(
+                self.raw_config,
+                max_start_offset_s=max(0, self.num_workers - 1) * max(0.0, self.phase_stride_s),
+                enabled=True,
+            )
             ctx = multiprocessing.get_context("spawn")
             cfg_dict = asdict(config)
-            for wid in range(self.num_workers):
-                parent_conn, child_conn = ctx.Pipe()
-                proc = ctx.Process(
-                    target=_rollout_worker_loop,
-                    args=(
-                        child_conn,
-                        self.raw_config,
-                        wid,
-                        cfg_dict,
-                        config.seed,
-                        config.order_seed,
-                        self.phase_stride_s,
-                    ),
-                    daemon=True,
-                )
-                proc.start()
-                child_conn.close()
-                self._processes.append(proc)
-                self._conns.append(parent_conn)
-            for wid, conn in enumerate(self._conns):
-                tag = conn.recv()
-                if not isinstance(tag, tuple) or tag[0] != "ready":
-                    raise RuntimeError(f"采样进程 {wid} 初始化失败：{tag}")
+            try:
+                for wid in range(self.num_workers):
+                    parent_conn, child_conn = ctx.Pipe()
+                    proc = ctx.Process(
+                        target=_rollout_worker_loop,
+                        args=(
+                            child_conn,
+                            self.raw_config,
+                            wid,
+                            cfg_dict,
+                            config.seed,
+                            config.order_seed,
+                            self.phase_stride_s,
+                            self._shared_table.spec,
+                        ),
+                        daemon=True,
+                    )
+                    proc.start()
+                    child_conn.close()
+                    self._processes.append(proc)
+                    self._conns.append(parent_conn)
+                for wid, conn in enumerate(self._conns):
+                    tag = conn.recv()
+                    if not isinstance(tag, tuple) or tag[0] != "ready":
+                        raise RuntimeError(f"采样进程 {wid} 初始化失败：{tag}")
+            except Exception:
+                self.close()
+                raise
 
     def collect(
         self, model: torch.nn.Module, rollout_steps: int
@@ -267,9 +288,16 @@ class ParallelRolloutPool:
         return None
 
     def primary_env_configs(self) -> tuple[dict, dict | None]:
-        env = self._single_env or build_env_from_raw(self.config.seed, self.raw_config)
+        spec = self._shared_table.spec if self._shared_table is not None else None
+        env = self._single_env or build_env_from_raw(
+            self.config.seed,
+            self.raw_config,
+            shared_table_spec=spec,
+        )
         env_cfg = asdict(env.config) if is_dataclass(env.config) else vars(env.config).copy()
         sc_cfg = getattr(env, "scenario_config", None)
+        if self._single_env is None and hasattr(env.geometry, "close"):
+            env.geometry.close()
         return env_cfg, sc_cfg
 
     def close(self) -> None:
@@ -283,8 +311,14 @@ class ParallelRolloutPool:
             proc.join(timeout=3.0)
             if proc.is_alive():
                 proc.terminate()
+                proc.join(timeout=1.0)
         self._conns.clear()
         self._processes.clear()
+        if self._shared_table is not None:
+            self._shared_table.close()
+            self._shared_table = None
+        if self._single_env is not None and hasattr(self._single_env.geometry, "close"):
+            self._single_env.geometry.close()
 
     def __enter__(self) -> ParallelRolloutPool:
         return self
@@ -783,12 +817,51 @@ def _eval_single_seed_worker(args: tuple) -> dict:
         per_flow_delay_ms,
         base_delay_ms,
         max_replans,
-    ) = args
+    ) = args[:13]
+    shared_table_spec = args[13] if len(args) > 13 else None
     _configure_worker_threads()
     random.seed(seed)
     torch.manual_seed(seed)
 
-    env = build_env_from_raw(seed, raw_config)
+    env = build_env_from_raw(seed, raw_config, shared_table_spec=shared_table_spec)
+    try:
+        return _eval_single_seed_with_env(
+            env=env,
+            method_name=method_name,
+            policy_spec=policy_spec,
+            seed=seed,
+            steps=steps,
+            until_s=until_s,
+            max_steps=max_steps,
+            order_seed=order_seed,
+            compute_delay_mode=compute_delay_mode,
+            compute_delay_scale=compute_delay_scale,
+            per_flow_delay_ms=per_flow_delay_ms,
+            base_delay_ms=base_delay_ms,
+            max_replans=max_replans,
+        )
+    finally:
+        if hasattr(env.geometry, "close"):
+            env.geometry.close()
+
+
+def _eval_single_seed_with_env(
+    *,
+    env: RoutingEnv,
+    method_name: str,
+    policy_spec: dict,
+    seed: int,
+    steps: int,
+    until_s: float | None,
+    max_steps: int | None,
+    order_seed: int | None,
+    compute_delay_mode: str,
+    compute_delay_scale: float,
+    per_flow_delay_ms: float,
+    base_delay_ms: float,
+    max_replans: int,
+) -> dict:
+    """在已构建环境上执行有限窗评测循环并统计顺位等待分箱与到达指纹。"""
     kind = policy_spec["kind"]
     if kind == "btrdr_rand":
         from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
@@ -1067,15 +1140,19 @@ def evaluate_methods_parallel(
     else:
         ctx = multiprocessing.get_context("spawn")
         max_w = min(int(num_workers), len(tasks))
-        with ProcessPoolExecutor(max_workers=max_w, mp_context=ctx) as pool, make_progress(
-            total=len(tasks),
-            desc=f"eval_main_perf(w={max_w})",
-            unit="run",
-            enabled=show_progress,
-        ) as pbar:
-            for row in pool.map(_eval_single_seed_worker, tasks):
-                runs.append(row)
-                pbar.update(1)
+        from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable
+
+        with SharedWalkerGeometryTable(raw_config, enabled=True) as shared_table:
+            mp_tasks = [(*t, shared_table.spec) for t in tasks]
+            with ProcessPoolExecutor(max_workers=max_w, mp_context=ctx) as pool, make_progress(
+                total=len(mp_tasks),
+                desc=f"eval_main_perf(w={max_w})",
+                unit="run",
+                enabled=show_progress,
+            ) as pbar:
+                for row in pool.map(_eval_single_seed_worker, mp_tasks):
+                    runs.append(row)
+                    pbar.update(1)
 
     # 校验同一种子下外生到达序列一致性，并识别出现 hit_max_steps 截尾的待重跑配对组：
     # - 全部完整跑满 until_s（hit_max_steps=False）的运行必须具有完全一致的到达 SHA256；

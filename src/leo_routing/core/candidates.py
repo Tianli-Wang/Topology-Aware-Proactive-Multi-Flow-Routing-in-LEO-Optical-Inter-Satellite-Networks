@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from array import array
 from dataclasses import replace
 from heapq import heappop, heappush
 from itertools import count
@@ -13,6 +14,18 @@ import math
 
 from leo_routing.core.models import Edge, LinkStatus, Path, Snapshot
 from leo_routing.core.pat import ConditionalRemCDF, joint_max_mean_and_quantile
+
+try:
+    import numpy as _np
+    from leo_routing.core import _btrdr_cpp as _btrdr_cpp_ext
+except ImportError:  # pragma: no cover - 未编译 C++ 扩展时自动回退至纯 Python A*
+    _np = None
+    _btrdr_cpp_ext = None
+
+
+def has_cpp_btrdr() -> bool:
+    """返回当前运行时是否已成功加载 C++17 BTRDR 加速扩展。"""
+    return _btrdr_cpp_ext is not None and _np is not None
 
 
 def setup_seconds(snapshot: Snapshot, edge: Edge) -> float:
@@ -209,6 +222,109 @@ def _ranked_routes(
     return result
 
 
+def _solve_btrdr_fast_cpp(
+    snapshot: Snapshot,
+    costs: dict[Edge, tuple[float, float]],
+    sd_pairs: list[tuple[int, int]],
+    *,
+    limit: int,
+    max_hops: int | None,
+    max_expansions: int | None,
+) -> dict[tuple[int, int], list[Path]]:
+    """使用 C++17 无向边直传 CSR 批量 A* 扩展求解 fast_dominance Top-K 物理路径。"""
+    if snapshot.light_speed <= 0 or snapshot.delta_t <= 0:
+        raise ValueError("光速和决策间隔必须为正")
+    results: dict[tuple[int, int], list[Path]] = {}
+    search_pairs: list[tuple[int, int]] = []
+    for src, dst in sd_pairs:
+        if src == dst:
+            results[(src, dst)] = [()]
+        else:
+            search_pairs.append((src, dst))
+    if not search_pairs:
+        return results
+
+    avail_map = snapshot.available
+    dist_map = snapshot.distance_m
+    valid_edges: list[Edge] = []
+    u_arr = array("i")
+    v_arr = array("i")
+    k_arr = array("i")
+    m_arr = array("i")
+    add_arr = array("d")
+    set_arr = array("d")
+    max_edge_node = 0
+    for edge, (additive, setup) in costs.items():
+        if not avail_map.get(edge, False):
+            continue
+        distance = dist_map.get(edge)
+        if distance is None or not math.isfinite(distance) or distance <= 0:
+            raise ValueError("可见链路必须提供正有限距离")
+        valid_edges.append(edge)
+        u_arr.append(edge.i)
+        v_arr.append(edge.j)
+        k_arr.append(edge.k)
+        m_arr.append(edge.m)
+        add_arr.append(additive)
+        set_arr.append(setup)
+        if edge.j > max_edge_node:
+            max_edge_node = edge.j
+
+    if not valid_edges:
+        for pair in search_pairs:
+            results[pair] = []
+        return results
+
+    occupied = {
+        t: e for e, state in snapshot.links.items() if state.status != LinkStatus.OFF for t in e.endpoints
+    }
+    conf_arr = array("i", [0]) * len(valid_edges)
+    if occupied:
+        occ_nodes = {t[0] for t in occupied}
+        for eid, edge in enumerate(valid_edges):
+            if edge.i in occ_nodes or edge.j in occ_nodes:
+                conf = 0
+                t0 = (edge.i, edge.k)
+                t1 = (edge.j, edge.m)
+                if t0 in occupied and occupied[t0] != edge:
+                    conf += 1
+                if t1 in occupied and occupied[t1] != edge:
+                    conf += 1
+                conf_arr[eid] = conf
+
+    max_node = max(
+        max_edge_node,
+        *(snapshot.ground_nodes or (0,)),
+        *(s for s, _ in search_pairs),
+        *(d for _, d in search_pairs),
+    )
+    num_nodes = max_node + 1
+    is_ground = bytearray(num_nodes)
+    for gn in snapshot.ground_nodes:
+        if 0 <= gn < num_nodes:
+            is_ground[gn] = 1
+
+    eff_mh = -1 if max_hops is None else int(max_hops)
+    eff_me = -1 if max_expansions is None else int(max_expansions)
+    queries = [(int(s), int(d), int(limit), eff_mh, eff_me) for s, d in search_pairs]
+    raw_batch = _btrdr_cpp_ext.ranked_routes_fast_edges(
+        num_nodes,
+        u_arr,
+        v_arr,
+        k_arr,
+        m_arr,
+        add_arr,
+        set_arr,
+        conf_arr,
+        is_ground,
+        queries,
+        1.0,
+    )
+    for pair, raw_paths in zip(search_pairs, raw_batch):
+        results[pair] = [tuple(valid_edges[eid] for eid in eid_tup) for eid_tup in raw_paths]
+    return results
+
+
 def btrdr_candidate_snapshot(
     snapshot: Snapshot,
     *,
@@ -218,6 +334,7 @@ def btrdr_candidate_snapshot(
     use_lookahead: bool = True,
     max_hops: int | None = None,
     fast_mode: bool | None = None,
+    use_cpp: bool = True,
 ) -> Snapshot:
     """从轮首状态生成每流前 max_paths 条新路径，保留潜在跨流竞争路径。
 
@@ -267,9 +384,26 @@ def btrdr_candidate_snapshot(
             distance / snapshot.light_speed + proc_s - math.log(probability),
             setup_s + stability_penalty,
         )
-    shared_adj = _build_btrdr_adjacency(snapshot, costs, use_lookahead=use_lookahead)
     candidates = {}
     cache = {}
+    if use_fast and use_cpp and has_cpp_btrdr():
+        sd_pairs = list(dict.fromkeys((flow.source, flow.destination) for flow in snapshot.flows.values()))
+        cache = _solve_btrdr_fast_cpp(
+            snapshot,
+            costs,
+            sd_pairs,
+            limit=max_paths + 2,
+            max_hops=eff_max_hops,
+            max_expansions=6000,
+        )
+        for fid, flow in snapshot.flows.items():
+            existing = frozenset(path for path in (flow.service_path, flow.target_path) if path)
+            candidates[fid] = [path for path in cache[(flow.source, flow.destination)] if path not in existing][
+                :max_paths
+            ]
+        return replace(snapshot, candidates=candidates)
+
+    shared_adj = _build_btrdr_adjacency(snapshot, costs, use_lookahead=use_lookahead)
     for fid, flow in snapshot.flows.items():
         # KEEP 已表达在服与在建安排，多枚举出若干条以补足过滤造成的缺口。
         existing = frozenset(path for path in (flow.service_path, flow.target_path) if path)

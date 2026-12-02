@@ -489,8 +489,10 @@ def _dqn_persistent_worker(
     worker_id: int,
     cfg_dict: dict,
     phase_stride_s: float,
+    shared_table_spec: dict | None = None,
 ) -> None:
     """持久化 GRouting 采样进程，维持连续时间环境不重置。"""
+    env = None
     try:
         from .parallel import _configure_worker_threads
 
@@ -500,7 +502,10 @@ def _dqn_persistent_worker(
         random.seed(seed)
         torch.manual_seed(seed)
         env = build_env_from_raw(
-            seed, raw_config, start_time_offset_s=worker_id * phase_stride_s
+            seed,
+            raw_config,
+            start_time_offset_s=worker_id * phase_stride_s,
+            shared_table_spec=shared_table_spec,
         )
         net = GRoutingQNetwork(hidden_dim=cfg.hidden_dim, num_layers=cfg.num_gnn_layers).to("cpu")
         net.eval()
@@ -528,6 +533,8 @@ def _dqn_persistent_worker(
     except BaseException as exc:  # pragma: no cover
         conn.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
+        if env is not None and hasattr(env.geometry, "close"):
+            env.geometry.close()
         conn.close()
 
 
@@ -643,30 +650,45 @@ def train_grouting(
         single_exp_rng = random.Random(config.seed + 7919)
         env_cfg_dict = asdict(single_env.config)
         sc_cfg_dict = getattr(single_env, "scenario_config", None)
-    else:
-        probe_env = build_env_from_raw(config.seed, raw_config)
-        env_cfg_dict = asdict(probe_env.config)
-        sc_cfg_dict = getattr(probe_env, "scenario_config", None)
-        ctx = multiprocessing.get_context("spawn")
-        for wid in range(num_workers):
-            p_conn, c_conn = ctx.Pipe()
-            proc = ctx.Process(
-                target=_dqn_persistent_worker,
-                args=(c_conn, raw_config, wid, cfg_dict, phase_stride_s),
-                daemon=True,
-            )
-            proc.start()
-            c_conn.close()
-            processes.append(proc)
-            conns.append(p_conn)
-        for wid, conn in enumerate(conns):
-            msg = conn.recv()
-            if not isinstance(msg, tuple) or msg[0] != "ready":
-                raise RuntimeError(f"GRouting 工作进程 {wid} 启动失败：{msg}")
-
+    shared_table = None
     history: list[dict] = []
     t_start = perf_counter()
     try:
+        if num_workers > 1:
+            from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable
+
+            # 多进程下由主进程统一构建只读星座共享内存表，子进程按起始偏移切片零拷贝挂载
+            shared_table = SharedWalkerGeometryTable(
+                raw_config,
+                max_start_offset_s=max(0, num_workers - 1) * max(0.0, phase_stride_s),
+                enabled=True,
+            )
+            probe_env = build_env_from_raw(
+                config.seed,
+                raw_config,
+                shared_table_spec=shared_table.spec,
+            )
+            env_cfg_dict = asdict(probe_env.config)
+            sc_cfg_dict = getattr(probe_env, "scenario_config", None)
+            if hasattr(probe_env.geometry, "close"):
+                probe_env.geometry.close()
+            ctx = multiprocessing.get_context("spawn")
+            for wid in range(num_workers):
+                p_conn, c_conn = ctx.Pipe()
+                proc = ctx.Process(
+                    target=_dqn_persistent_worker,
+                    args=(c_conn, raw_config, wid, cfg_dict, phase_stride_s, shared_table.spec),
+                    daemon=True,
+                )
+                proc.start()
+                c_conn.close()
+                processes.append(proc)
+                conns.append(p_conn)
+            for wid, conn in enumerate(conns):
+                msg = conn.recv()
+                if not isinstance(msg, tuple) or msg[0] != "ready":
+                    raise RuntimeError(f"GRouting 工作进程 {wid} 启动失败：{msg}")
+
         with artifacts[1].open("x", encoding="utf-8") as log_file, make_progress(
             total=config.updates,
             desc=f"train(grouting,w={num_workers})",
@@ -766,6 +788,11 @@ def train_grouting(
             proc.join(timeout=3.0)
             if proc.is_alive():
                 proc.terminate()
+                proc.join(timeout=1.0)
+        if shared_table is not None:
+            shared_table.close()
+        if single_env is not None and hasattr(single_env.geometry, "close"):
+            single_env.geometry.close()
 
     summary = {
         "algorithm": "grouting_dqn",

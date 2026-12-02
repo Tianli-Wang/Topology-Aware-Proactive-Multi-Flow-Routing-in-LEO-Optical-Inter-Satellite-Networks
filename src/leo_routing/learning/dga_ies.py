@@ -217,85 +217,99 @@ def _evaluate_dga_candidate_worker(args: tuple) -> dict:
         rollout_steps,
         start_time_offset_s,
         cfg_dict,
+        shared_table_spec,
     ) = args
     _configure_worker_threads()
     cfg = DGAIESTrainConfig(**cfg_dict)
     random.seed(env_seed)
     torch.manual_seed(env_seed)
-    env = build_env_from_raw(env_seed, raw_config, start_time_offset_s=start_time_offset_s)
-    policy = DeepGraphAttentionPolicy(
-        hidden_dim=cfg.hidden_dim, num_heads=cfg.num_heads, num_layers=cfg.num_layers
-    ).to("cpu")
-    vector_to_parameters(theta_vec.to("cpu"), policy.parameters())
-    policy.eval()
+    env = build_env_from_raw(
+        env_seed,
+        raw_config,
+        start_time_offset_s=start_time_offset_s,
+        shared_table_spec=shared_table_spec,
+    )
+    try:
+        policy = DeepGraphAttentionPolicy(
+            hidden_dim=cfg.hidden_dim, num_heads=cfg.num_heads, num_layers=cfg.num_layers
+        ).to("cpu")
+        vector_to_parameters(theta_vec.to("cpu"), policy.parameters())
+        policy.eval()
 
-    order_rng = random.Random(order_seed)
-    compact = len(env.geometry.edges) > 500
-    total_discounted_return = 0.0
-    elapsed_t = 0.0
-    masked_cand = total_cand = 0
+        order_rng = random.Random(order_seed)
+        compact = len(env.geometry.edges) > 500
+        total_discounted_return = 0.0
+        elapsed_t = 0.0
+        masked_cand = total_cand = 0
 
-    with torch.no_grad():
-        for _ in range(rollout_steps):
-            snap = env.observe()
-            snap = btrdr_candidate_snapshot(
-                snap,
-                processing_s=env.config.relay_processing_s,
-                max_paths=env.config.max_paths,
-                use_lookahead=cfg.use_lookahead,
-                max_hops=env.config.max_hops,
-            )
-            flow_ids = sorted(snap.flows)
-            if cfg.order_mode == "random":
-                order = tuple(order_rng.sample(flow_ids, len(flow_ids)))
-            else:
-                order = tuple(
-                    sorted(
-                        flow_ids,
-                        key=lambda fid: (snap.flows[fid].arrival_time, fid),
-                        reverse=(cfg.order_mode == "reverse"),
-                    )
-                )
-            actions = {}
-            work_snap = snap
-            ep_ratios = compute_endpoint_avail_ratios(work_snap) if (compact or len(work_snap.links) > 500) else None
-            for fid in order:
-                graph = build_hetero_graph(
-                    work_snap,
-                    allow_cancel=True,
+        with torch.no_grad():
+            for _ in range(rollout_steps):
+                snap = env.observe()
+                snap = btrdr_candidate_snapshot(
+                    snap,
+                    processing_s=env.config.relay_processing_s,
+                    max_paths=env.config.max_paths,
                     use_lookahead=cfg.use_lookahead,
-                    compact_edges=compact or len(work_snap.links) > 500,
-                    endpoint_avail_ratios=ep_ratios,
+                    max_hops=env.config.max_hops,
                 )
-                f_idx = graph.flow_ids.index(fid)
-                options = graph.actions[f_idx]
-                previews = [env.preview_action(work_snap, fid, o) for o in options]
-                valid_flags = [pv is not None for pv in previews]
-                mask = torch.tensor(valid_flags, dtype=torch.bool)
-                total_cand += sum(1 for o in options if o.kind == ActionKind.ROUTE)
-                masked_cand += sum(
-                    1 for o, ok in zip(options, valid_flags) if o.kind == ActionKind.ROUTE and not ok
+                flow_ids = sorted(snap.flows)
+                if cfg.order_mode == "random":
+                    order = tuple(order_rng.sample(flow_ids, len(flow_ids)))
+                else:
+                    order = tuple(
+                        sorted(
+                            flow_ids,
+                            key=lambda fid: (snap.flows[fid].arrival_time, fid),
+                            reverse=(cfg.order_mode == "reverse"),
+                        )
+                    )
+                actions = {}
+                work_snap = snap
+                ep_ratios = (
+                    compute_endpoint_avail_ratios(work_snap)
+                    if (compact or len(work_snap.links) > 500)
+                    else None
                 )
-                dist = policy.masked_distribution(graph, f_idx, mask)
-                choice = dist.probs.argmax() if cfg.deterministic_rollout else dist.sample()
-                act_idx = int(choice)
-                actions[fid] = options[act_idx]
-                work_snap = previews[act_idx]
-                work_snap = replace(
-                    work_snap,
-                    candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
+                for fid in order:
+                    graph = build_hetero_graph(
+                        work_snap,
+                        allow_cancel=True,
+                        use_lookahead=cfg.use_lookahead,
+                        compact_edges=compact or len(work_snap.links) > 500,
+                        endpoint_avail_ratios=ep_ratios,
+                    )
+                    f_idx = graph.flow_ids.index(fid)
+                    options = graph.actions[f_idx]
+                    previews = [env.preview_action(work_snap, fid, o) for o in options]
+                    valid_flags = [pv is not None for pv in previews]
+                    mask = torch.tensor(valid_flags, dtype=torch.bool)
+                    total_cand += sum(1 for o in options if o.kind == ActionKind.ROUTE)
+                    masked_cand += sum(
+                        1 for o, ok in zip(options, valid_flags) if o.kind == ActionKind.ROUTE and not ok
+                    )
+                    dist = policy.masked_distribution(graph, f_idx, mask)
+                    choice = dist.probs.argmax() if cfg.deterministic_rollout else dist.sample()
+                    act_idx = int(choice)
+                    actions[fid] = options[act_idx]
+                    work_snap = previews[act_idx]
+                    work_snap = replace(
+                        work_snap,
+                        candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
+                    )
+                result = env.step(actions, order=order, discount_rate=cfg.discount_rate)
+                total_discounted_return += math.exp(-cfg.discount_rate * elapsed_t) * float(
+                    result.discounted_reward
                 )
-            result = env.step(actions, order=order, discount_rate=cfg.discount_rate)
-            total_discounted_return += math.exp(-cfg.discount_rate * elapsed_t) * float(
-                result.discounted_reward
-            )
-            elapsed_t += float(result.duration_s)
+                elapsed_t += float(result.duration_s)
 
-    return {
-        "fitness": float(total_discounted_return),
-        "invalid": int(env.totals["invalid"]),
-        "masked_candidate_ratio": (masked_cand / total_cand) if total_cand > 0 else 0.0,
-    }
+        return {
+            "fitness": float(total_discounted_return),
+            "invalid": int(env.totals["invalid"]),
+            "masked_candidate_ratio": (masked_cand / total_cand) if total_cand > 0 else 0.0,
+        }
+    finally:
+        if hasattr(env.geometry, "close"):
+            env.geometry.close()
 
 
 def _centered_ranks(values: list[float]) -> torch.Tensor:
@@ -340,6 +354,8 @@ def train_dga_ies(
     probe_env = build_env_from_raw(config.seed, raw_config)
     env_cfg_dict = asdict(probe_env.config)
     sc_cfg_dict = getattr(probe_env, "scenario_config", None)
+    if hasattr(probe_env.geometry, "close"):
+        probe_env.geometry.close()
 
     policy = DeepGraphAttentionPolicy(
         hidden_dim=config.hidden_dim, num_heads=config.num_heads, num_layers=config.num_layers
@@ -362,6 +378,13 @@ def train_dga_ies(
     t_start = perf_counter()
 
     ctx = multiprocessing.get_context("spawn")
+    from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable
+
+    shared_table = SharedWalkerGeometryTable(
+        raw_config,
+        max_start_offset_s=max(0, config.updates - 1) * max(0.0, phase_stride_s),
+        enabled=(num_workers > 1),
+    )
     executor = (
         ProcessPoolExecutor(max_workers=min(num_workers, config.population_size), mp_context=ctx)
         if num_workers > 1
@@ -394,6 +417,7 @@ def train_dga_ies(
                             config.rollout_steps,
                             phase_off,
                             cfg_dict,
+                            shared_table.spec,
                         )
                     )
                     tasks.append(
@@ -405,6 +429,7 @@ def train_dga_ies(
                             config.rollout_steps,
                             phase_off,
                             cfg_dict,
+                            shared_table.spec,
                         )
                     )
 
@@ -460,6 +485,7 @@ def train_dga_ies(
     finally:
         if executor is not None:
             executor.shutdown(wait=True)
+        shared_table.close()
 
     # 保存演化最终中心参数与历史最佳精英参数中的较优者（默认导出最新中心参数供稳定泛化）
     vector_to_parameters(theta_param.detach(), policy.parameters())

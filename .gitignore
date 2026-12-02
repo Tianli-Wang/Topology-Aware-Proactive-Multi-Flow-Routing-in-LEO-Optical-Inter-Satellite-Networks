@@ -1,6 +1,8 @@
 # Python 解释器缓存、可编辑安装元数据和本地虚拟环境。
 __pycache__/
 *.py[cod]
+*.pyd
+*.so
 *.egg-info/
 .pytest_cache/
 .pytest_tmp/

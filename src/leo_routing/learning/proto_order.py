@@ -232,15 +232,26 @@ def _collect_parallel_arb_rollout(
 
 
 def _parallel_arb_worker_loop(
-    conn, raw_config: dict, worker_id: int, cfg_dict: dict, phase_stride_s: float
+    conn,
+    raw_config: dict,
+    worker_id: int,
+    cfg_dict: dict,
+    phase_stride_s: float,
+    shared_table_spec: dict | None = None,
 ) -> None:
+    env = None
     try:
         _configure_worker_threads()
         cfg = ParallelArbTrainConfig(**cfg_dict)
         seed = cfg.seed + worker_id * 1009
         random.seed(seed)
         torch.manual_seed(seed)
-        env = build_env_from_raw(seed, raw_config, start_time_offset_s=worker_id * phase_stride_s)
+        env = build_env_from_raw(
+            seed,
+            raw_config,
+            start_time_offset_s=worker_id * phase_stride_s,
+            shared_table_spec=shared_table_spec,
+        )
         model = build_actor_critic(arch="r3_hetero", hidden_dim=cfg.hidden_dim).to("cpu")
         model.eval()
         conn.send(("ready", worker_id))
@@ -266,6 +277,8 @@ def _parallel_arb_worker_loop(
     except BaseException as exc:  # pragma: no cover
         conn.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
+        if env is not None and hasattr(env.geometry, "close"):
+            env.geometry.close()
         conn.close()
 
 
@@ -318,6 +331,7 @@ def train_parallel_arb(
     )
 
     processes, conns = [], []
+    shared_table = None
     single_env = None
     single_cpu_model = None
     if num_workers <= 1:
@@ -328,15 +342,24 @@ def train_parallel_arb(
             single_cpu_model = build_actor_critic(arch="r3_hetero", hidden_dim=config.hidden_dim).to("cpu")
             single_cpu_model.eval()
     else:
-        probe = build_env_from_raw(config.seed, raw_config)
+        from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable
+
+        shared_table = SharedWalkerGeometryTable(
+            raw_config,
+            max_start_offset_s=max(0, num_workers - 1) * max(0.0, phase_stride_s),
+            enabled=True,
+        )
+        probe = build_env_from_raw(config.seed, raw_config, shared_table_spec=shared_table.spec)
         env_cfg_dict = asdict(probe.config)
         sc_cfg_dict = getattr(probe, "scenario_config", None)
+        if hasattr(probe.geometry, "close"):
+            probe.geometry.close()
         ctx = multiprocessing.get_context("spawn")
         for wid in range(num_workers):
             p_c, c_c = ctx.Pipe()
             proc = ctx.Process(
                 target=_parallel_arb_worker_loop,
-                args=(c_c, raw_config, wid, cfg_dict, phase_stride_s),
+                args=(c_c, raw_config, wid, cfg_dict, phase_stride_s, shared_table.spec),
                 daemon=True,
             )
             proc.start()
@@ -410,6 +433,11 @@ def train_parallel_arb(
             proc.join(timeout=3.0)
             if proc.is_alive():
                 proc.terminate()
+                proc.join(timeout=1.0)
+        if shared_table is not None:
+            shared_table.close()
+        if single_env is not None and hasattr(single_env.geometry, "close"):
+            single_env.geometry.close()
 
     summary = {
         "algorithm": "parallel_arb_mappo",
@@ -766,15 +794,26 @@ def _collect_cent_joint_rollout(
 
 
 def _cent_joint_worker_loop(
-    conn, raw_config: dict, worker_id: int, cfg_dict: dict, phase_stride_s: float
+    conn,
+    raw_config: dict,
+    worker_id: int,
+    cfg_dict: dict,
+    phase_stride_s: float,
+    shared_table_spec: dict | None = None,
 ) -> None:
+    env = None
     try:
         _configure_worker_threads()
         cfg = CentJointTrainConfig(**cfg_dict)
         seed = cfg.seed + worker_id * 1009
         random.seed(seed)
         torch.manual_seed(seed)
-        env = build_env_from_raw(seed, raw_config, start_time_offset_s=worker_id * phase_stride_s)
+        env = build_env_from_raw(
+            seed,
+            raw_config,
+            start_time_offset_s=worker_id * phase_stride_s,
+            shared_table_spec=shared_table_spec,
+        )
         model = CentJointActorCritic(hidden_dim=cfg.hidden_dim).to("cpu")
         model.eval()
         conn.send(("ready", worker_id))
@@ -800,6 +839,8 @@ def _cent_joint_worker_loop(
     except BaseException as exc:  # pragma: no cover
         conn.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
+        if env is not None and hasattr(env.geometry, "close"):
+            env.geometry.close()
         conn.close()
 
 
@@ -981,6 +1022,7 @@ def train_cent_joint(
     cfg_dict = asdict(config)
 
     processes, conns = [], []
+    shared_table = None
     single_env = None
     single_cpu_model = None
     if num_workers <= 1:
@@ -991,15 +1033,24 @@ def train_cent_joint(
             single_cpu_model = CentJointActorCritic(hidden_dim=config.hidden_dim).to("cpu")
             single_cpu_model.eval()
     else:
-        probe = build_env_from_raw(config.seed, raw_config)
+        from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable
+
+        shared_table = SharedWalkerGeometryTable(
+            raw_config,
+            max_start_offset_s=max(0, num_workers - 1) * max(0.0, phase_stride_s),
+            enabled=True,
+        )
+        probe = build_env_from_raw(config.seed, raw_config, shared_table_spec=shared_table.spec)
         env_cfg_dict = asdict(probe.config)
         sc_cfg_dict = getattr(probe, "scenario_config", None)
+        if hasattr(probe.geometry, "close"):
+            probe.geometry.close()
         ctx = multiprocessing.get_context("spawn")
         for wid in range(num_workers):
             p_c, c_c = ctx.Pipe()
             proc = ctx.Process(
                 target=_cent_joint_worker_loop,
-                args=(c_c, raw_config, wid, cfg_dict, phase_stride_s),
+                args=(c_c, raw_config, wid, cfg_dict, phase_stride_s, shared_table.spec),
                 daemon=True,
             )
             proc.start()
@@ -1067,6 +1118,11 @@ def train_cent_joint(
             proc.join(timeout=3.0)
             if proc.is_alive():
                 proc.terminate()
+                proc.join(timeout=1.0)
+        if shared_table is not None:
+            shared_table.close()
+        if single_env is not None and hasattr(single_env.geometry, "close"):
+            single_env.geometry.close()
 
     summary = {
         "algorithm": "cent_joint_mappo",

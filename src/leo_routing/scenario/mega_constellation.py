@@ -18,6 +18,7 @@ from dataclasses import asdict
 import csv
 from functools import lru_cache
 import math
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from typing import Any
 
@@ -84,7 +85,19 @@ class WalkerMegaGeometry:
 
     完整实现 core.environment 所需的 Geometry 协议，同时向 env.observe 提供
     frame_static_data 帧级静态缓存入口，避免每步对上万条 OFF 物理边做深拷贝。
+    支持通过 shared_table_spec 直接零拷贝挂载主进程预计算的只读共享内存帧表。
     """
+
+    _SHARED_ARRAY_NAMES = (
+        "_isl_avail",
+        "_isl_dist",
+        "_isl_omega",
+        "_isl_life_frames",
+        "_gsl_avail",
+        "_gsl_dist",
+        "_gsl_omega",
+        "_gsl_life_frames",
+    )
 
     def __init__(
         self,
@@ -100,6 +113,7 @@ class WalkerMegaGeometry:
         gsl_pat_duration: float = 0.0,
         earth_rotation_rate: float = 7.2921150e-5,
         initial_greenwich_angle_deg: float = 0.0,
+        shared_table_spec: dict[str, Any] | None = None,
     ) -> None:
         if not math.isfinite(geometry_step_seconds) or geometry_step_seconds <= 0.0:
             raise ValueError("geometry_step_seconds 必须是正有限数")
@@ -204,16 +218,98 @@ class WalkerMegaGeometry:
         self._known_gsl_edges: dict[tuple[int, int], Edge] = {}
         self._frame_edge_cache: dict[tuple[int, float, int], tuple] = {}
         self._sat_pos_cache: dict[float, np.ndarray] = {}
+        self._shm: SharedMemory | None = None
 
         # 初始化预计算覆盖 [0, precompute_horizon_s + max(lookahead_pad, 300s)] 的帧矩阵
         init_frames = int(math.ceil((self.precompute_horizon_s + 300.0) / self.geometry_step_seconds)) + 2
-        self._precompute_up_to(init_frames)
+        mounted = False
+        if shared_table_spec is not None:
+            mounted = self._try_mount_shared_table(shared_table_spec, init_frames)
+        if not mounted:
+            self._precompute_up_to(init_frames)
 
         # 导出初始已出现的 ISL + GSL 边集供环境建表，其余超窗 GSL 边在环境内按需延迟注册
         self.edges: tuple[Edge, ...] = tuple(self.isl_edges) + tuple(
             sorted(self._known_gsl_edges.values())
         )
         self._edge_set: set[Edge] = set(self.edges)
+
+    def _try_mount_shared_table(self, spec: dict[str, Any], min_frames: int) -> bool:
+        """尝试从跨进程共享内存零拷贝挂载只读几何帧表切片，不匹配或超窗时安全回退。"""
+        base_offset = float(spec["base_offset_s"])
+        step_s = float(spec["geometry_step_seconds"])
+        if abs(step_s - self.geometry_step_seconds) > 1e-9:
+            return False
+        if spec.get("constellation") != asdict(self.config) or int(spec.get("n_gs", -1)) != len(
+            self.sorted_station_ids
+        ):
+            return False
+        if (
+            abs(float(spec.get("min_elevation_deg", -1.0)) - self.min_elevation_deg) > 1e-9
+            or abs(float(spec.get("max_gsl_distance_km", -1.0)) - self.max_gsl_distance_km) > 1e-9
+            or int(spec.get("max_gsl_links_per_station", -1)) != self.max_gsl_links_per_station
+            or abs(float(spec.get("earth_rotation_rate", -1.0)) - self.earth_rotation_rate) > 1e-12
+            or abs(float(spec.get("initial_greenwich_angle_rad", -999.0)) - self.initial_greenwich_angle) > 1e-12
+        ):
+            return False
+        delta_s = self.start_time_offset_s - base_offset
+        if delta_s < -1e-9:
+            return False
+        offset_frames = int(round(delta_s / step_s))
+        if abs(delta_s - offset_frames * step_s) > 1e-7 or offset_frames < 0:
+            return False
+        total_shared_frames = int(spec["num_frames"])
+        if total_shared_frames - offset_frames < min_frames:
+            return False
+
+        shm = SharedMemory(name=str(spec["shm_name"]), create=False)
+        try:
+            arrays_meta = spec["arrays"]
+            for name in self._SHARED_ARRAY_NAMES:
+                meta = arrays_meta[name]
+                full_view = np.ndarray(
+                    tuple(meta["shape"]),
+                    dtype=np.dtype(meta["dtype"]),
+                    buffer=shm.buf,
+                    offset=int(meta["offset"]),
+                )
+                sliced = full_view[offset_frames:]
+                sliced.setflags(write=False)
+                setattr(self, name, sliced)
+            self._shm = shm
+            self._num_frames = total_shared_frames - offset_frames
+            if self.sorted_station_ids and self._gsl_avail is not None:
+                sat_idxs, gs_idxs = np.nonzero(np.any(self._gsl_avail, axis=0))
+                for s_idx, g_idx in zip(sat_idxs.tolist(), gs_idxs.tolist()):
+                    g_node = self.sorted_station_ids[g_idx]
+                    self._known_gsl_edges[(s_idx, g_node)] = Edge(s_idx, 4, g_node, s_idx)
+            return True
+        except Exception:
+            for name in self._SHARED_ARRAY_NAMES:
+                setattr(self, name, None)
+            shm.close()
+            raise
+
+    def close(self) -> None:
+        """释放子进程持有的共享内存只读视图句柄（绝不在此 unlink 共享块）。"""
+        shm = getattr(self, "_shm", None)
+        if shm is None:
+            return
+        self._shm = None
+        if hasattr(self, "_frame_edge_cache"):
+            self._frame_edge_cache.clear()
+        # Windows mmap 要求先销毁所有导出 buffer 的 NumPy 视图再 close()
+        for name in self._SHARED_ARRAY_NAMES:
+            if hasattr(self, name):
+                setattr(self, name, None)
+        self._num_frames = 0
+        shm.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _sat_positions_ecef(self, abs_time: float) -> np.ndarray:
         """向量化计算绝对时刻 abs_time 下全部卫星的 ECEF 坐标 (N_sat, 3)（单位：米）。"""
@@ -372,6 +468,11 @@ class WalkerMegaGeometry:
                 gsl_life[f] = np.where(self._gsl_avail[f], 1 + gsl_life[f + 1], 0)
         self._gsl_life_frames = gsl_life
         self._frame_edge_cache.clear()
+        # 若此前挂载了共享内存而本次触发了右侧延拓，数组已被 np.concatenate 替换为本地拷贝，可释放共享句柄
+        if self._shm is not None:
+            shm = self._shm
+            self._shm = None
+            shm.close()
 
     def _frame(self, time: float) -> int:
         ratio = time / self.geometry_step_seconds
@@ -611,7 +712,12 @@ class WalkerMegaGeometry:
         }
 
 
-def make_mega_constellation(seed: int = 7, parameters: dict | None = None):
+def make_mega_constellation(
+    seed: int = 7,
+    parameters: dict | None = None,
+    *,
+    shared_table_spec: dict[str, Any] | None = None,
+):
     """构造 1,584 星 Walker 巨型星座与全球 36 热门 OD 协程网络场景（Phase 3）。"""
     parameters = dict(parameters or {})
     parameters.pop("kind", None)
@@ -728,7 +834,7 @@ def make_mega_constellation(seed: int = 7, parameters: dict | None = None):
         "initial_greenwich_angle_deg",
     }
     geom_opts = {k: parameters[k] for k in geom_keys if k in parameters}
-    geometry = WalkerMegaGeometry(c, stations, **geom_opts)
+    geometry = WalkerMegaGeometry(c, stations, **geom_opts, shared_table_spec=shared_table_spec)
 
     data_range = tuple(float(x) for x in parameters.get("data_range_bits", [15_000_000.0, 45_000_000.0]))
     rate_bps = float(parameters.get("rate_bps", 1_000_000.0))
@@ -785,3 +891,101 @@ def make_mega_constellation(seed: int = 7, parameters: dict | None = None):
         generate_candidates=False,
     )
     return default_env, geometry, traffic, resolved
+
+
+class SharedWalkerGeometryTable:
+    """在主进程构建一份 WalkerMegaGeometry 帧表并放入共享内存供多进程只读零拷贝挂载。"""
+
+    def __init__(
+        self,
+        raw_config: dict[str, Any],
+        *,
+        max_start_offset_s: float = 0.0,
+        enabled: bool = True,
+    ) -> None:
+        self._shm: SharedMemory | None = None
+        self.spec: dict[str, Any] | None = None
+        scenario = dict(raw_config.get("scenario", {}))
+        if not enabled or scenario.get("kind") != "mega_constellation":
+            return
+
+        base_precompute_s = float(scenario.get("precompute_horizon_s", 900.0))
+        base_offset_s = float(scenario.get("start_time_offset_s", 0.0))
+        extra_offset_s = max(0.0, float(max_start_offset_s))
+        master_params = {
+            **scenario,
+            "precompute_horizon_s": base_precompute_s + extra_offset_s,
+        }
+        _, master_geom, _, _ = make_mega_constellation(0, master_params)
+
+        arrays_meta: dict[str, dict[str, Any]] = {}
+        cursor = 0
+        staged: list[tuple[str, np.ndarray, int]] = []
+        for name in WalkerMegaGeometry._SHARED_ARRAY_NAMES:
+            arr = np.ascontiguousarray(getattr(master_geom, name))
+            cursor = (cursor + 7) & ~7
+            arrays_meta[name] = {
+                "offset": cursor,
+                "shape": list(arr.shape),
+                "dtype": str(arr.dtype),
+            }
+            staged.append((name, arr, cursor))
+            cursor += arr.nbytes
+
+        shm = SharedMemory(create=True, size=max(1, cursor))
+        try:
+            for _, arr, offset in staged:
+                dst = np.ndarray(arr.shape, dtype=arr.dtype, buffer=shm.buf, offset=offset)
+                dst[:] = arr
+                del dst
+            self._shm = shm
+            self.spec = {
+                "shm_name": shm.name,
+                "base_offset_s": base_offset_s,
+                "geometry_step_seconds": master_geom.geometry_step_seconds,
+                "num_frames": master_geom._num_frames,
+                "constellation": asdict(master_geom.config),
+                "n_gs": len(master_geom.sorted_station_ids),
+                "min_elevation_deg": master_geom.min_elevation_deg,
+                "max_gsl_distance_km": master_geom.max_gsl_distance_km,
+                "max_gsl_links_per_station": master_geom.max_gsl_links_per_station,
+                "earth_rotation_rate": master_geom.earth_rotation_rate,
+                "initial_greenwich_angle_rad": master_geom.initial_greenwich_angle,
+                "arrays": arrays_meta,
+            }
+        except Exception:
+            try:
+                shm.close()
+            finally:
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
+
+    def close(self) -> None:
+        """在确认全部工作进程已退出或关闭视图后，清理并 unlink 共享内存块。"""
+        shm = getattr(self, "_shm", None)
+        if shm is None:
+            return
+        self._shm = None
+        self.spec = None
+        try:
+            shm.close()
+        finally:
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+
+    def __enter__(self) -> SharedWalkerGeometryTable:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

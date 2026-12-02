@@ -654,3 +654,127 @@ def test_rank_wait_bins_match_env_waiting_with_pat_completion_and_compute_delay(
     assert row_d["waiting_flow_seconds"] > 0.0
     total_binned_d = row_d["early_rank_wait_s"] + row_d["mid_rank_wait_s"] + row_d["late_rank_wait_s"]
     assert total_binned_d == pytest.approx(row_d["waiting_flow_seconds"], rel=1e-9, abs=1e-9)
+
+
+def test_btrdr_cpp_matches_python_fast_mode_scores():
+    """验证 1,584 星快照下 C++17 BTRDR 核心的候选计数与 Top-1 混合 max-sum 目标与 Python 完全一致。"""
+    from leo_routing.core.candidates import has_cpp_btrdr, setup_seconds
+    from leo_routing.learning.parallel import build_env_from_raw
+
+    assert has_cpp_btrdr() is True
+
+    cfg_path = Path(__file__).resolve().parents[1] / "configs" / "v12_phase3_local_smoke.json"
+    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    env = build_env_from_raw(11, raw_cfg)
+    policy = BTRDRRandPolicy(order_seed=17, proactive_trigger_s=5.0, use_lookahead=True, max_paths=env.config.max_paths)
+    try:
+        # 推进 15 步使 1,584 星网络形成含活跃链路、建链中链路与多流竞争的真实快照
+        snap = env.observe()
+        for _ in range(15):
+            order, actions = policy.decide(env, snap)
+            snap = env.step(actions, order=order).snapshot
+
+        cpp_snap = btrdr_candidate_snapshot(
+            snap,
+            max_paths=env.config.max_paths,
+            use_lookahead=True,
+            max_hops=env.config.max_hops,
+            use_cpp=True,
+        )
+        py_snap = btrdr_candidate_snapshot(
+            snap,
+            max_paths=env.config.max_paths,
+            use_lookahead=True,
+            max_hops=env.config.max_hops,
+            use_cpp=False,
+        )
+
+        def _mixed_score(s, path):
+            add_sum = 0.0
+            max_setup = 0.0
+            for e in path:
+                state = s.links[e]
+                desc = s.pat_descriptors.get(e)
+                if state.status == LinkStatus.ACTIVE:
+                    prob, setup_s = 1.0, 0.0
+                elif desc is not None:
+                    prob = desc.scan_success_prob
+                    if state.status == LinkStatus.PAT:
+                        age = s.pat_elapsed_s.get(e, 0.0)
+                        setup_s = desc.conditional_rem_cdf(age).mean()
+                    else:
+                        setup_s = desc.nominal_mean_s()
+                else:
+                    prob, setup_s = 1.0, setup_seconds(s, e)
+                lifetime = s.future_lifetime[e]
+                add_sum += s.distance_m[e] / s.light_speed + s.relay_processing_s - math.log(prob)
+                max_setup = max(max_setup, setup_s + (1.0 / lifetime))
+            return add_sum + max_setup
+
+        assert set(cpp_snap.candidates.keys()) == set(py_snap.candidates.keys())
+        non_empty = [fid for fid, paths in py_snap.candidates.items() if paths]
+        assert len(non_empty) >= 1
+        for fid in py_snap.candidates:
+            cpp_paths = cpp_snap.candidates[fid]
+            py_paths = py_snap.candidates[fid]
+            assert len(cpp_paths) == len(py_paths)
+            if py_paths:
+                assert _mixed_score(snap, cpp_paths[0]) == pytest.approx(
+                    _mixed_score(snap, py_paths[0]), rel=1e-6, abs=1e-9
+                )
+    finally:
+        if hasattr(env.geometry, "close"):
+            env.geometry.close()
+
+
+def test_shared_walker_geometry_table_zero_copy_and_offset_slice():
+    """验证 SharedWalkerGeometryTable 的跨进程只读零拷贝切片与起始时间偏移和独立计算严格一致。"""
+    from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable, make_mega_constellation
+
+    raw = {
+        "scenario": {
+            "kind": "mega_constellation",
+            "constellation": {
+                "planes": 6,
+                "satellites_per_plane": 12,
+                "altitude_km": 550.0,
+                "inclination_deg": 53.0,
+            },
+            "precompute_horizon_s": 60.0,
+            "geometry_step_seconds": 5.0,
+        },
+        "environment": {
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "max_hops": 12,
+            "max_paths": 8,
+        },
+    }
+    standalone_params = {**raw["scenario"], "start_time_offset_s": 30.0}
+    _, geom_standalone, _, _ = make_mega_constellation(7, standalone_params)
+    with SharedWalkerGeometryTable(raw, max_start_offset_s=30.0, enabled=True) as shared:
+        _, geom_shared, _, _ = make_mega_constellation(
+            7, standalone_params, shared_table_spec=shared.spec
+        )
+        assert geom_shared._isl_avail is not None
+        assert geom_shared._isl_avail.flags.writeable is False
+
+        for t in (0.0, 5.0, 12.5, 29.0):
+            f_sh = geom_shared.frame_static_data(t, 30.0, 2.0)
+            f_st = geom_standalone.frame_static_data(t, 30.0, 2.0)
+            assert f_sh["edges"] == f_st["edges"]
+            for edge in f_st["edges"][:16]:
+                assert geom_shared.available(edge, t) is geom_standalone.available(edge, t)
+                assert geom_shared.distance(edge, t) == pytest.approx(
+                    geom_standalone.distance(edge, t), rel=1e-6, abs=1e-6
+                )
+                assert geom_shared.angular_rate_rad_s(edge, t) == pytest.approx(
+                    geom_standalone.angular_rate_rad_s(edge, t), rel=1e-6, abs=1e-9
+                )
+                assert geom_shared.lifetime(edge, t, 30.0) == pytest.approx(
+                    geom_standalone.lifetime(edge, t, 30.0), rel=1e-6, abs=1e-6
+                )
+
+        # 退出 with 释放共享内存前主动解除子视图导出指针，验证 Windows 下无 BufferError
+        geom_shared.close()
+    geom_standalone.close()
