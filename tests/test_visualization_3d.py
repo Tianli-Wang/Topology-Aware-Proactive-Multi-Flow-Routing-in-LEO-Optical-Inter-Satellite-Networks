@@ -13,8 +13,8 @@ import subprocess
 
 import pytest
 
-from leo_routing.scenario.constellation import ConstellationConfig
-from leo_routing.scenario.ground_access import GroundAccessGeometry, GroundStation
+from leo_routing.scenario.constellation import ConstellationConfig, GroundStation
+from leo_routing.scenario.mega_constellation import WalkerMegaGeometry
 
 
 _MATH_SCRIPT = (
@@ -65,9 +65,9 @@ def _evaluate_node(script: str, payload=None):
 )
 def test_satellite_ecef_matches_simulation(config, initial_angle, rotation_rate):
     """跨时刻逐星比较归一化 ECEF，首星编号 0 和最后一星都必须正确。"""
-    geometry = GroundAccessGeometry(
-        config, [], initial_greenwich_angle_deg=initial_angle,
-        earth_rotation_rate=rotation_rate,
+    geometry = WalkerMegaGeometry(
+        config, [], geometry_step_seconds=5.0, precompute_horizon_s=20.0,
+        initial_greenwich_angle_deg=initial_angle, earth_rotation_rate=rotation_rate,
     )
     times = [0.0, 5.0, 100.125, 6000.0]
     payload = {

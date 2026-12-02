@@ -6,11 +6,11 @@ import pytest
 
 from leo_routing.baseline.baselines import ShortestPathPolicy
 from leo_routing.core.config import CostWeights, EnvConfig
-from leo_routing.scenario.constellation import ConstellationConfig
 from leo_routing.core.environment import RoutingEnv
 from leo_routing.scenario.geometry import Contact, ContactPlan
-from leo_routing.scenario.ground_access import GroundAccessGeometry, GroundStation
+from leo_routing.scenario.constellation import ConstellationConfig, GroundStation
 from leo_routing.core.models import Action, Edge, Flow, LinkStatus
+from leo_routing.scenario.mega_constellation import WalkerMegaGeometry
 from leo_routing.scenario.scenario import make_small_constellation
 from leo_routing.core.shortest_path import shortest_distance_path
 from leo_routing.scenario.traffic import ScriptedTraffic
@@ -90,9 +90,17 @@ def test_other_city_cannot_be_used_as_transit_node_even_when_shorter():
 
 def test_real_geometry_elevation_rotation_and_discrete_event_boundary():
     c = ConstellationConfig(planes=2, satellites_per_plane=4)
-    geometry = GroundAccessGeometry(c, [GroundStation(8, 'Equator', 0, 0)], geometry_step_seconds=1)
+    geometry = WalkerMegaGeometry(
+        c,
+        [GroundStation(8, 'Equator', 0, 0)],
+        geometry_step_seconds=1.0,
+        precompute_horizon_s=30.0,
+        min_elevation_deg=0.0,
+        max_gsl_distance_km=4500.0,
+    )
     assert geometry.elevation_deg(0, 8, 0) == pytest.approx(90)
     assert geometry.available(Edge(0, 4, 8, 0), 0)
+    assert not geometry.available(Edge(2, 4, 8, 2), 0)
     assert not geometry.available(Edge(2, 4, 8, 0), 0)
     assert geometry.next_event(.75) == 1
     assert geometry.next_event(1) == 2
@@ -101,6 +109,7 @@ def test_real_geometry_elevation_rotation_and_discrete_event_boundary():
         assert geometry.available(edge, .9) == geometry.available(edge, 0)
     assert all(e.k == 4 for e in geometry.edges if e.j == 8)
     assert all(e.k < 4 and e.m < 4 for e in geometry.edges if e.j < 8)
+    assert {e.k for e in geometry.isl_edges} | {e.m for e in geometry.isl_edges} <= {0, 1, 2, 3}
 
 
 def test_ten_city_pairs_and_resolved_scenario_are_reproducible():

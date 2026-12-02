@@ -703,9 +703,9 @@ const MODULES = {
     subdocs: [['Walker 与 J2 星历', 'Walker-J2-Ephemeris.md']]
   },
   geometry: {
-    name: 'ground_access.py', sub: 'GSL/ISL 可见与角速度', path: 'src/leo_routing/scenario/ground_access.py', layer: 'scenario',
-    desc: '检查 GSL 仰角/斜距与 ISL 遮挡，并在每个时刻提供视线相对旋转角速度 omega_e 供 FOU-PAT 使用。',
-    funcs: ['GroundAccessGeometry.available()', 'angular_rate_rad_s()'],
+    name: 'mega_constellation.py', sub: 'GSL/ISL 可见与角速度', path: 'src/leo_routing/scenario/mega_constellation.py', layer: 'scenario',
+    desc: '基于稀疏定向四端口候选池检查 GSL 仰角/斜距与 ISL 遮挡，并在每个时刻提供视线相对旋转角速度 omega_e 供 FOU-PAT 使用。',
+    funcs: ['WalkerMegaGeometry.available()', 'angular_rate_rad_s()'],
     subdocs: [['Walker 与 J2 星历', 'Walker-J2-Ephemeris.md']]
   },
   pat: {
@@ -809,7 +809,7 @@ const WORKFLOWS = {
             formulas: ['第 VI-A 节'], funcs: ['cli.main()', '_read_config()'],
             detail: '从 __main__.py 进入 cli.main()，读取 constellation(use_j2=true)、environment(pat_mode="fou", channel_slots=4) 与 training(arch="r3_hetero")。' },
           { mod: 'scenario', title: '组装 72 星与 10 对城市', pill: 'Geometry + Traffic',
-            contract: 'CSV 城市/源宿表 → CircularConstellation + GroundAccessGeometry + PoissonTraffic',
+            contract: 'CSV 城市/源宿表 → CircularConstellation + WalkerMegaGeometry + PoissonTraffic',
             formulas: ['式(5)', '式(7)'], funcs: ['make_small_constellation()', 'angular_rate_rad_s()'],
             detail: '初始化含 J2 摄动与大气安全余量的解析轨道模型，计算卫星三维位置与相对视线旋转角速度 ω_e，并绑定 10 对泊松到达业务。' },
           { mod: 'env', title: '初始化 FOU–PAT 连续时间环境', pill: 'RoutingEnv',

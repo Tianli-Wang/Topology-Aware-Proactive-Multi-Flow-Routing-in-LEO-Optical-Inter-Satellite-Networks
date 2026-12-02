@@ -1,8 +1,8 @@
-"""可独立检查的小型理想圆轨道星座及几何采样导出。
+"""可独立检查的理想圆轨道星座、地面站与几何采样导出。
 
-此层只负责卫星运动、距离与地球遮挡；不预先宣称可见边已经占用终端。
-地面接入由 ground_access.py 扩展；目前不含 J2、真实历元对齐或指向约束。ECI 的首轨道面
-RAAN 和首星相位均为零；这是测试初相位，不能当作旧 STK 星历的复现。
+此层只负责卫星运动、地面站坐标、距离与地球遮挡；不预先宣称可见边已经占用终端。
+星地与星间统一几何访问由 mega_constellation.py 中的 WalkerMegaGeometry 提供；
+ECI 的首轨道面 RAAN 和首星相位均为零，这是测试初相位，不能当作旧 STK 星历的复现。
 """
 
 from dataclasses import asdict, dataclass
@@ -54,6 +54,45 @@ class ConstellationConfig:
     @property
     def satellite_count(self):
         return self.planes * self.satellites_per_plane
+
+
+@dataclass(frozen=True)
+class GroundStation:
+    """WGS84 地面站；节点编号与卫星处于同一命名空间，但不会混用。"""
+
+    node_id: int
+    name: str
+    latitude_deg: float
+    longitude_deg: float
+    altitude_km: float = 0.0
+
+    def __post_init__(self):
+        if self.node_id < 0 or not self.name:
+            raise ValueError('地面节点编号和名称不合法')
+        if not math.isfinite(self.latitude_deg) or not -90 <= self.latitude_deg <= 90:
+            raise ValueError('纬度必须位于 [-90,90]')
+        if not math.isfinite(self.longitude_deg) or not -180 <= self.longitude_deg <= 180:
+            raise ValueError('经度必须位于 [-180,180]')
+        if not math.isfinite(self.altitude_km) or self.altitude_km < 0:
+            raise ValueError('地面站高度必须为非负有限数')
+
+    @property
+    def up(self):
+        """地理纬度对应的局部天顶法向，供仰角计算使用。"""
+        lat, lon = math.radians(self.latitude_deg), math.radians(self.longitude_deg)
+        return (math.cos(lat) * math.cos(lon), math.cos(lat) * math.sin(lon), math.sin(lat))
+
+    @property
+    def ecef_m(self):
+        """WGS84 椭球位置，赤道半径 6378137 m、扁率 1/298.257223563。"""
+        lat, lon = math.radians(self.latitude_deg), math.radians(self.longitude_deg)
+        flattening = 1 / 298.257223563
+        eccentricity_squared = flattening * (2 - flattening)
+        normal_radius = 6_378_137 / math.sqrt(1 - eccentricity_squared * math.sin(lat) ** 2)
+        height = self.altitude_km * 1000
+        return ((normal_radius + height) * math.cos(lat) * math.cos(lon),
+                (normal_radius + height) * math.cos(lat) * math.sin(lon),
+                (normal_radius * (1 - eccentricity_squared) + height) * math.sin(lat))
 
 
 class CircularConstellation:
@@ -142,7 +181,7 @@ def export_constellation(config: ConstellationConfig, output: Path) -> dict:
     """输出卫星表、时序位置和采样可见边；采样点不等于精确失效时刻。
 
     这些 CSV 仅作几何检查，不能直接把采样可见边当作 ACTIVE 链路。
-    实际 RoutingEnv 通过 ground_access.py 查询解析轨道并做采样保持，
+    实际 RoutingEnv 通过 mega_constellation.py 中的 WalkerMegaGeometry 查询解析轨道并做采样保持，
     再由物理执行器分配终端和推进 PAT，不从最后 CSV 采样点外推。
     """
     output = Path(output)
@@ -178,6 +217,6 @@ def export_constellation(config: ConstellationConfig, output: Path) -> dict:
     summary = {'model': 'ideal_circular_constellation_geometry_only', 'satellites': config.satellite_count,
                'samples': len(times), 'geometric_edges_min': min(edge_counts),
                'geometric_edges_max': max(edge_counts), 'config': asdict(config),
-               'note': 'Geometry samples only. Runtime ground access uses GroundAccessGeometry and RoutingEnv, not these CSV snapshots.'}
+               'note': 'Geometry samples only. Runtime ground access uses WalkerMegaGeometry and RoutingEnv, not these CSV snapshots.'}
     (output / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
     return summary

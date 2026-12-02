@@ -9,5 +9,5 @@
   "stations": 20,
   "coordinates": "Copied verbatim from previous project; not re-geocoded.",
   "arrival_rate_note": "0.024/s per pair is a NEW placeholder, total 0.24/s; not inherited from previous paper.",
-  "endpoint_note": "Ground cities remain fixed flow endpoints. GroundAccessGeometry models GSL access and selectable satellites; see configs/small_constellation.json."
+  "endpoint_note": "Ground cities remain fixed flow endpoints. WalkerMegaGeometry models GSL access and sparse directional 4-port ISL links; see configs/small_constellation.json."
 }

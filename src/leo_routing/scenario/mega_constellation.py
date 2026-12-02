@@ -25,8 +25,7 @@ import numpy as np
 
 from leo_routing.core.config import EnvConfig
 from leo_routing.core.models import Edge, LinkState
-from leo_routing.scenario.constellation import ConstellationConfig
-from leo_routing.scenario.ground_access import GroundStation
+from leo_routing.scenario.constellation import ConstellationConfig, GroundStation
 from leo_routing.scenario.traffic import PoissonTraffic
 
 
@@ -87,7 +86,7 @@ class WalkerMegaGeometry:
     frame_static_data 帧级静态缓存入口，避免每步对上万条 OFF 物理边做深拷贝。
     """
 
-    candidate_metric = "btrdr"
+    candidate_metric = "distance"
 
     def __init__(
         self,
@@ -174,13 +173,17 @@ class WalkerMegaGeometry:
         self._max_gsl_dist_m = self.max_gsl_distance_km * 1000.0
         self._sin_min_elev = math.sin(math.radians(self.min_elevation_deg))
 
-        # 地面站 ECEF 位置与天顶法向矩阵，形状均为 (N_gs, 3)
-        self._gs_ecef = np.array(
-            [self.stations[gid].ecef_m for gid in self.sorted_station_ids], dtype=np.float64
-        )
-        self._gs_up = np.array(
-            [self.stations[gid].up for gid in self.sorted_station_ids], dtype=np.float64
-        )
+        # 地面站 ECEF 位置与天顶法向矩阵，形状均为 (N_gs, 3)（空站点列表时保持二维空形状）
+        if self.sorted_station_ids:
+            self._gs_ecef = np.array(
+                [self.stations[gid].ecef_m for gid in self.sorted_station_ids], dtype=np.float64
+            )
+            self._gs_up = np.array(
+                [self.stations[gid].up for gid in self.sorted_station_ids], dtype=np.float64
+            )
+        else:
+            self._gs_ecef = np.zeros((0, 3), dtype=np.float64)
+            self._gs_up = np.zeros((0, 3), dtype=np.float64)
 
         # 构建稀疏定向光 ISL 拓扑及其整数端点向量索引
         self.isl_edges = _build_walker_isl_topology(
@@ -467,6 +470,31 @@ class WalkerMegaGeometry:
             return 0.0
         boundary_end = (frame + k_frames) * self.geometry_step_seconds
         return min(horizon, max(0.0, boundary_end - time))
+
+    def positions(self, time: float) -> dict[int, tuple[float, float, float]]:
+        """返回相对仿真零点 time 时刻全部卫星与地面站的 ECEF 三维坐标（单位：米）。
+
+        直接采用双精度解析公式计算，不触发帧表扩容，供三维可视化或大跨度相位核验使用。
+        """
+        if not math.isfinite(time) or time < 0.0:
+            raise ValueError("time 必须是非负有限数")
+        pos_arr = self._sat_positions_ecef(self.start_time_offset_s + float(time))
+        result: dict[int, tuple[float, float, float]] = {
+            i: (float(pos_arr[i, 0]), float(pos_arr[i, 1]), float(pos_arr[i, 2]))
+            for i in range(self.n_sat)
+        }
+        result.update({gid: s.ecef_m for gid, s in self.stations.items()})
+        return result
+
+    def elevation_deg(self, satellite: int, station: int, time: float) -> float:
+        """计算给定时刻卫星相对地面站局部天顶法向的仰角（度，天顶 90°、地平线 0°）。"""
+        pos = self.positions(time)
+        direction = tuple(a - b for a, b in zip(pos[satellite], pos[station]))
+        length = math.sqrt(sum(v * v for v in direction))
+        if length <= 1e-9:
+            return 90.0
+        sine = sum(v * u for v, u in zip(direction, self.stations[station].up)) / length
+        return math.degrees(math.asin(max(-1.0, min(1.0, sine))))
 
     def phases(self, time: float) -> tuple[float, float]:
         c = self.config

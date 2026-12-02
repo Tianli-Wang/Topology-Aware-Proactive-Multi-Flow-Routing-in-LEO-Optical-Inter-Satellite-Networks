@@ -98,11 +98,11 @@ python -m leo_routing build-constellation --output outputs/constellation_small
 
 **当前接入状态**：72星几何、20个城市节点、十对随机业务已接入同一个 `RoutingEnv`。默认路径为“源城市—GSL—卫星ISL路径—GSL—宿城市”，其他城市不作为中继。卫星编号0–71，城市编号72–91，具体名称映射随实验输出到 `nodes.csv` 和 `traffic_pairs.csv`。城市身份在任务期间保持不变，接入卫星可随路由动作改变。
 
-`ground_access.py` 使用 WGS84 城市坐标，解析圆轨道转到 ECEF，并计算 GSL 仰角与斜距；ISL 检查球形地球遮挡和距离。默认仰角门限0°，GSL距离上限4500 km。零时刻格林尼治角为0，这是测试初相位，不是旧STK历元。轨道与地球自转作为两个外生相位记录，不能仅凭星历可持续计算就断言稳态存在。
+`WalkerMegaGeometry`（`mega_constellation.py`）使用 `constellation.py` 中的 WGS84 城市坐标，解析圆轨道转到 ECEF，并计算 GSL 仰角与斜距；ISL 在稀疏定向四端口候选池上检查球形地球/大气安全余量遮挡和距离。默认 `small_constellation` 仰角门限 0°、GSL 距离上限 4500 km（`mega_constellation` 默认 20°、2800 km）。零时刻格林尼治角为 0，这是测试初相位，不是旧 STK 历元。轨道与地球自转作为两个外生相位记录，不能仅凭星历可持续计算就断言稳态存在。
 
 **几何精度约定**：运行环境默认每1秒采样可见性，左端结果保持至下一网格点；距离连续计算并在事件间采用中点积分。环境会在几何网格、PAT、到达、完成事件处推进，但这不代表已经精确求出真实可见性根。可用 `geometry_step_seconds` 调整分辨率，正式实验仍需做网格精度检查。
 
-**资源与切换约定**：每星4个ISL终端（0–3）和1个独立GSL终端（4）；默认每个地面站1个GSL终端。ISL保留全部16种终端对实现，几何可见不等于资源获批。GSL同样经历 OFF/PAT/ACTIVE，其PAT可单独配置。默认GSL/ISL均为2秒，模型不含排队或容量竞争。地面站只有1个终端时，先建后拆无法同时建立新旧两条接入边；失败请求保留旧服务。需要接入先建后拆实验时可配置更多地面终端，并检查卫星GSL资源约束，或显式采用先拆后建协议。
+**资源与切换约定**：每星4个定向ISL终端（0–3，分别对应前/后/西/东四扇区）和1个独立GSL终端（4）；每座地面站可通过 `max_gsl_links_per_station` 配置接入候选卫星数（按 `Edge(sat, 4, gs, sat)` 各自绑定独立波束槽位）。GSL同样经历 OFF/PAT/ACTIVE，其PAT可单独配置。默认小星座场景GSL/ISL均为2秒（巨型星座默认 `gsl_pat_duration=0.0`），模型不含排队或容量竞争。
 
 每对城市的0.024/s到达率合计0.24/s，数据量默认4–12 Mbit、有效交付速率1 Mbit/s。这些是新项目初始参数。短窗口内无接入、终端竞争和未完成任务都会影响结果，不保证每时刻每对城市均连通。
 
@@ -117,8 +117,8 @@ python -m leo_routing build-constellation --output outputs/constellation_small
 | `src/leo_routing/core/pat.py` | 式(6)各向同性 FOU–PAT 统计模型、冻结描述符与因果条件后验估计 |
 | `src/leo_routing/core/candidates.py` | core 层统一 BTRDR Top-8 候选路径生成与路径窗口就绪特征（式(13)–(14)） |
 | `src/leo_routing/scenario/geometry.py` | 可替换的几何接口与确定性接触计划 |
-| `src/leo_routing/scenario/constellation.py` | 解析 Walker 轨道（可选 $J_2$ 摄动与大气层安全余量）与几何导出 |
-| `src/leo_routing/scenario/ground_access.py` | 城市端点、ECEF、GSL仰角/距离、视线角速度 $\omega_e$ 与采样几何 |
+| `src/leo_routing/scenario/constellation.py` | 解析 Walker 轨道（可选 $J_2$ 摄动与大气层安全余量）、WGS84 地面站定义与几何导出 |
+| `src/leo_routing/scenario/mega_constellation.py` | 统一的稀疏定向四端口 Walker 几何（`WalkerMegaGeometry`）：GSL 仰角/距离、视线角速度 $\omega_e$ 与向量化帧表缓存 |
 | `src/leo_routing/scenario/two_flow.py` | 论文第 I-B 节与 E0/E5a 两流异向争用/同边共享 Gate 2 验收场景 |
 | `src/leo_routing/scenario/traffic.py` | Poisson 到达与可复现的脚本业务输入 |
 | `src/leo_routing/core/routing.py` | 候选路径生成及显式终端绑定 |

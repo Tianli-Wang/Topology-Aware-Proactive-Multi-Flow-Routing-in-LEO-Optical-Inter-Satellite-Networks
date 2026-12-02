@@ -21,8 +21,8 @@ from leo_routing.learning.graph import build_hetero_graph
 from leo_routing.learning.hetero_model import HeteroFlowActorCritic
 from leo_routing.learning.rollout import continuous_time_gae
 from leo_routing.learning.trainer import TrainConfig, load_policy, train
-from leo_routing.scenario.constellation import CircularConstellation, ConstellationConfig
-from leo_routing.scenario.ground_access import GroundAccessGeometry, GroundStation
+from leo_routing.scenario.constellation import CircularConstellation, ConstellationConfig, GroundStation
+from leo_routing.scenario.mega_constellation import WalkerMegaGeometry
 from leo_routing.scenario.scenario import make_small_constellation
 from leo_routing.scenario.traffic import ScriptedTraffic
 from leo_routing.scenario.two_flow import make_two_flow_contention_scenario
@@ -96,8 +96,13 @@ def test_j2_precession_and_angular_rate():
     assert 6500.0 < math.sqrt(sum(v * v for v in v2)) < 8500.0
 
     station = GroundStation(72, "TestCity", 39.9, 116.4)
-    geom = GroundAccessGeometry(ConstellationConfig(use_j2=True), [station])
-    omega = geom.angular_rate_rad_s(Edge(0, 0, 13, 0), 10.0)
+    geom = WalkerMegaGeometry(
+        ConstellationConfig(use_j2=True),
+        [station],
+        geometry_step_seconds=1.0,
+        precompute_horizon_s=30.0,
+    )
+    omega = geom.angular_rate_rad_s(Edge(0, 3, 13, 2), 10.0)
     assert math.isfinite(omega) and omega > 0.0
 
 

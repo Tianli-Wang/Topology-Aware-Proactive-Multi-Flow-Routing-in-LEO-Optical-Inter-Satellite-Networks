@@ -11,7 +11,7 @@
     },
     "geometry_step_seconds": 1.0,
     "min_elevation_deg": 0.0,
-    "ground_terminals": 1,
+    "max_gsl_links_per_station": 6,
     "max_gsl_distance_km": 4500.0,
     "gsl_pat_duration": 2.0,
     "data_range_bits": [4000000.0, 12000000.0],

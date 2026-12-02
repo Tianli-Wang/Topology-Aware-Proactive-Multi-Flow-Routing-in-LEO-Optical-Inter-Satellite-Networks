@@ -10,22 +10,24 @@ from dataclasses import asdict
 import csv
 from pathlib import Path
 
-from leo_routing.scenario.constellation import ConstellationConfig
-from leo_routing.scenario.ground_access import GroundAccessGeometry, GroundStation
+from leo_routing.scenario.constellation import ConstellationConfig, GroundStation
+from leo_routing.scenario.mega_constellation import WalkerMegaGeometry
 
 
 def make_small_constellation(seed: int = 7, parameters: dict | None = None):
     """读取城市表，组装同一网络中的十对随机业务，端点在任务期间固定。
 
+    统一采用 WalkerMegaGeometry（稀疏定向四端口光 ISL 候选池）。
     第一次从 CSV 读取后将内容嵌入 resolved 配置，检查点评估可以复原
     相同站点和流量设置，无需依赖旧项目或原 CSV 的后续修改。
     """
     parameters = dict(parameters or {})
     parameters.pop('kind', None)
     allowed = {'constellation', 'stations', 'pairs', 'ground_stations_file', 'traffic_pairs_file',
-               'geometry_step_seconds', 'min_elevation_deg', 'max_gsl_distance_km',
-               'ground_terminals', 'gsl_pat_duration', 'earth_rotation_rate',
-               'initial_greenwich_angle_deg', 'data_range_bits', 'rate_bps'}
+               'geometry_step_seconds', 'precompute_horizon_s', 'start_time_offset_s',
+               'min_elevation_deg', 'max_gsl_distance_km', 'max_gsl_links_per_station',
+               'gsl_pat_duration', 'earth_rotation_rate', 'initial_greenwich_angle_deg',
+               'data_range_bits', 'rate_bps'}
     if set(parameters) - allowed:
         raise ValueError(f'未知星座场景参数：{sorted(set(parameters) - allowed)}')
     # 本文件位于 scenario 子包内，从此处上溯至项目根目录查找默认输入。
@@ -73,10 +75,19 @@ def make_small_constellation(seed: int = 7, parameters: dict | None = None):
                       'arrival_rate_per_second': rates[key]})
     if not pairs:
         raise ValueError('源宿业务表不能为空')
-    geometry_keys = {'geometry_step_seconds', 'min_elevation_deg', 'max_gsl_distance_km',
-                     'ground_terminals', 'gsl_pat_duration', 'earth_rotation_rate', 'initial_greenwich_angle_deg'}
-    options = {k: parameters[k] for k in geometry_keys if k in parameters}
-    geometry = GroundAccessGeometry(c, stations, **options)
+    geom_defaults = {
+        'geometry_step_seconds': 1.0,
+        'precompute_horizon_s': 180.0,
+        'start_time_offset_s': 0.0,
+        'min_elevation_deg': 0.0,
+        'max_gsl_distance_km': 4500.0,
+        'max_gsl_links_per_station': 6,
+        'gsl_pat_duration': 2.0,
+        'earth_rotation_rate': 7.2921150e-5,
+        'initial_greenwich_angle_deg': 0.0,
+    }
+    options = {**geom_defaults, **{k: parameters[k] for k in geom_defaults if k in parameters}}
+    geometry = WalkerMegaGeometry(c, stations, **options)
     traffic = PoissonTraffic(rates, data_range=tuple(parameters.get('data_range_bits', [4e6, 12e6])),
                              rate=parameters.get('rate_bps', 1e6), seed=seed)
     geometry.traffic_pairs = pairs
@@ -86,9 +97,12 @@ def make_small_constellation(seed: int = 7, parameters: dict | None = None):
                               'longitude_deg': s.longitude_deg, 'altitude_km': s.altitude_km} for s in stations],
                 'pairs': pairs, 'data_range_bits': list(traffic.data_range), 'rate_bps': traffic.rate,
                 'geometry_step_seconds': geometry.geometry_step_seconds,
+                'precompute_horizon_s': geometry.precompute_horizon_s,
+                'start_time_offset_s': geometry.start_time_offset_s,
                 'min_elevation_deg': geometry.min_elevation_deg,
                 'max_gsl_distance_km': geometry.max_gsl_distance_km,
-                'ground_terminals': geometry.ground_terminals, 'gsl_pat_duration': geometry.gsl_pat_duration,
+                'max_gsl_links_per_station': geometry.max_gsl_links_per_station,
+                'gsl_pat_duration': geometry.gsl_pat_duration,
                 'earth_rotation_rate': geometry.earth_rotation_rate,
-                'initial_greenwich_angle_deg': options.get('initial_greenwich_angle_deg', 0.0)}
+                'initial_greenwich_angle_deg': float(options['initial_greenwich_angle_deg'])}
     return EnvConfig(delta_t=5.0, max_hops=18, max_paths=3, lookahead=30.), geometry, traffic, resolved
