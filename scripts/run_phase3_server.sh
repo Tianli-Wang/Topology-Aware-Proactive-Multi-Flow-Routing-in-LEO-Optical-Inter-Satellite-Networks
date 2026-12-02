@@ -49,8 +49,7 @@ for SEED in ${SEEDS}; do
       --seed "${SEED}" \
       --workers "${WORKERS}" \
       --device cuda \
-      --output "${OUT_DIR}" \
-      --no-progress
+      --output "${OUT_DIR}"
   done
 
   ${RUN_PREFIX} python -m leo_routing.experiment.phase3 eval \
@@ -64,8 +63,7 @@ for SEED in ${SEEDS}; do
     --checkpoint "attn_mappo=${OUT_ROOT}/train/attn_mappo/seed_${SEED}/checkpoint.pt" \
     --checkpoint "wo_port=${OUT_ROOT}/train/wo_port/seed_${SEED}/checkpoint.pt" \
     --checkpoint "grouting=${OUT_ROOT}/train/grouting/seed_${SEED}/checkpoint.pt" \
-    --checkpoint "dga_ies=${OUT_ROOT}/train/dga_ies/seed_${SEED}/checkpoint.pt" \
-    --no-progress
+    --checkpoint "dga_ies=${OUT_ROOT}/train/dga_ies/seed_${SEED}/checkpoint.pt"
 
   # 2) 计入整轮计算延迟对照评估（按实测解码耗时推进物理事件）
   if [ "${RUN_COMPUTE_DELAY}" = "1" ]; then
@@ -80,8 +78,7 @@ for SEED in ${SEEDS}; do
       --checkpoint "hetero_mappo=${OUT_ROOT}/train/hetero_mappo/seed_${SEED}/checkpoint.pt" \
       --checkpoint "attn_mappo=${OUT_ROOT}/train/attn_mappo/seed_${SEED}/checkpoint.pt" \
       --checkpoint "grouting=${OUT_ROOT}/train/grouting/seed_${SEED}/checkpoint.pt" \
-      --checkpoint "dga_ies=${OUT_ROOT}/train/dga_ies/seed_${SEED}/checkpoint.pt" \
-      --no-progress
+      --checkpoint "dga_ies=${OUT_ROOT}/train/dga_ies/seed_${SEED}/checkpoint.pt"
   fi
 
   # 3) Proto-Order 执行协议与顺位敏感性对照
@@ -95,8 +92,7 @@ for SEED in ${SEEDS}; do
         --seed "${SEED}" \
         --workers "${WORKERS}" \
         --device cuda \
-        --output "${POUT_DIR}" \
-        --no-progress
+        --output "${POUT_DIR}"
     done
 
     ${RUN_PREFIX} python -m leo_routing.experiment.phase3 eval \
@@ -111,8 +107,7 @@ for SEED in ${SEEDS}; do
       --checkpoint "seq_arrival=${OUT_ROOT}/train_proto/seq_arrival/seed_${SEED}/checkpoint.pt" \
       --checkpoint "joint_clip=${OUT_ROOT}/train_proto/joint_clip/seed_${SEED}/checkpoint.pt" \
       --checkpoint "parallel_arb=${OUT_ROOT}/train_proto/parallel_arb/seed_${SEED}/checkpoint.pt" \
-      --checkpoint "cent_joint=${OUT_ROOT}/train_proto/cent_joint/seed_${SEED}/checkpoint.pt" \
-      --no-progress
+      --checkpoint "cent_joint=${OUT_ROOT}/train_proto/cent_joint/seed_${SEED}/checkpoint.pt"
   fi
 done
 

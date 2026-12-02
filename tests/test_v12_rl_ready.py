@@ -969,6 +969,7 @@ def test_gate2_tf_verify_and_smoke_pipeline(tmp_path):
 def test_progress_bar_wrapper_and_cli_flags(tmp_path, monkeypatch):
     """验证统一 tqdm 进度条封装、非 TTY 静默、TTY 原地刷新及各入口的 --no-progress 参数。"""
     import io
+    from types import SimpleNamespace
     from tqdm import tqdm as _tqdm_cls
 
     from leo_routing.cli import main as cli_main
@@ -1009,6 +1010,29 @@ def test_progress_bar_wrapper_and_cli_flags(tmp_path, monkeypatch):
         mid_output = tty_buf.getvalue()
         assert "\r" in mid_output
         assert "\n" not in mid_output
+
+    # 1d. 验证 pytest 进度条插件：非 TTY 零输出，模拟 TTY 原地刷新并抑制标准 '.' 输出
+    from conftest import _PytestProgressPlugin
+
+    cfg_stub = SimpleNamespace(option=SimpleNamespace(verbose=0, collectonly=False))
+    silent_plug = _PytestProgressPlugin(stream=io.StringIO())
+    silent_plug.pytest_collection_modifyitems([object(), object()])
+    assert silent_plug.pytest_report_teststatus(
+        SimpleNamespace(when="call", passed=True), cfg_stub
+    ) is None
+    silent_plug.pytest_runtest_logreport(SimpleNamespace(nodeid="a.py::t1", when="call", passed=True))
+    silent_plug.pytest_sessionfinish()
+    assert silent_plug._stream.getvalue() == ""
+
+    tty_plug = _PytestProgressPlugin(stream=_FakeTTY())
+    tty_plug.pytest_collection_modifyitems([object(), object()])
+    assert tty_plug.pytest_report_teststatus(
+        SimpleNamespace(when="call", passed=True), cfg_stub
+    ) == ("passed", "", "PASSED")
+    tty_plug.pytest_runtest_logreport(SimpleNamespace(nodeid="a.py::t1", when="call", passed=True))
+    tty_plug.pytest_runtest_logreport(SimpleNamespace(nodeid="a.py::t2", when="call", passed=True))
+    assert "\r" in tty_plug._stream.getvalue()
+    tty_plug.pytest_sessionfinish()
 
     with make_progress(total=3, desc="test-noop", unit="step", enabled=False) as noop_bar:
         assert isinstance(noop_bar, _NoOpProgress)

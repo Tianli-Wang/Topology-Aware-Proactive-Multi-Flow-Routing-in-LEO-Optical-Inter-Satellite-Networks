@@ -24,6 +24,7 @@ from time import perf_counter
 import torch
 
 from leo_routing.core.candidates import btrdr_candidate_snapshot
+from leo_routing.core.progress import make_progress
 from leo_routing.learning.dga_ies import DGAIESTrainConfig, train_dga_ies
 from leo_routing.learning.graph import build_hetero_graph
 from leo_routing.learning.grouting import GRoutingTrainConfig, train_grouting
@@ -94,75 +95,95 @@ def run_benchmark(
     rollout_steps: int = 8,
     device: str = "auto",
     warmup_steps: int = 20,
+    show_progress: bool = True,
 ) -> dict:
     """全面压测 1,584 星场景几何建表、BTRDR 搜索、多进程加速比与 GPU 显存峰值。"""
     raw = _load_raw_config(config_path)
 
-    # 1. 测量几何初始化 + 环境构造耗时
-    t0 = perf_counter()
-    env = build_env_from_raw(7, raw)
-    env_init_s = perf_counter() - t0
+    with make_progress(
+        total=6,
+        desc=f"benchmark(w={workers})",
+        unit="stage",
+        enabled=show_progress,
+        mininterval=0.1,
+    ) as pbar:
+        # 1. 测量几何初始化 + 环境构造耗时
+        pbar.set_postfix(stage="env_init", refresh=False)
+        t0 = perf_counter()
+        env = build_env_from_raw(7, raw)
+        env_init_s = perf_counter() - t0
+        pbar.update(1)
 
-    # 预跑 warmup_steps 步积累并发流后再测稳态单步耗时
-    from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
+        # 预跑 warmup_steps 步积累并发流后再测稳态单步耗时
+        pbar.set_postfix(stage="warmup", refresh=False)
+        from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
 
-    warm_policy = BTRDRRandPolicy(order_seed=17)
-    snap = env.observe()
-    for _ in range(warmup_steps):
-        res = warm_policy.step(env, snap)
-        snap = res.snapshot
+        warm_policy = BTRDRRandPolicy(order_seed=17)
+        snap = env.observe()
+        for _ in range(warmup_steps):
+            res = warm_policy.step(env, snap)
+            snap = res.snapshot
+        pbar.update(1)
 
-    obs_ms = []
-    btrdr_ms = []
-    compact_graph_ms = []
-    for _ in range(5):
-        t_obs = perf_counter()
-        s = env.observe()
-        obs_ms.append((perf_counter() - t_obs) * 1000.0)
+        pbar.set_postfix(stage="profile_step", refresh=False)
+        obs_ms = []
+        btrdr_ms = []
+        compact_graph_ms = []
+        for _ in range(5):
+            t_obs = perf_counter()
+            s = env.observe()
+            obs_ms.append((perf_counter() - t_obs) * 1000.0)
 
-        t_cand = perf_counter()
-        s_cand = btrdr_candidate_snapshot(
-            s,
-            processing_s=env.config.relay_processing_s,
-            max_paths=env.config.max_paths,
-            use_lookahead=True,
-            max_hops=env.config.max_hops,
+            t_cand = perf_counter()
+            s_cand = btrdr_candidate_snapshot(
+                s,
+                processing_s=env.config.relay_processing_s,
+                max_paths=env.config.max_paths,
+                use_lookahead=True,
+                max_hops=env.config.max_hops,
+            )
+            btrdr_ms.append((perf_counter() - t_cand) * 1000.0)
+
+            t_gr = perf_counter()
+            g = build_hetero_graph(
+                s_cand, allow_cancel=True, use_lookahead=True, compact_edges=True
+            )
+            compact_graph_ms.append((perf_counter() - t_gr) * 1000.0)
+        pbar.update(1)
+
+        # 2. 测量 workers=1 vs workers=N 并行采样加速比及 CUDA 合批更新速度与显存
+        resolved_dev = (
+            "cuda" if (device == "auto" and torch.cuda.is_available()) else device
         )
-        btrdr_ms.append((perf_counter() - t_cand) * 1000.0)
-
-        t_gr = perf_counter()
-        g = build_hetero_graph(
-            s_cand, allow_cancel=True, use_lookahead=True, compact_edges=True
+        if resolved_dev == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("benchmark 指定了 device=cuda 但当前环境 CUDA 不可用")
+        base_cfg = _build_mappo_config(
+            raw, "hetero_mappo", seed=7, updates=1, rollout_steps=rollout_steps, device=resolved_dev
         )
-        compact_graph_ms.append((perf_counter() - t_gr) * 1000.0)
+        model = build_actor_critic(arch="r3_hetero", hidden_dim=base_cfg.hidden_dim).to(resolved_dev)
+        ap, cp = split_actor_critic_params(model)
+        ao = torch.optim.Adam(ap, lr=base_cfg.learning_rate)
+        co = torch.optim.Adam(cp, lr=base_cfg.learning_rate)
 
-    # 2. 测量 workers=1 vs workers=N 并行采样加速比及 CUDA 合批更新速度与显存
-    resolved_dev = (
-        "cuda" if (device == "auto" and torch.cuda.is_available()) else device
-    )
-    if resolved_dev == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("benchmark 指定了 device=cuda 但当前环境 CUDA 不可用")
-    base_cfg = _build_mappo_config(
-        raw, "hetero_mappo", seed=7, updates=1, rollout_steps=rollout_steps, device=resolved_dev
-    )
-    model = build_actor_critic(arch="r3_hetero", hidden_dim=base_cfg.hidden_dim).to(resolved_dev)
-    ap, cp = split_actor_critic_params(model)
-    ao = torch.optim.Adam(ap, lr=base_cfg.learning_rate)
-    co = torch.optim.Adam(cp, lr=base_cfg.learning_rate)
+        pbar.set_postfix(stage="collect_w1", refresh=False)
+        with ParallelRolloutPool(raw, base_cfg, num_workers=1) as pool1:
+            t_w1 = perf_counter()
+            r1, _ = pool1.collect(model, rollout_steps)
+            collect_w1_s = perf_counter() - t_w1
+        pbar.update(1)
 
-    with ParallelRolloutPool(raw, base_cfg, num_workers=1) as pool1:
-        t_w1 = perf_counter()
-        r1, _ = pool1.collect(model, rollout_steps)
-        collect_w1_s = perf_counter() - t_w1
+        pbar.set_postfix(stage=f"collect_w{workers}", refresh=False)
+        with ParallelRolloutPool(raw, base_cfg, num_workers=workers, phase_stride_s=30.0) as pooln:
+            t_wn = perf_counter()
+            rn, _ = pooln.collect(model, rollout_steps)
+            collect_wn_s = perf_counter() - t_wn
+        pbar.update(1)
 
-    with ParallelRolloutPool(raw, base_cfg, num_workers=workers, phase_stride_s=30.0) as pooln:
-        t_wn = perf_counter()
-        rn, _ = pooln.collect(model, rollout_steps)
-        collect_wn_s = perf_counter() - t_wn
-
-    t_upd = perf_counter()
-    upd_diag = update_mappo_from_rollouts(model, ao, co, ap, cp, rn, base_cfg)
-    update_s = perf_counter() - t_upd
+        pbar.set_postfix(stage="cuda_update", refresh=False)
+        t_upd = perf_counter()
+        upd_diag = update_mappo_from_rollouts(model, ao, co, ap, cp, rn, base_cfg)
+        update_s = perf_counter() - t_upd
+        pbar.update(1)
 
     total_transitions_w1 = rollout_steps
     total_transitions_wn = rollout_steps * workers
@@ -213,7 +234,7 @@ def run_train_method(
     device: str = "auto",
     phase_stride_s: float = 30.0,
     population_size: int = 8,
-    show_progress: bool = False,
+    show_progress: bool = True,
 ) -> dict:
     """按方法名称启动 Phase 3 并行训练并落盘标准检查点。"""
     raw = _load_raw_config(config_path)
@@ -339,7 +360,7 @@ def run_local_smoke(
     eval_until_s: float = 30.0,
     max_eval_steps: int = 120,
     eval_seeds: list[int] | None = None,
-    show_progress: bool = False,
+    show_progress: bool = True,
 ) -> dict:
     """在真实 1,584 星场景端到端验证 5 类对比方法训练（CUDA+多进程）、加载与配对评估。"""
     output_dir = Path(output_dir)
@@ -423,7 +444,7 @@ def run_proto_smoke(
     eval_until_s: float = 30.0,
     max_eval_steps: int = 120,
     eval_seeds: list[int] | None = None,
-    show_progress: bool = False,
+    show_progress: bool = True,
 ) -> dict:
     """在 1,584 星场景验证 Proto-Order 五组协议对照及 Main-Perf 计算时延对照。"""
     output_dir = Path(output_dir)
@@ -532,6 +553,7 @@ def main(argv: list[str] | None = None) -> None:
     p_bench.add_argument("--workers", type=int, default=4)
     p_bench.add_argument("--rollout-steps", type=int, default=8)
     p_bench.add_argument("--device", choices=("cpu", "cuda", "auto"), default="auto")
+    p_bench.add_argument("--no-progress", action="store_true")
 
     p_train = sub.add_parser("train", help="按方法名执行 Phase 3 并行训练")
     p_train.add_argument("--config", type=Path, required=True)
@@ -618,6 +640,7 @@ def main(argv: list[str] | None = None) -> None:
             workers=args.workers,
             rollout_steps=args.rollout_steps,
             device=args.device,
+            show_progress=not args.no_progress,
         )
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     elif args.command == "train":
