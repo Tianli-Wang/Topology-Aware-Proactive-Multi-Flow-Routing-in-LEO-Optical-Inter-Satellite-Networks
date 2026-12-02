@@ -114,9 +114,13 @@ class BTRDRRandPolicy:
         }
         return order, actions
 
+    def decide(self, env, snapshot: Snapshot) -> tuple[tuple[int, ...], dict[int, Action]]:
+        """统一决策接口：返回本轮顺位与动作映射，供即时提交或计算延迟后提交复用。"""
+        return self.select_ordered(env, snapshot)
+
     def step(self, env, snapshot: Snapshot, *, until: float | None = None):
         """统一策略步进接口：生成带物理掩码的 BTRDR-Rand 联合动作并推进环境。"""
-        order, actions = self.select_ordered(env, snapshot)
+        order, actions = self.decide(env, snapshot)
         if until is not None:
             return env.step(actions, order=order, until=until)
         return env.step(actions, order=order)

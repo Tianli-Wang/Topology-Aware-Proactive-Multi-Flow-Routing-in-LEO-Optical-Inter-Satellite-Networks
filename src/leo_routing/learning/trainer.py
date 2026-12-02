@@ -621,8 +621,8 @@ class LoadedPolicy:
         self.arch = arch
         self.use_lookahead = use_lookahead
 
-    def step(self, env, snapshot, *, until: float | None = None):
-        """按检查点对应的逐流顺序执行协议推进环境。"""
+    def decide(self, env, snapshot):
+        """生成当前轮的 (order, actions) 决策并更新轮内诊断，便于计入计算时延后校验提交。"""
         if self.btrdr_candidates:
             snapshot = btrdr_candidate_snapshot(
                 snapshot,
@@ -651,6 +651,11 @@ class LoadedPolicy:
             "only_keep_or_cancel": sum(1 for s in samples if s.only_keep_or_cancel),
             "distinct_node_sequences": sum(s.distinct_node_sequences for s in samples),
         }
+        return order, actions
+
+    def step(self, env, snapshot, *, until: float | None = None):
+        """按检查点对应的逐流顺序执行协议推进环境。"""
+        order, actions = self.decide(env, snapshot)
         if until is not None:
             return env.step(actions, order=order, until=until)
         return env.step(actions, order=order)

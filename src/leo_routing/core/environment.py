@@ -737,6 +737,98 @@ class RoutingEnv:
                           duration_s=self.time - start, decision_triggers=triggers,
                           discounted_reward=-discounted_cost if discount_rate is not None else None)
 
+    def advance_for_compute_delay(
+        self,
+        delay_s: float,
+        *,
+        until: float | None = None,
+    ) -> tuple[float, dict[str, float], dict[str, int]]:
+        """在计入策略解码计算延迟期间继续推进连续物理事件与成本积分，但不提交新路由决策。"""
+        if not math.isfinite(delay_s) or delay_s < 0.0:
+            raise ValueError("delay_s 必须为非负有限数")
+        if delay_s <= EPS or (until is not None and self.time >= until - EPS):
+            return 0.0, {}, {}
+        target_t = min(self.time + delay_s, until) if until is not None else (self.time + delay_s)
+        if target_t <= self.time + EPS:
+            return 0.0, {}, {}
+
+        event_mode = self.config.event_driven
+        self._events = dict.fromkeys(self.totals, 0)
+        integrals = dict.fromkeys(("waiting", "interruption", "latency"), 0.0)
+        if not event_mode:
+            self._read_arrivals(self.time, target_t)
+            self._register_arrivals()
+
+        while self.time < target_t - EPS:
+            heartbeat = self._heartbeat * self.config.delta_t if event_mode else target_t
+            next_geometry = self.geometry.next_event(self.time)
+            if next_geometry <= self.time:
+                raise ValueError("geometry.next_event 必须严格晚于当前时刻")
+            times = [target_t, heartbeat, next_geometry]
+            if self._arrivals:
+                times.append(self._arrivals[0].arrival_time)
+            times.extend(
+                self.time + self.links[e].remaining_pat
+                for e in self._occupied
+                if self.links[e].status == LinkStatus.PAT
+            )
+            times.extend(
+                self.time + f.remaining_data / f.rate
+                for f in self.flows.values()
+                if f.service_path
+            )
+            next_time = min(times)
+            duration = max(0.0, next_time - self.time)
+            self._integrate(duration, integrals)
+            self.time = next_time
+
+            self._settle()
+            if event_mode and self.time == heartbeat:
+                self._heartbeat += 1
+                self._read_arrivals(heartbeat, self._heartbeat * self.config.delta_t)
+            self._register_arrivals()
+
+        weights = self.config.weights
+        scale = 1.0 if event_mode else self.config.delta_t
+        components = {
+            name: value / scale * getattr(weights, name)
+            for name, value in integrals.items()
+        }
+        cost = sum(components.values())
+        self.total_cost += cost
+        self.assert_invariants()
+        return cost, components, self._events.copy()
+
+    def validate_deferred_actions(
+        self,
+        actions: dict[int, Action],
+        order: tuple[int, ...] | None,
+    ) -> tuple[bool, dict[int, Action], tuple[int, ...] | None]:
+        """核验因计算延迟推迟提交的联合动作在当前物理状态下是否仍完全可行。
+
+        在计算窗口内新到达的流默认补 KEEP，已完成离开的流自动剔除；
+        若采用顺位执行且任一预设非 KEEP 动作违反最新物理掩码或几何可见性，则返回 False 触发重规划。
+        """
+        active_ids = set(self.flows)
+        filtered = {fid: act for fid, act in actions.items() if fid in active_ids}
+        new_fids = tuple(sorted(active_ids - set(filtered)))
+        for fid in new_fids:
+            filtered[fid] = Action.keep()
+        if order is None:
+            return True, filtered, None
+
+        filtered_order = tuple(fid for fid in order if fid in active_ids) + new_fids
+        snap = self.observe()
+        for fid in filtered_order:
+            act = filtered[fid]
+            if act.kind == ActionKind.KEEP:
+                continue
+            nxt = self.preview_action(snap, fid, act)
+            if nxt is None:
+                return False, filtered, filtered_order
+            snap = nxt
+        return True, filtered, filtered_order
+
     def assert_invariants(self) -> None:
         """可在测试/调试中调用：终端独占、几何合法、引用及剩余数据一致。"""
         occupied = {e for e, link in self.links.items() if link.status != LinkStatus.OFF}

@@ -32,6 +32,7 @@ import torch
 from leo_routing.core.candidates import btrdr_candidate_snapshot
 from leo_routing.core.config import CostWeights, EnvConfig
 from leo_routing.core.environment import RoutingEnv
+from leo_routing.core.models import Action, ActionKind
 from leo_routing.core.progress import make_progress
 from .batching import (
     _BATCHED_ARCHES,
@@ -696,7 +697,7 @@ def load_any_policy(
     order_seed: int | None = None,
     device: str = "cpu",
 ):
-    """按 checkpoint.pt 内的算法标签统一加载 Hetero/Attn-MAPPO、GRouting 或 DGA-IES 策略。"""
+    """按 checkpoint.pt 内的算法标签统一加载全部 Phase 3 主线与对照策略。"""
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     algo = str(saved.get("summary", {}).get("algorithm", "") or saved.get("algorithm", ""))
     if algo == "grouting_dqn":
@@ -709,6 +710,18 @@ def load_any_policy(
         from .dga_ies import load_dga_ies_policy
 
         return load_dga_ies_policy(
+            checkpoint, deterministic=deterministic, order_seed=order_seed, device=device
+        )
+    if algo == "parallel_arb_mappo":
+        from .proto_order import load_parallel_arb_policy
+
+        return load_parallel_arb_policy(
+            checkpoint, deterministic=deterministic, order_seed=order_seed, device=device
+        )
+    if algo == "cent_joint_mappo":
+        from .proto_order import load_cent_joint_policy
+
+        return load_cent_joint_policy(
             checkpoint, deterministic=deterministic, order_seed=order_seed, device=device
         )
     return load_policy(
@@ -733,8 +746,28 @@ def _record_arrivals_for_fingerprint(snapshot, observed: dict) -> None:
             )
 
 
+def _sanitized_fallback_actions(
+    env: RoutingEnv, actions: dict[int, Action], order: tuple[int, ...] | None
+) -> dict[int, Action]:
+    """当重规划次数达上限且仍有动作失效时，将冲突流稳妥回退为 KEEP 以确保零物理违例。"""
+    if order is None:
+        return actions
+    snap = env.observe()
+    safe = dict(actions)
+    for fid in order:
+        act = safe.get(fid, Action.keep())
+        if act.kind == ActionKind.KEEP:
+            continue
+        nxt = env.preview_action(snap, fid, act)
+        if nxt is None:
+            safe[fid] = Action.keep()
+        else:
+            snap = nxt
+    return safe
+
+
 def _eval_single_seed_worker(args: tuple) -> dict:
-    """单个 (method, seed) 配对有限窗评测任务，运行于单线程 CPU 工作进程。"""
+    """单个 (method, seed) 配对有限窗评测任务，支持计算延迟推迟执行与顺位分箱等待遥测。"""
     (
         method_name,
         policy_spec,
@@ -744,6 +777,11 @@ def _eval_single_seed_worker(args: tuple) -> dict:
         until_s,
         max_steps,
         order_seed,
+        compute_delay_mode,
+        compute_delay_scale,
+        per_flow_delay_ms,
+        base_delay_ms,
+        max_replans,
     ) = args
     _configure_worker_threads()
     random.seed(seed)
@@ -784,6 +822,111 @@ def _eval_single_seed_worker(args: tuple) -> dict:
     seq_sum = 0
     decision_rounds = 0
 
+    compute_delay_total_s = 0.0
+    compute_delay_replans = 0
+    first_rank_by_flow: dict[int, float] = {}
+    rank_wait_bins = {"early": 0.0, "mid": 0.0, "late": 0.0}
+
+    def _accumulate_stats() -> None:
+        nonlocal decision_rounds, k_flows_sum, cand_total, cand_masked, only_keep_cnt, only_kc_cnt, seq_sum
+        stats = getattr(policy, "last_round_stats", None)
+        if stats:
+            decision_rounds += 1
+            k_flows_sum += stats.get("k_flows", 0)
+            cand_total += stats.get("total_candidates", 0)
+            cand_masked += stats.get("masked_candidates", 0)
+            only_keep_cnt += stats.get("only_keep", 0)
+            only_kc_cnt += stats.get("only_keep_or_cancel", 0)
+            seq_sum += stats.get("distinct_node_sequences", 0)
+
+    def _record_first_ranks(order_used: tuple[int, ...] | None, fids_fallback) -> None:
+        if order_used is None:
+            for fid in fids_fallback:
+                first_rank_by_flow.setdefault(fid, 0.5)
+            return
+        k_n = len(order_used)
+        for pos, fid in enumerate(order_used):
+            if fid not in first_rank_by_flow:
+                first_rank_by_flow[fid] = (pos / (k_n - 1)) if k_n > 1 else 0.0
+
+    def _attribute_rank_waiting(dt_s: float, prev_flows: dict) -> None:
+        if dt_s <= 0.0:
+            return
+        for fid, flow in prev_flows.items():
+            if flow.service_path is None and not flow.ever_served:
+                r = first_rank_by_flow.get(fid, 0.5)
+                if r < (1.0 / 3.0):
+                    rank_wait_bins["early"] += dt_s
+                elif r < (2.0 / 3.0):
+                    rank_wait_bins["mid"] += dt_s
+                else:
+                    rank_wait_bins["late"] += dt_s
+
+    def _run_one_round(cur_snap, cur_until: float | None):
+        nonlocal total_cost, compute_delay_total_s, compute_delay_replans
+        t_r = perf_counter()
+        order, actions = policy.decide(env, cur_snap)
+        decide_s = perf_counter() - t_r
+        round_ms_list.append(decide_s * 1000.0)
+        _accumulate_stats()
+        _record_first_ranks(order, cur_snap.flows.keys())
+
+        if compute_delay_mode != "none":
+            replans_used = 0
+            while True:
+                k_cur = len(cur_snap.flows)
+                if k_cur == 0:
+                    delay_s = 0.0
+                elif compute_delay_mode == "measured":
+                    delay_s = decide_s * compute_delay_scale
+                else:
+                    delay_s = (
+                        (base_delay_ms + k_cur * per_flow_delay_ms)
+                        * 1e-3
+                        * compute_delay_scale
+                    )
+                if delay_s > 0.0:
+                    t_before_d = env.time
+                    prev_f_delay = dict(env.flows)
+                    d_cost, d_comp, _ = env.advance_for_compute_delay(delay_s, until=cur_until)
+                    compute_delay_total_s += env.time - t_before_d
+                    total_cost += d_cost
+                    for ck, cv in d_comp.items():
+                        comp_totals[ck] += cv
+                    _attribute_rank_waiting(env.time - t_before_d, prev_f_delay)
+                    _record_arrivals_for_fingerprint(env.observe(), observed)
+                if cur_until is not None and env.time >= cur_until - 1e-9:
+                    return None
+                ok, actions, order = env.validate_deferred_actions(actions, order)
+                if ok:
+                    break
+                if replans_used >= max_replans:
+                    actions = _sanitized_fallback_actions(env, actions, order)
+                    break
+                replans_used += 1
+                compute_delay_replans += 1
+                cur_snap = env.observe()
+                _record_arrivals_for_fingerprint(cur_snap, observed)
+                t_re = perf_counter()
+                order, actions = policy.decide(env, cur_snap)
+                decide_s = perf_counter() - t_re
+                round_ms_list.append(decide_s * 1000.0)
+                _accumulate_stats()
+                _record_first_ranks(order, cur_snap.flows.keys())
+
+        prev_f_step = dict(env.flows)
+        res = (
+            env.step(actions, order=order, until=cur_until)
+            if cur_until is not None
+            else env.step(actions, order=order)
+        )
+        _attribute_rank_waiting(res.duration_s, prev_f_step)
+        total_cost += res.cost
+        for ck, cv in res.components.items():
+            comp_totals[ck] += cv
+        _record_arrivals_for_fingerprint(res.snapshot, observed)
+        return res
+
     t_eval_start = perf_counter()
     hit_max_steps = False
     if until_s is not None:
@@ -793,43 +936,17 @@ def _eval_single_seed_worker(args: tuple) -> dict:
             if step_cnt >= eff_max_steps:
                 hit_max_steps = True
                 break
-            t_r = perf_counter()
-            result = policy.step(env, snapshot, until=until_s)
-            round_ms_list.append((perf_counter() - t_r) * 1000.0)
+            res = _run_one_round(snapshot, until_s)
             step_cnt += 1
-            snapshot = result.snapshot
-            _record_arrivals_for_fingerprint(snapshot, observed)
-            total_cost += result.cost
-            for ck, cv in result.components.items():
-                comp_totals[ck] += cv
-            stats = getattr(policy, "last_round_stats", None)
-            if stats:
-                decision_rounds += 1
-                k_flows_sum += stats.get("k_flows", 0)
-                cand_total += stats.get("total_candidates", 0)
-                cand_masked += stats.get("masked_candidates", 0)
-                only_keep_cnt += stats.get("only_keep", 0)
-                only_kc_cnt += stats.get("only_keep_or_cancel", 0)
-                seq_sum += stats.get("distinct_node_sequences", 0)
+            if res is None:
+                break
+            snapshot = res.snapshot
     else:
         for _ in range(steps):
-            t_r = perf_counter()
-            result = policy.step(env, snapshot)
-            round_ms_list.append((perf_counter() - t_r) * 1000.0)
-            snapshot = result.snapshot
-            _record_arrivals_for_fingerprint(snapshot, observed)
-            total_cost += result.cost
-            for ck, cv in result.components.items():
-                comp_totals[ck] += cv
-            stats = getattr(policy, "last_round_stats", None)
-            if stats:
-                decision_rounds += 1
-                k_flows_sum += stats.get("k_flows", 0)
-                cand_total += stats.get("total_candidates", 0)
-                cand_masked += stats.get("masked_candidates", 0)
-                only_keep_cnt += stats.get("only_keep", 0)
-                only_kc_cnt += stats.get("only_keep_or_cancel", 0)
-                seq_sum += stats.get("distinct_node_sequences", 0)
+            res = _run_one_round(snapshot, None)
+            if res is None:
+                break
+            snapshot = res.snapshot
 
     elapsed = perf_counter() - t_eval_start
     arrival_rows = sorted(observed.values(), key=lambda row: (row[3], row[0]))
@@ -851,9 +968,22 @@ def _eval_single_seed_worker(args: tuple) -> dict:
         "unfinished": int(env_sum["unfinished"]),
         "completion_rate": float(env_sum["completion_rate"]),
         "total_cost": float(total_cost),
-        "cost_per_physical_second": float(env_sum["cost_per_physical_second"] or 0.0),
+        "cost_per_physical_second": float(total_cost / time_s) if time_s > 0.0 else 0.0,
         "waiting_flow_seconds": float(env_sum["waiting_flow_seconds"]),
         "interruption_flow_seconds": float(env_sum["interruption_flow_seconds"]),
+        "early_rank_wait_s": float(rank_wait_bins["early"]),
+        "mid_rank_wait_s": float(rank_wait_bins["mid"]),
+        "late_rank_wait_s": float(rank_wait_bins["late"]),
+        "mean_first_rank_pos": (
+            sum(first_rank_by_flow.values()) / len(first_rank_by_flow)
+            if first_rank_by_flow
+            else 0.0
+        ),
+        "compute_delay_total_s": float(compute_delay_total_s),
+        "compute_delay_replans": int(compute_delay_replans),
+        "compute_delay_replan_rate": (
+            compute_delay_replans / max(decision_rounds, 1)
+        ),
         "mean_completion_seconds": env_sum["mean_completion_seconds"],
         "mean_propagation_seconds": env_sum["mean_propagation_seconds"],
         "mean_end_to_end_seconds": env_sum["mean_end_to_end_seconds"],
@@ -890,6 +1020,11 @@ def evaluate_methods_parallel(
     max_steps: int | None = None,
     order_seeds: list[int] | None = None,
     num_workers: int = 1,
+    compute_delay_mode: str = "none",
+    compute_delay_scale: float = 1.0,
+    per_flow_delay_ms: float = 15.0,
+    base_delay_ms: float = 5.0,
+    max_replans: int = 3,
     show_progress: bool = False,
 ) -> dict:
     """在配对随机种子上并行评测多类路由方法并检验外生到达序列完全一致。"""
@@ -897,6 +1032,8 @@ def evaluate_methods_parallel(
         raise ValueError("待评测方法集合不能为空")
     if not seeds:
         raise ValueError("评测随机种子列表不能为空")
+    if compute_delay_mode not in ("none", "measured", "per_flow"):
+        raise ValueError("compute_delay_mode 必须是 none、measured 或 per_flow")
     o_seeds = list(order_seeds) if order_seeds else [17]
     tasks = []
     for method_name, spec in methods.items():
@@ -912,6 +1049,11 @@ def evaluate_methods_parallel(
                         until_s,
                         max_steps,
                         int(o_seed),
+                        compute_delay_mode,
+                        float(compute_delay_scale),
+                        float(per_flow_delay_ms),
+                        float(base_delay_ms),
+                        int(max_replans),
                     )
                 )
 
@@ -979,6 +1121,13 @@ def evaluate_methods_parallel(
         "cost_per_physical_second",
         "waiting_flow_seconds",
         "interruption_flow_seconds",
+        "early_rank_wait_s",
+        "mid_rank_wait_s",
+        "late_rank_wait_s",
+        "mean_first_rank_pos",
+        "compute_delay_total_s",
+        "compute_delay_replans",
+        "compute_delay_replan_rate",
         "mean_completion_seconds",
         "mean_propagation_seconds",
         "mean_end_to_end_seconds",

@@ -528,7 +528,8 @@ class LoadedDGAIESPolicy:
         self.use_lookahead = use_lookahead
         self.last_round_stats: dict = {}
 
-    def step(self, env, snapshot, *, until: float | None = None):
+    def decide(self, env, snapshot):
+        """生成当前轮的 (order, actions) 决策并更新轮内诊断，便于计入计算时延后校验提交。"""
         snapshot = btrdr_candidate_snapshot(
             snapshot,
             processing_s=env.config.relay_processing_s,
@@ -602,6 +603,10 @@ class LoadedDGAIESPolicy:
             "only_keep_or_cancel": only_kc_cnt,
             "distinct_node_sequences": seq_sum,
         }
+        return order, actions
+
+    def step(self, env, snapshot, *, until: float | None = None):
+        order, actions = self.decide(env, snapshot)
         if until is not None:
             return env.step(actions, order=order, until=until)
         return env.step(actions, order=order)

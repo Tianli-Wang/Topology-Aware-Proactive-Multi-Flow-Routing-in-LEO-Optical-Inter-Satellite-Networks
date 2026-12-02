@@ -13,7 +13,8 @@ from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
 from leo_routing.core.candidates import btrdr_candidate_snapshot
 from leo_routing.core.config import CostWeights, EnvConfig
 from leo_routing.core.environment import RoutingEnv
-from leo_routing.core.models import Edge, Flow, LinkStatus
+from leo_routing.core.models import Action, Edge, Flow, LinkStatus
+from leo_routing.experiment.phase3 import run_train_method
 from leo_routing.learning.dga_ies import (
     DGAIESTrainConfig,
     load_dga_ies_policy,
@@ -35,8 +36,18 @@ from leo_routing.learning.parallel import (
     evaluate_methods_parallel,
     train_parallel_mappo,
 )
+from leo_routing.learning.proto_order import (
+    CentJointTrainConfig,
+    ParallelArbTrainConfig,
+    load_cent_joint_policy,
+    load_parallel_arb_policy,
+    train_cent_joint,
+    train_parallel_arb,
+)
 from leo_routing.learning.trainer import TrainConfig
+from leo_routing.scenario.geometry import Contact, ContactPlan
 from leo_routing.scenario.mega_constellation import make_mega_constellation
+from leo_routing.scenario.traffic import ScriptedTraffic
 
 
 def test_mega_constellation_1584_reachability_lifetime_and_zero_gsl_pat() -> None:
@@ -253,3 +264,132 @@ def test_parallel_mappo_grouting_dga_ies_and_paired_eval_smoke(tmp_path: Path) -
     assert eval_rep["total_invalid"] == 0
     assert eval_rep["paired_arrivals_verified"] is True
     assert len(eval_rep["summary"]) == 4
+
+
+def test_compute_delay_advance_and_deferred_invalidation() -> None:
+    """验证计算延迟物理推进、成本累计与几何失效重规划检测（validate_deferred_actions）。"""
+    e_short = Edge(0, 0, 1, 0)
+    e_bak = Edge(0, 1, 1, 1)
+    geom = ContactPlan(
+        nodes=(0, 1),
+        contacts=(
+            Contact(edge=e_short, distance_m=1_000_000.0, windows=((0.0, 0.4),)),
+            Contact(edge=e_bak, distance_m=1_500_000.0, windows=((0.0, 20.0),)),
+        ),
+    )
+    traffic = ScriptedTraffic((Flow(0, 0, 1, 0.0, 10.0, 10.0, 1.0),))
+    env = RoutingEnv(
+        EnvConfig(delta_t=1.0, pat_duration=0.2, lookahead=10.0, event_driven=True, channel_slots=4),
+        geom,
+        traffic,
+    )
+    planned_actions = {0: Action.route((e_short,))}
+    planned_order = (0,)
+
+    # 仅推进 0.1 s 时 e_short 仍可见，动作保持可行
+    cost1, _, _ = env.advance_for_compute_delay(0.1)
+    assert cost1 > 0.0
+    ok1, _, _ = env.validate_deferred_actions(planned_actions, planned_order)
+    assert ok1 is True
+
+    # 再推进 0.35 s 跨越 t=0.4 几何失效边界，e_short 失效触发延迟动作重规划
+    cost2, _, _ = env.advance_for_compute_delay(0.35)
+    assert cost2 > 0.0
+    ok2, _, _ = env.validate_deferred_actions(planned_actions, planned_order)
+    assert ok2 is False
+    env.assert_invariants()
+
+
+def test_proto_order_parallel_arb_cent_joint_and_compute_delay_eval(tmp_path: Path) -> None:
+    """验证 Proto-Order（Parallel-Arb / Cent-Joint / Seq-Arrival / Joint-Clip）与计算时延配对评估。"""
+    raw_cfg = {
+        "scenario": {
+            "kind": "mega_constellation",
+            "constellation": {"planes": 6, "satellites_per_plane": 12},
+            "precompute_horizon_s": 120.0,
+            "traffic_scale": 0.6,
+            "data_range_bits": [15_000_000.0, 30_000_000.0],
+        },
+        "environment": {
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "lookahead": 60.0,
+            "max_paths": 6,
+            "max_hops": 16,
+            "event_driven": True,
+            "channel_slots": 4,
+            "pat_mode": "fou",
+            "generate_candidates": False,
+        },
+        "training": {
+            "hidden_dim": 32,
+            "rollout_steps": 4,
+            "updates": 2,
+            "epochs": 2,
+        },
+    }
+    cfg_path = tmp_path / "proto_cfg.json"
+    cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # 1. Parallel-Arb
+    pa_dir = tmp_path / "parallel_arb"
+    pa_sum = train_parallel_arb(
+        raw_cfg,
+        ParallelArbTrainConfig(rollout_steps=4, updates=2, hidden_dim=32, seed=7, device=dev),
+        pa_dir,
+        num_workers=2,
+        phase_stride_s=20.0,
+    )
+    assert pa_sum["algorithm"] == "parallel_arb_mappo"
+    assert load_parallel_arb_policy(pa_dir / "checkpoint.pt") is not None
+
+    # 2. Cent-Joint
+    cj_dir = tmp_path / "cent_joint"
+    cj_sum = train_cent_joint(
+        raw_cfg,
+        CentJointTrainConfig(rollout_steps=4, updates=2, hidden_dim=32, seed=7, device=dev),
+        cj_dir,
+        num_workers=2,
+        phase_stride_s=20.0,
+    )
+    assert cj_sum["algorithm"] == "cent_joint_mappo"
+    assert cj_sum["last_update"]["total_invalid"] == 0
+    assert load_cent_joint_policy(cj_dir / "checkpoint.pt") is not None
+
+    # 3. Seq-Arrival 与 Joint-Clip 统一入口调度
+    seq_dir = tmp_path / "seq_arrival"
+    jnt_dir = tmp_path / "joint_clip"
+    seq_sum = run_train_method(cfg_path, "seq_arrival", seq_dir, workers=2, seed=7, device=dev)
+    jnt_sum = run_train_method(cfg_path, "joint_clip", jnt_dir, workers=2, seed=7, device=dev)
+    assert seq_sum["config"]["order_mode"] == "arrival"
+    assert jnt_sum["config"]["clip_mode"] == "joint"
+
+    # 4. 配对评估 + 顺位分箱等待遥测 + 计算延迟对照
+    methods = {
+        "btrdr_rand": {"kind": "btrdr_rand", "order_seed": 17},
+        "parallel_arb": {"kind": "checkpoint", "path": str(pa_dir / "checkpoint.pt")},
+        "cent_joint": {"kind": "checkpoint", "path": str(cj_dir / "checkpoint.pt")},
+        "seq_arrival": {"kind": "checkpoint", "path": str(seq_dir / "checkpoint.pt")},
+        "joint_clip": {"kind": "checkpoint", "path": str(jnt_dir / "checkpoint.pt")},
+    }
+    eval_rep = evaluate_methods_parallel(
+        raw_cfg,
+        methods,
+        [101, 102],
+        until_s=15.0,
+        order_seeds=[17],
+        num_workers=2,
+        compute_delay_mode="per_flow",
+        per_flow_delay_ms=20.0,
+    )
+    assert eval_rep["paired_arrivals_verified"] is True
+    for r in eval_rep["runs"]:
+        assert math.isfinite(r["cost_per_physical_second"])
+        assert math.isfinite(r["early_rank_wait_s"])
+        assert math.isfinite(r["mid_rank_wait_s"])
+        assert math.isfinite(r["late_rank_wait_s"])
+        if r["arrivals"] > 0:
+            assert r["compute_delay_total_s"] > 0.0
+        if r["method"] != "parallel_arb":
+            assert r["invalid"] == 0

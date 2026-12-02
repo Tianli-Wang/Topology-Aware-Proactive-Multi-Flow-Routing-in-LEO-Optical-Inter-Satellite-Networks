@@ -2,6 +2,9 @@
 # qx-server 大规模 Phase 3 仿真启动脚本（NUMA 绑定 + 单线程 BLAS/PyTorch 限流）
 # 用法示例：
 #   GPU_ID=4 NUMA_NODE=1 WORKERS=24 bash scripts/run_phase3_server.sh medium
+# 可选环境变量：
+#   RUN_COMPUTE_DELAY=1  启用 Main-Perf 计入计算延迟对照评估
+#   RUN_PROTO_ORDER=1    启用 Proto-Order（Seq-Arrival / Joint-Clip / Parallel-Arb / Cent-Joint）训练与评估
 
 set -euo pipefail
 
@@ -10,6 +13,8 @@ GPU_ID="${GPU_ID:-4}"
 NUMA_NODE="${NUMA_NODE:-1}"
 WORKERS="${WORKERS:-24}"
 SEEDS="${SEEDS:-7 17 42 73 101}"
+RUN_COMPUTE_DELAY="${RUN_COMPUTE_DELAY:-1}"
+RUN_PROTO_ORDER="${RUN_PROTO_ORDER:-1}"
 CONFIG="configs/v12_phase3_mega_${TIER}.json"
 OUT_ROOT="outputs/phase3_${TIER}_$(date +%Y%m%d_%H%M%S)"
 
@@ -33,7 +38,7 @@ ${RUN_PREFIX} python -m leo_routing.experiment.phase3 benchmark \
   --config "${CONFIG}" --workers "${WORKERS}" --device cuda \
   | tee "${OUT_ROOT}/benchmark.json"
 
-# 1) 多种子训练全部 RL 方法（Hetero-MAPPO, Attn-MAPPO, wo_port, GRouting, DGA-IES）
+# 1) Main-Perf 多种子训练与 600s 配对评估
 for SEED in ${SEEDS}; do
   for METHOD in hetero_mappo attn_mappo wo_port grouting dga_ies; do
     OUT_DIR="${OUT_ROOT}/train/${METHOD}/seed_${SEED}"
@@ -48,7 +53,6 @@ for SEED in ${SEEDS}; do
       --no-progress
   done
 
-  # 2) 使用该种子训练的检查点执行 600s 配对测试（BTRDR-Rand + 4 个 RL 模型）
   ${RUN_PREFIX} python -m leo_routing.experiment.phase3 eval \
     --config "${CONFIG}" \
     --output "${OUT_ROOT}/eval/train_seed_${SEED}" \
@@ -62,6 +66,54 @@ for SEED in ${SEEDS}; do
     --checkpoint "grouting=${OUT_ROOT}/train/grouting/seed_${SEED}/checkpoint.pt" \
     --checkpoint "dga_ies=${OUT_ROOT}/train/dga_ies/seed_${SEED}/checkpoint.pt" \
     --no-progress
+
+  # 2) 计入整轮计算延迟对照评估（按实测解码耗时推进物理事件）
+  if [ "${RUN_COMPUTE_DELAY}" = "1" ]; then
+    ${RUN_PREFIX} python -m leo_routing.experiment.phase3 eval \
+      --config "${CONFIG}" \
+      --output "${OUT_ROOT}/eval_compute_delay/train_seed_${SEED}" \
+      --workers "${WORKERS}" \
+      --until 600.0 \
+      --seeds 201 202 203 204 205 \
+      --order-seeds 17 29 43 \
+      --compute-delay-mode measured \
+      --checkpoint "hetero_mappo=${OUT_ROOT}/train/hetero_mappo/seed_${SEED}/checkpoint.pt" \
+      --checkpoint "attn_mappo=${OUT_ROOT}/train/attn_mappo/seed_${SEED}/checkpoint.pt" \
+      --checkpoint "grouting=${OUT_ROOT}/train/grouting/seed_${SEED}/checkpoint.pt" \
+      --checkpoint "dga_ies=${OUT_ROOT}/train/dga_ies/seed_${SEED}/checkpoint.pt" \
+      --no-progress
+  fi
+
+  # 3) Proto-Order 执行协议与顺位敏感性对照
+  if [ "${RUN_PROTO_ORDER}" = "1" ]; then
+    for PMETHOD in seq_arrival joint_clip parallel_arb cent_joint; do
+      POUT_DIR="${OUT_ROOT}/train_proto/${PMETHOD}/seed_${SEED}"
+      echo "--- Training Proto-Order ${PMETHOD} (seed=${SEED}) -> ${POUT_DIR} ---"
+      ${RUN_PREFIX} python -m leo_routing.experiment.phase3 train \
+        --config "${CONFIG}" \
+        --method "${PMETHOD}" \
+        --seed "${SEED}" \
+        --workers "${WORKERS}" \
+        --device cuda \
+        --output "${POUT_DIR}" \
+        --no-progress
+    done
+
+    ${RUN_PREFIX} python -m leo_routing.experiment.phase3 eval \
+      --config "${CONFIG}" \
+      --output "${OUT_ROOT}/eval_proto/train_seed_${SEED}" \
+      --workers "${WORKERS}" \
+      --until 600.0 \
+      --seeds 201 202 203 204 205 \
+      --order-seeds 17 29 43 \
+      --no-btrdr-rand \
+      --checkpoint "hetero_mappo=${OUT_ROOT}/train/hetero_mappo/seed_${SEED}/checkpoint.pt" \
+      --checkpoint "seq_arrival=${OUT_ROOT}/train_proto/seq_arrival/seed_${SEED}/checkpoint.pt" \
+      --checkpoint "joint_clip=${OUT_ROOT}/train_proto/joint_clip/seed_${SEED}/checkpoint.pt" \
+      --checkpoint "parallel_arb=${OUT_ROOT}/train_proto/parallel_arb/seed_${SEED}/checkpoint.pt" \
+      --checkpoint "cent_joint=${OUT_ROOT}/train_proto/cent_joint/seed_${SEED}/checkpoint.pt" \
+      --no-progress
+  fi
 done
 
 echo "=== Phase 3 (${TIER}) 全部完成：${OUT_ROOT} ==="

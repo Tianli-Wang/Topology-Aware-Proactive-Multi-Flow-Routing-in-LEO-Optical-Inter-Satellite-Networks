@@ -36,6 +36,12 @@ from leo_routing.learning.parallel import (
     update_mappo_from_rollouts,
     write_eval_outputs,
 )
+from leo_routing.learning.proto_order import (
+    CentJointTrainConfig,
+    ParallelArbTrainConfig,
+    train_cent_joint,
+    train_parallel_arb,
+)
 from leo_routing.learning.trainer import TrainConfig, split_actor_critic_params
 
 
@@ -72,6 +78,10 @@ def _build_mappo_config(
         params.update(arch="r3_hetero", ablate_share=True, ablate_port=False, use_lookahead=True)
     elif method == "wo_lookahead":
         params.update(arch="r3_hetero", ablate_share=False, ablate_port=False, use_lookahead=False)
+    elif method == "seq_arrival":
+        params.update(arch="r3_hetero", order_mode="arrival", clip_mode="per_flow", use_lookahead=True)
+    elif method == "joint_clip":
+        params.update(arch="r3_hetero", order_mode="random", clip_mode="joint", use_lookahead=True)
     else:
         raise ValueError(f"未知 MAPPO 分支方法：{method}")
     return TrainConfig(**params)
@@ -209,13 +219,63 @@ def run_train_method(
     raw = _load_raw_config(config_path)
     tr_raw = dict(raw.get("training", {}))
 
-    if method in ("hetero_mappo", "attn_mappo", "wo_port", "wo_share", "wo_lookahead"):
+    if method in (
+        "hetero_mappo",
+        "attn_mappo",
+        "wo_port",
+        "wo_share",
+        "wo_lookahead",
+        "seq_arrival",
+        "joint_clip",
+    ):
         cfg = _build_mappo_config(
             raw, method, seed=seed, updates=updates, rollout_steps=rollout_steps, device=device
         )
         return train_parallel_mappo(
             raw,
             cfg,
+            output_dir,
+            num_workers=workers,
+            phase_stride_s=phase_stride_s,
+            show_progress=show_progress,
+        )
+
+    if method == "parallel_arb":
+        p_cfg = ParallelArbTrainConfig(
+            rollout_steps=int(rollout_steps or tr_raw.get("rollout_steps", 16)),
+            updates=int(updates or tr_raw.get("updates", 20)),
+            epochs=int(tr_raw.get("epochs", 2)),
+            hidden_dim=int(tr_raw.get("hidden_dim", 64)),
+            learning_rate=float(tr_raw.get("learning_rate", 3e-4)),
+            discount_rate=float(tr_raw.get("discount_rate", 0.01)),
+            seed=int(seed),
+            use_lookahead=bool(tr_raw.get("use_lookahead", True)),
+            device=device,
+        )
+        return train_parallel_arb(
+            raw,
+            p_cfg,
+            output_dir,
+            num_workers=workers,
+            phase_stride_s=phase_stride_s,
+            show_progress=show_progress,
+        )
+
+    if method == "cent_joint":
+        c_cfg = CentJointTrainConfig(
+            rollout_steps=int(rollout_steps or tr_raw.get("rollout_steps", 16)),
+            updates=int(updates or tr_raw.get("updates", 20)),
+            epochs=int(tr_raw.get("epochs", 2)),
+            hidden_dim=int(tr_raw.get("hidden_dim", 64)),
+            learning_rate=float(tr_raw.get("learning_rate", 3e-4)),
+            discount_rate=float(tr_raw.get("discount_rate", 0.01)),
+            seed=int(seed),
+            use_lookahead=bool(tr_raw.get("use_lookahead", True)),
+            device=device,
+        )
+        return train_cent_joint(
+            raw,
+            c_cfg,
             output_dir,
             num_workers=workers,
             phase_stride_s=phase_stride_s,
@@ -352,6 +412,117 @@ def run_local_smoke(
     return report
 
 
+def run_proto_smoke(
+    config_path: Path,
+    output_dir: Path,
+    *,
+    workers: int = 4,
+    device: str = "cuda",
+    updates: int = 3,
+    rollout_steps: int = 6,
+    eval_until_s: float = 30.0,
+    max_eval_steps: int = 120,
+    eval_seeds: list[int] | None = None,
+    show_progress: bool = False,
+) -> dict:
+    """在 1,584 星场景验证 Proto-Order 五组协议对照及 Main-Perf 计算时延对照。"""
+    output_dir = Path(output_dir)
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise FileExistsError(f"proto-smoke 输出目录非空，请指定新目录：{output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    raw = _load_raw_config(config_path)
+
+    proto_methods = ("hetero_mappo", "seq_arrival", "joint_clip", "parallel_arb", "cent_joint")
+    train_summaries = {}
+    eval_specs: dict[str, dict] = {}
+    for m in proto_methods:
+        m_dir = output_dir / "checkpoints" / m
+        train_summaries[m] = run_train_method(
+            config_path,
+            m,
+            m_dir,
+            workers=workers,
+            seed=7,
+            updates=updates,
+            rollout_steps=rollout_steps,
+            device=device,
+            phase_stride_s=30.0,
+            show_progress=show_progress,
+        )
+        eval_specs[m] = {"kind": "checkpoint", "path": str((m_dir / "checkpoint.pt").resolve())}
+
+    seeds = eval_seeds or [101, 102]
+    proto_eval = evaluate_methods_parallel(
+        raw,
+        eval_specs,
+        seeds,
+        until_s=eval_until_s,
+        max_steps=max_eval_steps,
+        order_seeds=[17],
+        num_workers=workers,
+        compute_delay_mode="none",
+        show_progress=show_progress,
+    )
+    write_eval_outputs(proto_eval, output_dir / "proto_eval")
+
+    # 额外验证 Main-Perf 计入整轮计算延迟对照（per_flow 延迟模型 + measured 实测模型）
+    delay_eval = evaluate_methods_parallel(
+        raw,
+        {
+            "btrdr_rand": {"kind": "btrdr_rand", "order_seed": 17, "use_lookahead": True},
+            "hetero_mappo": eval_specs["hetero_mappo"],
+        },
+        seeds,
+        until_s=eval_until_s,
+        max_steps=max_eval_steps,
+        order_seeds=[17],
+        num_workers=workers,
+        compute_delay_mode="per_flow",
+        per_flow_delay_ms=15.0,
+        show_progress=show_progress,
+    )
+    write_eval_outputs(delay_eval, output_dir / "compute_delay_eval")
+
+    ordered_invalid = sum(
+        r["invalid"]
+        for r in proto_eval["runs"]
+        if r["method"] in ("hetero_mappo", "seq_arrival", "joint_clip", "cent_joint")
+    )
+    delay_total_s = sum(r["compute_delay_total_s"] for r in delay_eval["runs"])
+    passed = (
+        proto_eval["paired_arrivals_verified"]
+        and delay_eval["paired_arrivals_verified"]
+        and ordered_invalid == 0
+        and delay_eval["total_invalid"] == 0
+        and delay_total_s > 0.0
+    )
+    report = {
+        "status": "passed" if passed else "failed",
+        "config": str(config_path),
+        "workers": workers,
+        "device": device,
+        "ordered_proto_invalid": ordered_invalid,
+        "compute_delay_eval_invalid": delay_eval["total_invalid"],
+        "compute_delay_total_s_across_runs": delay_total_s,
+        "proto_summary": proto_eval["summary"],
+        "compute_delay_summary": delay_eval["summary"],
+        "train_summaries": {
+            k: {
+                "algorithm": v["algorithm"],
+                "resolved_device": v["resolved_device"],
+                "total_wall_seconds": v["total_wall_seconds"],
+                "last_update": v["last_update"],
+            }
+            for k, v in train_summaries.items()
+        },
+    }
+    (output_dir / "proto_smoke_report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    return report
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="论文 v12 Phase 3 巨型星座主表实验与基准测试")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -373,6 +544,10 @@ def main(argv: list[str] | None = None) -> None:
             "wo_port",
             "wo_share",
             "wo_lookahead",
+            "seq_arrival",
+            "joint_clip",
+            "parallel_arb",
+            "cent_joint",
             "dga_ies",
             "grouting",
         ),
@@ -392,12 +567,17 @@ def main(argv: list[str] | None = None) -> None:
     p_eval.add_argument("--output", type=Path, required=True)
     p_eval.add_argument("--checkpoint", action="append", default=[], help="格式 NAME=PATH")
     p_eval.add_argument("--include-btrdr-rand", action="store_true", default=True)
+    p_eval.add_argument("--no-btrdr-rand", action="store_true")
     p_eval.add_argument("--seeds", type=int, nargs="+", default=[101, 102, 103, 104, 105])
     p_eval.add_argument("--order-seeds", type=int, nargs="+", default=[17])
     p_eval.add_argument("--until", type=float, default=600.0)
     p_eval.add_argument("--steps", type=int, default=120)
     p_eval.add_argument("--max-steps", type=int, default=None)
     p_eval.add_argument("--use-steps", action="store_true")
+    p_eval.add_argument("--compute-delay-mode", choices=("none", "measured", "per_flow"), default="none")
+    p_eval.add_argument("--compute-delay-scale", type=float, default=1.0)
+    p_eval.add_argument("--per-flow-delay-ms", type=float, default=15.0)
+    p_eval.add_argument("--base-delay-ms", type=float, default=5.0)
     p_eval.add_argument("--workers", type=int, default=4)
     p_eval.add_argument("--no-progress", action="store_true")
 
@@ -415,6 +595,21 @@ def main(argv: list[str] | None = None) -> None:
     p_smoke.add_argument("--eval-until", type=float, default=30.0)
     p_smoke.add_argument("--max-eval-steps", type=int, default=120)
     p_smoke.add_argument("--no-progress", action="store_true")
+
+    p_proto = sub.add_parser("proto-smoke", help="验证 Proto-Order 执行协议对照与计算时延对照")
+    p_proto.add_argument("--config", type=Path, default=Path("configs/v12_phase3_local_smoke.json"))
+    p_proto.add_argument(
+        "--output",
+        type=Path,
+        default=Path("outputs") / f"phase3_proto_smoke_{datetime.now():%Y%m%d_%H%M%S}",
+    )
+    p_proto.add_argument("--workers", type=int, default=4)
+    p_proto.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cuda")
+    p_proto.add_argument("--updates", type=int, default=3)
+    p_proto.add_argument("--rollout-steps", type=int, default=6)
+    p_proto.add_argument("--eval-until", type=float, default=30.0)
+    p_proto.add_argument("--max-eval-steps", type=int, default=120)
+    p_proto.add_argument("--no-progress", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "benchmark":
@@ -443,7 +638,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "eval":
         raw = _load_raw_config(args.config)
         methods: dict[str, dict] = {}
-        if args.include_btrdr_rand:
+        if args.include_btrdr_rand and not args.no_btrdr_rand:
             methods["btrdr_rand"] = {"kind": "btrdr_rand", "order_seed": 17, "use_lookahead": True}
         for spec in args.checkpoint:
             if "=" not in spec:
@@ -459,6 +654,10 @@ def main(argv: list[str] | None = None) -> None:
             max_steps=args.max_steps,
             order_seeds=args.order_seeds,
             num_workers=args.workers,
+            compute_delay_mode=args.compute_delay_mode,
+            compute_delay_scale=args.compute_delay_scale,
+            per_flow_delay_ms=args.per_flow_delay_ms,
+            base_delay_ms=args.base_delay_ms,
             show_progress=not args.no_progress,
         )
         write_eval_outputs(rep, args.output)
@@ -476,6 +675,19 @@ def main(argv: list[str] | None = None) -> None:
         )
     elif args.command == "smoke":
         rep = run_local_smoke(
+            args.config,
+            args.output,
+            workers=args.workers,
+            device=args.device,
+            updates=args.updates,
+            rollout_steps=args.rollout_steps,
+            eval_until_s=args.eval_until,
+            max_eval_steps=args.max_eval_steps,
+            show_progress=not args.no_progress,
+        )
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    elif args.command == "proto-smoke":
+        rep = run_proto_smoke(
             args.config,
             args.output,
             workers=args.workers,
