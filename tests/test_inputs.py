@@ -4,10 +4,11 @@ import math
 
 import pytest
 
+from leo_routing.core.candidates import btrdr_candidate_snapshot
 from leo_routing.core.config import CostWeights, EnvConfig
+from leo_routing.core.environment import RoutingEnv
 from leo_routing.scenario.geometry import Contact, ContactPlan
 from leo_routing.core.models import Edge, Flow
-from leo_routing.core.routing import candidate_paths
 from leo_routing.scenario.traffic import PoissonTraffic, ScriptedTraffic
 
 
@@ -42,16 +43,20 @@ def test_route_excludes_two_hops_reusing_one_terminal() -> None:
     conflicting = Edge(1, 0, 2, 0)
     legal = Edge(1, 1, 2, 1)
     geometry = ContactPlan((0, 1, 2), tuple(Contact(e) for e in (first, conflicting, legal)))
-    paths = candidate_paths(0, 2, geometry, 0, max_paths=4, max_hops=3)
-    assert paths == [(first, legal)]
-    assert candidate_paths(0, 2, geometry, 0, max_hops=1) == []
+    env = RoutingEnv(EnvConfig(pat_duration=0.0), geometry, ScriptedTraffic())
+    env.add_flow(Flow(0, 0, 2, 0.0, 10.0, 10.0, 1.0))
+    snapshot = env.observe()
+    assert btrdr_candidate_snapshot(snapshot, max_paths=4).candidates[0] == [(first, legal)]
+    assert btrdr_candidate_snapshot(snapshot, max_paths=4, max_hops=1).candidates[0] == []
 
 
 def test_parallel_terminal_pairs_remain_distinct_candidates() -> None:
     """同一卫星对的不同终端实现应占据不同动作索引。"""
     edges = (Edge(0, 0, 1, 0), Edge(0, 1, 1, 1))
     geometry = ContactPlan((0, 1), tuple(Contact(e) for e in edges))
-    assert candidate_paths(0, 1, geometry, 0) == [(edges[0],), (edges[1],)]
+    env = RoutingEnv(EnvConfig(pat_duration=0.0), geometry, ScriptedTraffic())
+    env.add_flow(Flow(0, 0, 1, 0.0, 10.0, 10.0, 1.0))
+    assert btrdr_candidate_snapshot(env.observe()).candidates[0] == [(edges[0],), (edges[1],)]
 
 
 def test_poisson_sequence_is_seeded_and_independent_of_rollout_slicing() -> None:

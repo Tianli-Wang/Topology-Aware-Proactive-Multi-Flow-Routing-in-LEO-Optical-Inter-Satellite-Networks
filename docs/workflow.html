@@ -680,8 +680,8 @@ const MODULES = {
   },
   configs: {
     name: 'configs/v12_*.json', sub: 'v12 实验配置预设', path: 'configs/v12_rl_small.json', layer: 'entry',
-    desc: '集中管理 72 星 FOU+J2 训练配置（v12_rl_small.json）、Gate 2 两流验收配置（v12_gate2_two_flow.json）与基线配置（baselines.json）。',
-    funcs: ['v12_rl_small.json', 'v12_gate2_two_flow.json', 'baselines.json'], subdocs: []
+    desc: '集中管理 72 星 FOU+J2 配置（v12_rl_small.json）、Gate 2 两流验收配置（v12_gate2_two_flow.json）与 1,584 星 Phase 3 三档配置。',
+    funcs: ['v12_rl_small.json', 'v12_gate2_two_flow.json', 'v12_phase3_mega_medium.json'], subdocs: []
   },
 
   scenario: {
@@ -765,9 +765,9 @@ const MODULES = {
   },
 
   baselines: {
-    name: 'baseline/baselines.py', sub: '六种非学习参照策略', path: 'src/leo_routing/baseline/baselines.py', layer: 'baseline',
-    desc: '注册并实现 shortest、persistent_shortest、delay_bounded、pat_aware、geometry_aware、centralized_greedy 与 hybrid_pool。',
-    funcs: ['make_policy()', 'BASELINE_NAMES'],
+    name: 'baseline/btrdr_rand.py', sub: 'v12 领域工程参考基线', path: 'src/leo_routing/baseline/btrdr_rand.py', layer: 'baseline',
+    desc: '注册并实现与 RL 共享同池同顺位与物理掩码的工程参考策略 BTRDR-Rand（make_policy / BASELINE_NAMES）。',
+    funcs: ['BTRDRRandPolicy', 'make_policy()', 'BASELINE_NAMES'],
     subdocs: [['BTRDR 混合搜索', 'BTRDR-AStar.md']]
   },
   experiments: {
@@ -992,38 +992,38 @@ const WORKFLOWS = {
   },
 
   simulate: {
-    cmd: 'python -m leo_routing compare --config configs/baselines.json --steps 20 --seeds 7 11 --output outputs/baseline_compare',
+    cmd: 'python -m leo_routing compare --config configs/v12_rl_small.json --policies btrdr_rand --steps 20 --seeds 7 11 --output outputs/baseline_compare',
     stages: [
       {
-        num: '阶段 1', name: '加载基线配置与策略注册表', loop: false,
-        desc: '不导入 PyTorch，纯 Python 标准库极速启动单策略仿真或多种子批量对比',
+        num: '阶段 1', name: '加载配置与 BTRDR-Rand 参考策略', loop: false,
+        desc: '不导入 PyTorch，极速启动单一领域参考策略仿真或多种子配对验证',
         steps: [
           { mod: 'cli', title: '解析 simulate / compare 命令', pill: '无 PyTorch 依赖',
-            contract: 'configs/baselines.json → 策略列表 + 配对随机种子',
+            contract: 'configs/v12_rl_small.json → BTRDR-Rand 策略 + 配对随机种子',
             formulas: ['第 VI-B 节'], funcs: ['cli.main()', '_read_config()'],
-            detail: '纯基线模式跳过 PyTorch 导入，秒级校验六种主基线参数与配对种子。' },
+            detail: '纯基线模式跳过 PyTorch 导入，校验 BTRDRRandPolicy 参数与配对种子。' },
           { mod: 'experiments', title: '启动配对比较调度', pill: '策略 × 种子矩阵',
             contract: 'run_comparison() 为每对 (policy, seed) 创建独立 RoutingEnv',
             formulas: ['第 VI-A 节'], funcs: ['run_comparison()'],
-            detail: '确保同一随机种子下的所有对比策略面对完全一致的外生星座几何与业务到达轨迹。' }
+            detail: '确保同一随机种子下的实验面对完全一致的外生星座几何与业务到达轨迹。' }
         ]
       },
       {
-        num: '阶段 2', name: '基线求路与环境仲裁循环', loop: true, loopText: '↻ 仿真步循环 (每策略 × 每种子)',
-        desc: '各基线基于各自可见范围提出动作请求，由统一物理环境仲裁执行并计费',
+        num: '阶段 2', name: 'BTRDR 求路与环境仲裁循环', loop: true, loopText: '↻ 仿真步循环 (每策略 × 每种子)',
+        desc: '基于统一 BTRDR Top-8 候选池与同随机顺位掩码生成动作，由环境仲裁执行并计费',
         steps: [
-          { mod: 'baselines', title: '基线策略生成联合提案', pill: 'B1/B4/B7/B10 等',
-            contract: 'Snapshot → shortest / geometry_aware / centralized_greedy 提案',
-            formulas: ['第 VI-B 节'], funcs: ['make_policy()', 'select()'],
-            detail: 'shortest 走瞬时最短传播；geometry_aware 利用 PAT 与寿命安全余量主动 MBB；centralized_greedy 按顺位虚拟预留资源。' },
-          { mod: 'candidates', title: '共享混合 max–sum 搜索内核', pill: 'BTRDR / 混合代价',
-            contract: '可见图边代价 → _ranked_routes() 返回最优物理路径',
+          { mod: 'baselines', title: 'BTRDR-Rand 顺位生成联合提案', pill: '工程参考基线',
+            contract: 'Snapshot → BTRDRRandPolicy.decide() 按随机顺位与掩码选路',
+            formulas: ['第 VI-B 节'], funcs: ['make_policy()', 'decide()'],
+            detail: '与 Hetero-MAPPO 等 RL 策略共享相同的 BTRDR 候选池、随机顺位与 env.preview_action() 物理掩码。' },
+          { mod: 'candidates', title: '统一 BTRDR 混合 max–sum 内核', pill: 'Top-8 候选池',
+            contract: '可见图边代价 → _ranked_routes() 返回前 8 条绑定物理路径',
             formulas: ['式(11)'], funcs: ['_ranked_routes()', 'btrdr_candidate_snapshot()'],
-            detail: 'PAT 感知类基线与 B7 同池基线均通过同一混合 max–sum 搜索引擎求路，保证跨策略公平对比。' },
+            detail: '工程参考基线与全部 RL 方法共用的单一候选生成器，保证跨策略公平对比。' },
           { mod: 'env', title: '环境物理仲裁与到达指纹记录', pill: '指纹一致性校验',
-            contract: 'env.step(actions) → 推进物理事件并记录到达任务摘要',
+            contract: 'env.step(actions, order=order) → 推进物理事件并记录到达任务摘要',
             formulas: ['式(15)', '式(19)'], funcs: ['RoutingEnv.step()', '_remember_arrivals()'],
-            detail: '相同种子下任意两种策略观测到的外生到达指纹必须 100% 吻合，否则 comparison.json 直接标红报错。' }
+            detail: '相同种子下任意策略观测到的外生到达指纹必须 100% 吻合，否则 comparison.json 直接标红报错。' }
         ]
       },
       {

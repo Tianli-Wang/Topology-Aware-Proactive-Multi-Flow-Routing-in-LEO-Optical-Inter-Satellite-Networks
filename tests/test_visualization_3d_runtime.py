@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from leo_routing.baseline.baselines import make_policy
+from leo_routing.baseline.btrdr_rand import make_policy
 from leo_routing.cli import _make_environment
 
 
@@ -24,11 +24,11 @@ def test_full_3d_page_runtime_and_interactions():
     if node is None:
         pytest.skip('三维运行时测试需要 Node.js')
     env = _make_environment(7, {'environment': {'generate_candidates': False}})
-    policy = make_policy('shortest')
+    policy = make_policy('btrdr_rand')
     snapshot = env.observe()
     frames = []
     for _ in range(20):
-        result = env.step(policy.select(snapshot))
+        result = policy.step(env, snapshot)
         snapshot = result.snapshot
         frames.append({
             'step': env.step_index,

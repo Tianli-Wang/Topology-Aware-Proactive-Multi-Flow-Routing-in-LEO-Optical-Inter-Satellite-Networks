@@ -12,18 +12,18 @@
   python -m leo_routing train --config configs/v12_rl_small.json --updates 4 --rollout-steps 16 --seed 7 --output outputs/v12_rl_train
   python -m leo_routing evaluate --checkpoint outputs/v12_rl_train/checkpoint.pt --steps 20 --seed 7 --output outputs/v12_rl_eval
   ```
+- **1,584 星 Phase 3 大规模对比与协议消融**（`Hetero-MAPPO`、`Attn-MAPPO`、`DGA-IES`、`GRouting`、`BTRDR-Rand` 及 `Proto-Order`）：
+  ```powershell
+  python -m leo_routing.experiment.phase3 smoke --config configs/v12_phase3_local_smoke.json --workers 4 --device cuda --output outputs/phase3_smoke
+  ```
 
-非学习基线六种方案的文献依据、适配范围、公式与参数见 [docs/baselines.md](docs/baselines.md)，统一实验配置为 `configs/baselines.json`。现有学习原型已升级支持 `--arch {r3_hetero,r2_attention,legacy_homo}`、`--clip-mode {per_flow,joint}`、`--ablate-share`、`--ablate-port` 与 `--no-lookahead`。
-
-已新增 `hybrid_pool`：传播/PAT/有效寿命三类动态候选、节点与端口两级去重、虚拟资源预留及按需补路，使用固定PAT代理分数选择。设计与诊断见 [docs/candidate_pool.md](docs/candidate_pool.md)，配置为 `configs/hybrid_pool.json`。
-
-系统全景架构与数据流程图谱见 [docs/流程图谱.md](docs/流程图谱.md)（静态 Mermaid 多视角图谱 + 公式映射）与 [docs/workflow.html](docs/workflow.html)（直接用浏览器打开，支持切换 R3 训练、Gate 2 验收、加载评估、基线对比四种模式逐步播放，并可直达源码与 `docs/subdocs/` 知识笔记）。
+系统全景架构与数据流程图谱见 [docs/流程图谱.md](docs/流程图谱.md)（静态 Mermaid 多视角图谱 + 公式映射）与 [docs/workflow.html](docs/workflow.html)（直接用浏览器打开，支持切换模式逐步播放，并可直达源码与 `docs/subdocs/` 知识笔记）。
 
 二维/三维展示工具作为 Git 子模块位于 `external/Satellate-2D-visualization`。直接打开其中的 `leoRoutingWebUI.html`（二维）或 `leoRouting3DWebUI.html`（三维地球），可在页面载入本项目实验日志；支持方法切换、时间回放与路径叠加。可通过子仓库的 `export_leo_routes.py --run 实验目录 --view 3d` 导出带数据的离线页面，使用说明见 [docs/visualization.md](docs/visualization.md)。克隆时可运行 `git submodule update --init --recursive` 下载子模块。
 
 ## 快速运行
 
-需要 Python 3.10 或更新版本。基础仿真仅用 Python 标准库；训练额外需要 PyTorch，测试需要 pytest。在项目根目录运行：
+需要 Python 3.10 或更新版本。基础仿真仅用 Python 标准库 + NumPy；训练额外需要 PyTorch，测试需要 pytest。在项目根目录运行：
 
 ```powershell
 # 可按需先建立虚拟环境，再安装基础包。
@@ -31,27 +31,19 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e .
 
-# 跑72星、十对城市的端到端传播最短路基线；20步对应100秒。
-python -m leo_routing simulate --config configs/baselines.json --steps 20 --seed 7 --output outputs/baseline
+# 跑 72 星、十对城市的统一领域工程参考基线 BTRDR-Rand；20 步对应 100 秒。
+python -m leo_routing simulate --config configs/v12_rl_small.json --policy btrdr_rand --steps 20 --seed 7 --output outputs/btrdr_rand
 
-# 预测几何启发式：考虑PAT、几何寿命和剩余数据，尝试主动切换。
-python -m leo_routing simulate --config configs/baselines.json --policy geometry_aware --steps 20 --seed 7 --output outputs/geometry_aware
-
-# 六种基线在两个配对种子上各运行100秒，汇总CSV和逐运行日志。
-python -m leo_routing compare --config configs/baselines.json --steps 20 --seeds 7 11 --output outputs/baseline_compare
-
-# 动态候选池与完整图集中贪心对照；额外保存逐流候选诊断。
-python -m leo_routing compare --config configs/hybrid_pool.json --policies centralized_greedy hybrid_pool --steps 20 --seeds 7 11 --output outputs/hybrid_pool_compare
+# 批量配对比较 BTRDR-Rand（保存 runs.csv、aggregate.csv 与逐运行日志）。
+python -m leo_routing compare --config configs/v12_rl_small.json --policies btrdr_rand --steps 20 --seeds 7 11 --output outputs/baseline_compare
 
 # 安装训练和测试依赖；本地已有依赖时不必重复安装。
 python -m pip install -e ".[train,dev]"
 python -m pytest -q
 
-# 已保留的最小训练入口（当前基线阶段无需执行）。
-python -m leo_routing train --config configs/small_constellation.json --updates 2 --rollout-steps 16 --seed 7 --output outputs/train
-
-# 将保存的模型用于独立环境评估。
-python -m leo_routing evaluate --checkpoint outputs/train/checkpoint.pt --steps 200 --seed 7 --output outputs/evaluate
+# 运行 72 星 Hetero-MAPPO 训练与独立评估。
+python -m leo_routing train --config configs/v12_rl_small.json --updates 4 --rollout-steps 16 --seed 7 --output outputs/v12_rl_train
+python -m leo_routing evaluate --checkpoint outputs/v12_rl_train/checkpoint.pt --steps 200 --seed 7 --output outputs/v12_rl_eval
 
 # 查看命令及可用参数。
 python -m leo_routing --help
@@ -63,26 +55,17 @@ python -m leo_routing evaluate --help
 
 如果当前环境已具备依赖，也可不安装本地包，在 PowerShell 中先设置 `$env:PYTHONPATH = 'src'`，再使用上述 `python -m leo_routing ...` 命令。pytest 已配置 `src` 搜索路径。
 
-当前场景为72星与十对城市，配置保存在 `configs/small_constellation.json`。使用相同随机种子可以重现实验输入；不同策略的对比应使用独立但同种子的环境。
+72 星对照与小规模验证配置保存在 `configs/v12_rl_small.json`（使用相同的 `WalkerMegaGeometry` 稀疏定向四端口候选池）；1,584 星 Phase 3 轻/中/重三档负载配置保存在 `configs/v12_phase3_mega_light.json`、`configs/v12_phase3_mega_medium.json` 与 `configs/v12_phase3_mega_heavy.json`。使用相同随机种子可以重现实验输入；不同策略的对比应使用独立但同种子的环境。
 
-### v9 环境验收
+### 统一 BTRDR 候选池与物理环境口径
 
-运行 `python -m pytest -q tests/test_environment_v9.py`，可复核并行建链、异向转向、共享槽位、同刻事件和 PAT 失败。环境配置设 `event_driven: true` 时，`delta_t` 表示全局心跳周期，`channel_slots` 缺省为每条边 4 槽。可用 `relay_processing_s: 0.005` 加入逐跳中继处理时延。按 v9 主实验计费时，将 `weights` 中的 `switch`、`pat_start`、`invalid`、`rejection` 置零，并设置 `allow_rejection: false`。
+全项目统一采用 `core/candidates.py` 中的混合 max–sum BTRDR Top-8 候选路径生成器（`EnvConfig.generate_candidates` 默认为 `False`，由策略层按需调用 `btrdr_candidate_snapshot()`），并支持 `--arch {r3_hetero,r2_attention}`、`--clip-mode {per_flow,joint}`、`--ablate-share`、`--ablate-port` 与 `--no-lookahead` 消融开关。
+
+运行 `python -m pytest -q tests/test_environment_v9.py`，可复核并行建链、异向转向、共享槽位、同刻事件和 PAT 失败。环境配置设 `event_driven: true` 时，`delta_t` 表示全局心跳周期，`channel_slots` 缺省为每条边 4 槽。可用 `relay_processing_s: 0.005` 加入逐跳中继处理时延。按 v12 主实验计费时，将 `weights` 中的 `switch`、`pat_start`、`invalid`、`rejection` 置零，并设置 `allow_rejection: false`。
 
 事件模式的 `step` 返回实际持时 `duration_s` 和边界原因 `decision_triggers`。按共同物理时域比较时，从 Python 调用 `step(actions, until=观测终点)`，达到终点后结束，并比较 `summary()["cost_per_physical_second"]`。命令行的 `--steps` 仍表示决策次数，事件模式下相同步数可能对应不同物理时长。
 
-`shortest` 基线现在按完整当前几何图求总距离最短路，等价于传播时延最短；不受 Actor 的前 J 条候选截断。正在建立的目标持续保留，已服务流每步重算，等长时保持旧路。求解检查路径内部终端可行性，跨流占用仍由环境仲裁。此前的“保持路径、否则最少跳”策略保留为 `--policy keep_shortest_hops`。`proactive` 是简单几何寿命启发式。上述策略均不读取未来实际业务到达。
-
-| 主基线命令名 | 决策依据 | 对照目的 |
-| --- | --- | --- |
-| `shortest` | 当前传播最短路 | 瞬时传播时延 |
-| `persistent_shortest` | 有效服务路保持，失效后重新最短 | 路径稳定性 |
-| `delay_bounded` | 旧路不超过最短路1.2倍则保持 | 稳定性与传播绕行折中 |
-| `pat_aware` | 传播＋并行PAT瓶颈＋新边启动 | 当前建链与复用 |
-| `geometry_aware` | PAT感知＋寿命安全门槛＋提前切换 | 未来几何与剩余数据 |
-| `centralized_greedy` | 按ID逐流预留终端并复用共享边 | 简单集中多流协调 |
-
-前两种是ILSR/ILPR思路的本文模型适配，第三种是DBR-style相对门槛适配；后三种为本项目自定义可解释启发式，不声称严格复现ISASR或STARM。六种均不主动拒绝业务，无路时等待；参考配置也显式关闭拒绝动作。参数在 `baselines` 映射下配置，运行目录保存实际参数。所有主基线在完整当前可见图上求路，`generate_candidates=false` 仅省略Actor预建候选；旧演示策略依赖候选，需将其设为true。
+领域工程参考基线 `btrdr_rand` 与全部 RL 方法共享完全相同的 BTRDR Top-8 候选路径池与随机顺位 $\sigma_n$ 物理掩码核验流程；其余 Main-Perf 与 Proto-Order 对照算法由 `leo_routing.experiment.phase3` 统一调度。
 
 ## 小星座与上一篇论文的十对源宿
 
@@ -115,20 +98,16 @@ python -m leo_routing build-constellation --output outputs/constellation_small
 | `src/leo_routing/core/models.py` | 终端对物理边、链路三态、任务、原始动作与独立状态快照 |
 | `src/leo_routing/core/config.py` | 决策间隔、PAT 模式（deterministic/fou）、切换协议、候选规模和成本权重 |
 | `src/leo_routing/core/pat.py` | 式(6)各向同性 FOU–PAT 统计模型、冻结描述符与因果条件后验估计 |
-| `src/leo_routing/core/candidates.py` | core 层统一 BTRDR Top-8 候选路径生成与路径窗口就绪特征（式(13)–(14)） |
+| `src/leo_routing/core/candidates.py` | core 层统一 BTRDR 混合 max–sum 搜索、Top-8 候选路径生成与路径窗口就绪特征（式(11)–(14)） |
 | `src/leo_routing/scenario/geometry.py` | 可替换的几何接口与确定性接触计划 |
 | `src/leo_routing/scenario/constellation.py` | 解析 Walker 轨道（可选 $J_2$ 摄动与大气层安全余量）、WGS84 地面站定义与几何导出 |
 | `src/leo_routing/scenario/mega_constellation.py` | 统一的稀疏定向四端口 Walker 几何（`WalkerMegaGeometry`）：GSL 仰角/距离、视线角速度 $\omega_e$ 与向量化帧表缓存 |
 | `src/leo_routing/scenario/two_flow.py` | 论文第 I-B 节与 E0/E5a 两流异向争用/同边共享 Gate 2 验收场景 |
 | `src/leo_routing/scenario/traffic.py` | Poisson 到达与可复现的脚本业务输入 |
-| `src/leo_routing/core/routing.py` | 候选路径生成及显式终端绑定 |
-| `src/leo_routing/core/shortest_path.py` | 完整可见物理图上的传播最短路及距离候选 |
-| `src/leo_routing/baseline/baseline_search.py` | 完整图PAT混合max–sum路径搜索与路径分数 |
-| `src/leo_routing/baseline/candidate_pool.py` | 三类动态候选、路线/端口去重与多样性补充 |
-| `src/leo_routing/baseline/hybrid_policy.py` | 池上联合选择、虚拟资源预留和按需补路 |
 | `src/leo_routing/core/environment.py` | 原子仲裁、物理事件推进、数据交付、利用率积分、七项成本与统计 |
-| `src/leo_routing/baseline/baselines.py` | 可解释的启发式参照策略 |
+| `src/leo_routing/baseline/btrdr_rand.py` | 论文 v12 工程参考策略 `BTRDR-Rand` 与统一策略注册表 |
 | `src/leo_routing/experiment/experiments.py` | 配对种子批量对照、到达指纹校验、成本分解及CSV聚合 |
+| `src/leo_routing/experiment/phase3.py` | 1,584 星 Phase 3 大规模对比（`Main-Perf` 五方基线、计算延迟与 `Proto-Order` 协议对照） |
 | `src/leo_routing/scenario/scenario.py` | 组装星座、地面节点和业务参数 |
 | `src/leo_routing/learning/` | 四层异构图构建、R3 双通路 / R2 注意力模型、连续时间 GAE 与 MAPPO 训练器 |
 | `src/leo_routing/cli.py` | 仿真、训练和结果保存入口 |

@@ -4,7 +4,8 @@ import math
 
 import pytest
 
-from leo_routing.baseline.baselines import ShortestPathPolicy
+from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
+from leo_routing.core.candidates import btrdr_candidate_snapshot
 from leo_routing.core.config import CostWeights, EnvConfig
 from leo_routing.core.environment import RoutingEnv
 from leo_routing.scenario.geometry import Contact, ContactPlan
@@ -12,7 +13,6 @@ from leo_routing.scenario.constellation import ConstellationConfig, GroundStatio
 from leo_routing.core.models import Action, Edge, Flow, LinkStatus
 from leo_routing.scenario.mega_constellation import WalkerMegaGeometry
 from leo_routing.scenario.scenario import make_small_constellation
-from leo_routing.core.shortest_path import shortest_distance_path
 from leo_routing.scenario.traffic import ScriptedTraffic
 
 
@@ -83,7 +83,7 @@ def test_other_city_cannot_be_used_as_transit_node_even_when_shorter():
     altered.add_flow(Flow(0, 2, 3, 0, 10, 10, 1))
     snapshot = altered.observe()
     snapshot.distance_m[path[1]] = 1e8
-    assert shortest_distance_path(snapshot, 2, 3) == path
+    assert btrdr_candidate_snapshot(snapshot).candidates[0] == [path]
     invalid = (path[0], extra[0], extra[1], path[2])
     assert altered.step({0: Action.route(invalid)}).events['invalid'] == 1
 
@@ -133,10 +133,11 @@ def test_default_scene_can_deliver_city_flow_and_snapshot_is_compact():
     env.add_flow(Flow(0, source, destination, 0, 1e6, 1e6, 1e6))
     snapshot = env.observe()
     assert len(snapshot.links) < len(env.links)
-    path = ShortestPathPolicy().select(snapshot)[0].path
+    order, actions = BTRDRRandPolicy().decide(env, snapshot)
+    path = actions[0].path
     assert path and path[0].j == source and path[-1].j == destination
     assert all(n not in snapshot.ground_nodes for e in path[1:-1] for n in (e.i, e.j))
-    result = env.step({0: Action.route(path)})
+    result = env.step(actions, order=order)
     assert result.events['completions'] == 1
     assert env.summary()['delivered_bits'] == 1e6
     assert result.snapshot.ground_nodes == geometry.ground_nodes

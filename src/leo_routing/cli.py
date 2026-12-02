@@ -1,6 +1,6 @@
 """实验命令行：统一随机种子、配置快照和可追溯输出。
 
-示例：python -m leo_routing simulate --steps 200 --policy shortest
+示例：python -m leo_routing simulate --steps 200 --policy btrdr_rand
 学习依赖采用延迟导入，因此仅运行基线无需安装 PyTorch。
 """
 
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, fields, is_dataclass
 from datetime import datetime
 import json
 from pathlib import Path
@@ -20,7 +20,7 @@ from leo_routing.core.progress import make_progress
 from leo_routing.scenario.mega_constellation import make_mega_constellation
 from leo_routing.scenario.scenario import make_small_constellation
 from leo_routing.scenario.two_flow import make_two_flow_contention_scenario
-from leo_routing.baseline.baselines import BASELINE_NAMES, POLICY_REGISTRY, make_policy
+from leo_routing.baseline.btrdr_rand import BASELINE_NAMES, POLICY_REGISTRY, make_policy
 
 
 def _positive_int(value: str) -> int:
@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> None:
     build = commands.add_parser("build-constellation", help="导出小星座的轨道位置与几何可见边")
     build.add_argument("--config", type=Path, default=Path("configs/constellation_small.json"))
     build.add_argument("--output", type=Path, default=None)
-    for name, help_text in (("simulate", "运行非学习基线"), ('compare', '按相同种子批量比较六种基线'),
+    for name, help_text in (("simulate", "运行领域参考基线 BTRDR-Rand"), ('compare', '按相同种子批量比较非学习策略'),
                             ("train", "运行连续物理时间异构图 GNN–MAPPO 训练"),
                             ("evaluate", "加载训练权重并在独立场景上评估")):
         command = commands.add_parser(name, help=help_text)
@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None) -> None:
         if name in ("simulate", "evaluate", 'compare'):
             command.add_argument("--steps", type=_positive_int, default=20 if name == 'compare' else 200)
             if name == "simulate":
-                command.add_argument("--policy", choices=tuple(POLICY_REGISTRY), default="shortest")
+                command.add_argument("--policy", choices=tuple(POLICY_REGISTRY), default="btrdr_rand")
             elif name == 'compare':
                 command.add_argument('--policies', nargs='+', choices=BASELINE_NAMES, default=list(BASELINE_NAMES))
             else:
@@ -210,9 +210,13 @@ def main(argv: list[str] | None = None) -> None:
         # 基线仿真和检查点评估共用同一决策循环；区别仅在于策略的来源。
         if args.command in ("simulate", "evaluate"):
             if args.command == "simulate":
-                # 从基线注册表构造策略，并记录实际使用的策略类与参数。
+                # 从基线注册表构造策略，并仅提取初始化公开参数，避免运行时 RNG 等内部字段进入 JSON。
                 policy = make_policy(args.policy, raw.get('baselines', {}).get(args.policy))
-                parameters = asdict(policy) if is_dataclass(policy) else {}
+                parameters = (
+                    {f.name: getattr(policy, f.name) for f in fields(policy) if f.init}
+                    if is_dataclass(policy)
+                    else {}
+                )
                 resolved.update(policy=args.policy, policy_class=type(policy).__name__,
                                 baseline_parameters=parameters, steps=args.steps)
             else:

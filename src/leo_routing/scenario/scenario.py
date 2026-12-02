@@ -105,4 +105,4 @@ def make_small_constellation(seed: int = 7, parameters: dict | None = None):
                 'gsl_pat_duration': geometry.gsl_pat_duration,
                 'earth_rotation_rate': geometry.earth_rotation_rate,
                 'initial_greenwich_angle_deg': float(options['initial_greenwich_angle_deg'])}
-    return EnvConfig(delta_t=5.0, max_hops=18, max_paths=3, lookahead=30.), geometry, traffic, resolved
+    return EnvConfig(delta_t=5.0, max_hops=18, max_paths=8, lookahead=30.0, generate_candidates=False), geometry, traffic, resolved

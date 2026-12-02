@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 from copy import deepcopy
 import csv
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, fields, is_dataclass
 import hashlib
 import json
 import math
@@ -89,7 +89,7 @@ def run_comparison(raw_config: dict, policies: list[str], seeds: list[int], step
     后续使用者不会把部分结果误认为完整比较。
     """
     # 延迟导入避免 cli -> experiments -> cli 的模块初始化循环。
-    from leo_routing.baseline.baselines import make_policy
+    from leo_routing.baseline.btrdr_rand import make_policy
     from leo_routing.cli import _make_environment, _write_network_tables
 
     if not isinstance(raw_config, dict):
@@ -145,7 +145,11 @@ def run_comparison(raw_config: dict, policies: list[str], seeds: list[int], step
                     run_dir = output_dir / name / f'seed_{seed}'
                     run_dir.mkdir(parents=True)
                     _write_network_tables(env, run_dir)
-                    parameters = asdict(policy) if is_dataclass(policy) else baseline_parameters.get(name, {}) or {}
+                    parameters = (
+                        {f.name: getattr(policy, f.name) for f in fields(policy) if f.init}
+                        if is_dataclass(policy)
+                        else baseline_parameters.get(name, {}) or {}
+                    )
                     _write_json(run_dir / 'config.json', {
                         'scenario': env.scenario_config, 'environment': asdict(env.config),
                         'policy': name, 'policy_class': type(policy).__name__, 'baseline_parameters': parameters,
@@ -158,8 +162,12 @@ def run_comparison(raw_config: dict, policies: list[str], seeds: list[int], step
                     start = perf_counter()
                     with (run_dir / 'steps.jsonl').open('w', encoding='utf-8') as stream:
                         for _ in range(steps):
-                            actions = policy.select(snapshot)
-                            result = env.step(actions)
+                            if hasattr(policy, 'decide'):
+                                order, actions = policy.decide(env, snapshot)
+                                result = env.step(actions, order=order)
+                            else:
+                                actions = policy.select(snapshot)
+                                result = env.step(actions)
                             if result.terminated or result.truncated:
                                 raise RuntimeError('基线比较需要持续运行环境，不允许中途终止')
                             snapshot = result.snapshot

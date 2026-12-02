@@ -40,8 +40,8 @@ class EnvConfig:
     latency_reference: float = 0.01
     light_speed: float = 299_792_458.0
     weights: CostWeights = field(default_factory=CostWeights)
-    # 六个主基线在完整图上求路，无需为Actor预建候选；其他观测信息不变。
-    generate_candidates: bool = True
+    # 统一由 BTRDR 在策略层按需生成 Top-8 候选路径，环境默认不在 observe() 预建旧版候选。
+    generate_candidates: bool = False
     # 事件模式把 delta_t 用作全局心跳周期。固定模式保留已有基线的步长语义。
     event_driven: bool = False
     # 固定模式默认沿用历史的不限槽设置。事件模式缺省按 v9 取每边四槽。

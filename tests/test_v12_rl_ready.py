@@ -461,7 +461,7 @@ def test_two_flow_unbounded_horizon_and_exact_waiting_difference():
     )
     env = RoutingEnv(env_cfg, geom, traf)
     while env.time < 1550.0:
-        snap = env.observe()
+        snap = btrdr_candidate_snapshot(env.observe())
         acts = {}
         for fid, flow in sorted(snap.flows.items()):
             if flow.service_path is not None or flow.target_path is not None:
@@ -993,8 +993,8 @@ def test_progress_bar_wrapper_and_cli_flags(tmp_path, monkeypatch):
     # 2. 验证 cli simulate 支持默认进度条及 --no-progress 参数
     sim_prog_dir = tmp_path / "sim_with_progress"
     sim_noop_dir = tmp_path / "sim_no_progress"
-    cli_main(["simulate", "--policy", "shortest", "--steps", "3", "--output", str(sim_prog_dir)])
-    cli_main(["simulate", "--policy", "shortest", "--steps", "3", "--no-progress", "--output", str(sim_noop_dir)])
+    cli_main(["simulate", "--policy", "btrdr_rand", "--steps", "3", "--output", str(sim_prog_dir)])
+    cli_main(["simulate", "--policy", "btrdr_rand", "--steps", "3", "--no-progress", "--output", str(sim_noop_dir)])
     assert (sim_prog_dir / "summary.json").exists()
     assert (sim_noop_dir / "summary.json").exists()
 
@@ -1019,7 +1019,7 @@ def test_progress_bar_wrapper_and_cli_flags(tmp_path, monkeypatch):
         },
         "environment": {"pat_duration": 1.0},
     }
-    cmp_out = run_comparison(cmp_raw_cfg, ["shortest"], [0], 3, cmp_dir, show_progress=True)
+    cmp_out = run_comparison(cmp_raw_cfg, ["btrdr_rand"], [0], 3, cmp_dir, show_progress=True)
     assert cmp_out["status"] == "complete"
     assert cmp_out["run_count"] == 1
 

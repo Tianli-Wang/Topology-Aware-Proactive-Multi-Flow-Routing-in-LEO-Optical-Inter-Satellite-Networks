@@ -86,8 +86,6 @@ class WalkerMegaGeometry:
     frame_static_data 帧级静态缓存入口，避免每步对上万条 OFF 物理边做深拷贝。
     """
 
-    candidate_metric = "distance"
-
     def __init__(
         self,
         constellation: ConstellationConfig,

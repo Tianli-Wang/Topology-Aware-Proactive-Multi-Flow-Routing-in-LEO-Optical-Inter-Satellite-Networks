@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import math
 import random
 
 from leo_routing.core.candidates import btrdr_candidate_snapshot, path_node_sequence
@@ -30,6 +31,16 @@ class BTRDRRandPolicy:
     last_round_stats: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if isinstance(self.order_seed, bool) or not isinstance(self.order_seed, int):
+            raise ValueError("order_seed 必须是整数")
+        if not math.isfinite(self.proactive_trigger_s) or self.proactive_trigger_s < 0.0:
+            raise ValueError("proactive_trigger_s 必须为非负有限数")
+        if not isinstance(self.use_lookahead, bool):
+            raise ValueError("use_lookahead 必须是布尔值")
+        if isinstance(self.max_paths, bool) or not isinstance(self.max_paths, int) or self.max_paths < 1:
+            raise ValueError("max_paths 必须是正整数")
+        if not isinstance(self.allow_rejection, bool):
+            raise ValueError("allow_rejection 必须是布尔值")
         self._order_rng = random.Random(int(self.order_seed))
 
     def select_ordered(
@@ -124,3 +135,16 @@ class BTRDRRandPolicy:
         if until is not None:
             return env.step(actions, order=order, until=until)
         return env.step(actions, order=order)
+
+
+BASELINE_NAMES: tuple[str, ...] = ("btrdr_rand",)
+POLICY_REGISTRY: dict[str, type[BTRDRRandPolicy]] = {"btrdr_rand": BTRDRRandPolicy}
+
+
+def make_policy(name: str, parameters: dict | None = None) -> BTRDRRandPolicy:
+    """按统一名称构造 v12 非学习参考策略实例，并校验参数合法性。"""
+    if name not in POLICY_REGISTRY:
+        raise ValueError(f"未知非学习基线策略：{name}（当前仅支持 {BASELINE_NAMES}）")
+    if parameters is not None and not isinstance(parameters, dict):
+        raise TypeError("策略参数必须为字典或 None")
+    return POLICY_REGISTRY[name](**(parameters or {}))

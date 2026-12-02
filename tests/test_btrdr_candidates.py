@@ -1,7 +1,11 @@
 """验证 BTRDR 候选预算、物理绑定和 max–sum 排序。"""
 
+from itertools import combinations
+
+import pytest
+
 from leo_routing.core.candidates import btrdr_candidate_snapshot
-from leo_routing.core.models import Edge, Flow, LinkState, Snapshot
+from leo_routing.core.models import Edge, Flow, LinkState, LinkStatus, Snapshot
 
 
 def test_btrdr_top_eight_follow_mixed_score_and_skip_current_target():
@@ -69,3 +73,63 @@ def test_btrdr_disable_lookahead_ignores_future_lifetime_in_top_eight():
     off_8 = btrdr_candidate_snapshot(snap_short8, use_lookahead=False).candidates[0]
     off_zero0 = btrdr_candidate_snapshot(snap_zero0, use_lookahead=False).candidates[0]
     assert off_0 == off_8 == off_zero0 == [(edges[i],) for i in range(8)]
+
+
+def test_btrdr_top_eight_matches_exhaustive_multiport_mixed_scores():
+    """在 4 节点双端口穷举图上核验 BTRDR 混合 max–sum 评分与穷举排序严格一致。"""
+    edges = [Edge(i, k, j, m) for i, j in combinations(range(4), 2) for k in range(2) for m in range(2)]
+    flow = Flow(0, 0, 3, 0.0, 10.0, 10.0, 1.0)
+    snapshot = Snapshot(
+        0.0,
+        0,
+        {e: LinkState(e) for e in edges},
+        {0: flow},
+        {},
+        dict.fromkeys(edges, True),
+        {e: 3.0 + e.i + e.j + e.k for e in edges},
+        20.0,
+        0.0,
+        distance_m={e: float((e.j - e.i) ** 2 + e.k + e.m + 1) for e in edges},
+        pat_duration_s={e: float(1 + e.k + e.m) for e in edges},
+        light_speed=1.0,
+    )
+    snapshot.links[edges[0]].status = LinkStatus.ACTIVE
+    snapshot.links[edges[1]].status = LinkStatus.PAT
+    snapshot.links[edges[1]].remaining_pat = 0.2
+
+    enumerated = []
+
+    def visit(node: int, path: tuple[Edge, ...], visited: set[int], terminals: set[tuple[int, int]]):
+        if node == 3:
+            enumerated.append(path)
+            return
+        for edge in edges:
+            if node not in (edge.i, edge.j):
+                continue
+            other = edge.j if node == edge.i else edge.i
+            if other in visited or any(t in terminals for t in edge.endpoints):
+                continue
+            visit(other, path + (edge,), visited | {other}, terminals | set(edge.endpoints))
+
+    visit(0, (), {0}, set())
+
+    def objective(path: tuple[Edge, ...]) -> float:
+        delays = [
+            (
+                0.0
+                if snapshot.links[e].status == LinkStatus.ACTIVE
+                else (
+                    snapshot.links[e].remaining_pat
+                    if snapshot.links[e].status == LinkStatus.PAT
+                    else snapshot.pat_duration_s[e]
+                )
+            )
+            + 1.0 / snapshot.future_lifetime[e]
+            for e in path
+        ]
+        return sum(snapshot.distance_m[e] / snapshot.light_speed for e in path) + max(delays)
+
+    expected = sorted(objective(p) for p in enumerated)[:8]
+    actual = btrdr_candidate_snapshot(snapshot, max_paths=8).candidates[0]
+    assert len(actual) == len(set(actual)) == 8
+    assert [objective(p) for p in actual] == pytest.approx(expected)

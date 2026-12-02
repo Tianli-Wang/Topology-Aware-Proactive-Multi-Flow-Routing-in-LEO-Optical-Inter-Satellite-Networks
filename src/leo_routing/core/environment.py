@@ -141,8 +141,6 @@ class RoutingEnv:
 
     def observe(self) -> Snapshot:
         """返回独立快照；策略无法通过修改观测对象改变真实网络状态。"""
-        from leo_routing.core.routing import candidate_paths
-
         ground_nodes = getattr(self.geometry, 'ground_nodes', frozenset())
         frame_provider = getattr(self.geometry, 'frame_static_data', None)
         elapsed = {e: self.time - start for e, start in self._pat_started.items()}
@@ -268,20 +266,16 @@ class RoutingEnv:
             pat_descriptors=pat_descriptors,
             relay_processing_s=self.config.relay_processing_s,
         )
-        cache = {}
-        if not self.config.generate_candidates:
+        if not self.config.generate_candidates or not snapshot.flows:
             return snapshot
-        for fid, flow in sorted(self.flows.items()):
-            key = flow.source, flow.destination
-            if key not in cache:
-                if getattr(self.geometry, 'candidate_metric', '') == 'distance':
-                    from leo_routing.core.shortest_path import distance_paths
-                    cache[key] = distance_paths(snapshot, *key, self.config.max_paths, self.config.max_hops)
-                else:
-                    cache[key] = candidate_paths(*key, self.geometry, self.time,
-                                                 self.config.max_paths, self.config.max_hops)
-            snapshot.candidates[fid] = list(cache[key])
-        return snapshot
+        from leo_routing.core.candidates import btrdr_candidate_snapshot
+
+        return btrdr_candidate_snapshot(
+            snapshot,
+            processing_s=self.config.relay_processing_s,
+            max_paths=self.config.max_paths,
+            max_hops=self.config.max_hops,
+        )
 
     def _count(self, name: str) -> None:
         self._events[name] += 1
