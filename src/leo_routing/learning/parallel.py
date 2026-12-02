@@ -850,19 +850,6 @@ def _eval_single_seed_worker(args: tuple) -> dict:
             if fid not in first_rank_by_flow:
                 first_rank_by_flow[fid] = (pos / (k_n - 1)) if k_n > 1 else 0.0
 
-    def _attribute_rank_waiting(dt_s: float, prev_flows: dict) -> None:
-        if dt_s <= 0.0:
-            return
-        for fid, flow in prev_flows.items():
-            if flow.service_path is None and not flow.ever_served:
-                r = first_rank_by_flow.get(fid, 0.5)
-                if r < (1.0 / 3.0):
-                    rank_wait_bins["early"] += dt_s
-                elif r < (2.0 / 3.0):
-                    rank_wait_bins["mid"] += dt_s
-                else:
-                    rank_wait_bins["late"] += dt_s
-
     def _run_one_round(cur_snap, cur_until: float | None):
         nonlocal total_cost, compute_delay_total_s, compute_delay_replans
         t_r = perf_counter()
@@ -888,13 +875,11 @@ def _eval_single_seed_worker(args: tuple) -> dict:
                     )
                 if delay_s > 0.0:
                     t_before_d = env.time
-                    prev_f_delay = dict(env.flows)
                     d_cost, d_comp, _ = env.advance_for_compute_delay(delay_s, until=cur_until)
                     compute_delay_total_s += env.time - t_before_d
                     total_cost += d_cost
                     for ck, cv in d_comp.items():
                         comp_totals[ck] += cv
-                    _attribute_rank_waiting(env.time - t_before_d, prev_f_delay)
                     _record_arrivals_for_fingerprint(env.observe(), observed)
                 if cur_until is not None and env.time >= cur_until - 1e-9:
                     return None
@@ -915,13 +900,11 @@ def _eval_single_seed_worker(args: tuple) -> dict:
                 _accumulate_stats()
                 _record_first_ranks(order, cur_snap.flows.keys())
 
-        prev_f_step = dict(env.flows)
         res = (
             env.step(actions, order=order, until=cur_until)
             if cur_until is not None
             else env.step(actions, order=order)
         )
-        _attribute_rank_waiting(res.duration_s, prev_f_step)
         total_cost += res.cost
         for ck, cv in res.components.items():
             comp_totals[ck] += cv
@@ -957,6 +940,17 @@ def _eval_single_seed_worker(args: tuple) -> dict:
 
     env_sum = env.summary()
     time_s = float(env_sum["time_seconds"])
+    # 按各流实际在环境积分阶段累计的等待流秒，精准归入其首次出现时的顺位分箱
+    for fid, wait_s in env.flow_waiting_seconds.items():
+        if wait_s <= 0.0:
+            continue
+        r = first_rank_by_flow.get(fid, 0.5)
+        if r < (1.0 / 3.0):
+            rank_wait_bins["early"] += float(wait_s)
+        elif r < (2.0 / 3.0):
+            rank_wait_bins["mid"] += float(wait_s)
+        else:
+            rank_wait_bins["late"] += float(wait_s)
     return {
         "method": method_name,
         "seed": int(seed),
@@ -1026,6 +1020,7 @@ def evaluate_methods_parallel(
     per_flow_delay_ms: float = 15.0,
     base_delay_ms: float = 5.0,
     max_replans: int = 3,
+    allow_truncated_in_summary: bool = False,
     show_progress: bool = False,
 ) -> dict:
     """在配对随机种子上并行评测多类路由方法并检验外生到达序列完全一致。"""
@@ -1082,27 +1077,52 @@ def evaluate_methods_parallel(
                 runs.append(row)
                 pbar.update(1)
 
-    # 校验同一种子下外生到达序列一致性：
+    # 校验同一种子下外生到达序列一致性，并识别出现 hit_max_steps 截尾的待重跑配对组：
     # - 全部完整跑满 until_s（hit_max_steps=False）的运行必须具有完全一致的到达 SHA256；
-    # - 若存在触及步数保护上限（hit_max_steps=True）的提前停止运行，其已观察到达序列须为完整到达序列的严格前缀。
+    # - 若存在触及步数保护上限（hit_max_steps=True）的提前停止运行，其已观察到达序列须为完整到达序列的严格前缀；
+    # - 正式汇总（allow_truncated_in_summary=False）仅纳入全部方法均未截尾且到达严格一致的完整配对种子。
     rows_by_seed: dict[int, list[dict]] = defaultdict(list)
     for row in runs:
         rows_by_seed[row["seed"]].append(row)
     paired_prefix_verified = True
     strict_until_sha_match = True
-    for seed, group in rows_by_seed.items():
+    expected_runs_per_seed = len(methods) * len(o_seeds)
+    complete_seeds: list[int] = []
+    truncated_seeds: list[int] = []
+    needs_rerun_seeds: list[int] = []
+    for seed in sorted(rows_by_seed):
+        group = rows_by_seed[seed]
         full_fps = {r["actual_arrivals_sha256"] for r in group if not r["hit_max_steps"]}
+        all_fps = {r["actual_arrivals_sha256"] for r in group}
         if len(full_fps) > 1:
             strict_until_sha_match = False
             paired_prefix_verified = False
-        if len({r["actual_arrivals_sha256"] for r in group}) > 1:
+        if len(all_fps) > 1:
             strict_until_sha_match = False
         ref_row = max(group, key=lambda r: (not r["hit_max_steps"], len(r["_arrival_rows"])))
         ref_arrivals = ref_row["_arrival_rows"]
+        seed_prefix_ok = True
         for r in group:
             sub_arrivals = r["_arrival_rows"]
             if len(sub_arrivals) > len(ref_arrivals) or ref_arrivals[: len(sub_arrivals)] != sub_arrivals:
                 paired_prefix_verified = False
+                seed_prefix_ok = False
+        has_trunc = any(bool(r["hit_max_steps"]) for r in group)
+        if has_trunc:
+            truncated_seeds.append(int(seed))
+        if (
+            not has_trunc
+            and len(group) == expected_runs_per_seed
+            and len(full_fps) == 1
+            and seed_prefix_ok
+        ):
+            complete_seeds.append(int(seed))
+        else:
+            needs_rerun_seeds.append(int(seed))
+
+    complete_seed_set = set(complete_seeds)
+    complete_paired_verified = (len(complete_seeds) == len(rows_by_seed)) and paired_prefix_verified
+
     for row in runs:
         row.pop("_arrival_rows", None)
 
@@ -1151,7 +1171,15 @@ def evaluate_methods_parallel(
         "elapsed_seconds",
     )
     for (method_name, seed), sub_rows in sorted(traj_groups.items()):
-        t_row: dict[str, Any] = {"method": method_name, "seed": seed, "n_order_seeds": len(sub_rows)}
+        has_trunc = any(bool(r["hit_max_steps"]) for r in sub_rows)
+        paired_complete = int(seed) in complete_seed_set
+        t_row: dict[str, Any] = {
+            "method": method_name,
+            "seed": seed,
+            "n_order_seeds": len(sub_rows),
+            "has_truncated_run": has_trunc,
+            "paired_complete": paired_complete,
+        }
         for k in numeric_keys:
             vals = [r[k] for r in sub_rows if r.get(k) is not None]
             t_row[k] = mean(vals) if vals else None
@@ -1159,10 +1187,17 @@ def evaluate_methods_parallel(
 
     summary_rows: list[dict] = []
     for method_name in methods:
-        m_trajs = [r for r in traj_rows if r["method"] == method_name]
+        m_trajs_all = [r for r in traj_rows if r["method"] == method_name]
+        m_trajs = (
+            m_trajs_all
+            if allow_truncated_in_summary
+            else [r for r in m_trajs_all if r["paired_complete"]]
+        )
         s_row: dict[str, Any] = {
             "method": method_name,
             "n_seeds": len(m_trajs),
+            "n_total_seeds": len(m_trajs_all),
+            "n_complete_seeds": sum(1 for r in m_trajs_all if r["paired_complete"]),
             "hit_max_steps_runs": sum(1 for r in runs if r["method"] == method_name and r["hit_max_steps"]),
         }
         for k in numeric_keys:
@@ -1174,6 +1209,10 @@ def evaluate_methods_parallel(
     return {
         "paired_arrivals_verified": paired_prefix_verified,
         "strict_until_sha_match": strict_until_sha_match,
+        "complete_paired_verified": complete_paired_verified,
+        "complete_seeds": complete_seeds,
+        "truncated_seeds": truncated_seeds,
+        "needs_rerun_seeds": needs_rerun_seeds,
         "total_invalid": sum(r["invalid"] for r in runs),
         "runs": runs,
         "trajectory_means": traj_rows,

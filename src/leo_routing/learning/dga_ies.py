@@ -299,12 +299,23 @@ def _evaluate_dga_candidate_worker(args: tuple) -> dict:
 
 
 def _centered_ranks(values: list[float]) -> torch.Tensor:
-    """对适应度分数执行 [-0.5, +0.5] 居中秩归一化，抑制极端轨迹离群值对 ES 梯度的扭曲。"""
+    """对适应度分数执行 [-0.5, +0.5] 并列平均居中秩归一化，抑制离群值并消除同分伪梯度。"""
     n = len(values)
-    ranks = sorted(range(n), key=lambda i: values[i])
-    out = torch.empty((n,), dtype=torch.float32)
-    for r, idx in enumerate(ranks):
-        out[idx] = (r / max(1, n - 1)) - 0.5
+    out = torch.zeros((n,), dtype=torch.float32)
+    if n <= 1:
+        return out
+    order = sorted(range(n), key=lambda i: values[i])
+    pos = 0
+    while pos < n:
+        end = pos + 1
+        val = values[order[pos]]
+        while end < n and values[order[end]] == val:
+            end += 1
+        avg_rank = 0.5 * (pos + end - 1)
+        centered = (avg_rank / (n - 1)) - 0.5
+        for k in range(pos, end):
+            out[order[k]] = centered
+        pos = end
     return out
 
 

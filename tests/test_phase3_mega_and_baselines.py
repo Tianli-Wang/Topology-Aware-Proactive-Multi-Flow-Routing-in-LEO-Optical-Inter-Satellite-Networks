@@ -17,12 +17,15 @@ from leo_routing.core.models import Action, Edge, Flow, LinkStatus
 from leo_routing.experiment.phase3 import run_train_method
 from leo_routing.learning.dga_ies import (
     DGAIESTrainConfig,
+    _centered_ranks,
     load_dga_ies_policy,
     train_dga_ies,
 )
 from leo_routing.learning.graph import build_hetero_graph
 from leo_routing.learning.grouting import (
+    GRoutingQNetwork,
     GRoutingTrainConfig,
+    _collect_dqn_transitions,
     load_grouting_policy,
     train_grouting,
 )
@@ -393,3 +396,261 @@ def test_proto_order_parallel_arb_cent_joint_and_compute_delay_eval(tmp_path: Pa
             assert r["compute_delay_total_s"] > 0.0
         if r["method"] != "parallel_arb":
             assert r["invalid"] == 0
+
+
+def test_grouting_next_mask_excludes_predecessor_conflict_in_two_flow():
+    """两流争用单端口场景下，固定 A 先手在下一轮占用端口后，B 的 next_mask 必须屏蔽冲突主路。"""
+    import random
+    from leo_routing.scenario.two_flow import make_two_flow_contention_scenario
+
+    cfg, geom, traf, _ = make_two_flow_contention_scenario(
+        parameters={
+            "mode": "contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "hold_q_s": 10.0,
+            "backup_d_s": 5.0,
+            "repeat_interval_s": None,
+        }
+    )
+    env = RoutingEnv(cfg, geom, traf)
+    q_net = GRoutingQNetwork(hidden_dim=16, num_layers=1)
+
+    contested_port = (1, 0)
+    call_counter = {"step0_done": False}
+
+    def _scripted_q(graph, flow_index: int) -> torch.Tensor:
+        fid = graph.flow_ids[flow_index]
+        actions = graph.actions[flow_index]
+        scores = torch.zeros((len(actions),), dtype=torch.float32)
+        if not call_counter["step0_done"]:
+            # 第 0 步：两条流都选 KEEP，确保第 1 步轮首 (1, 0) 尚为空闲
+            scores[0] = 10.0
+            if fid == 1:
+                call_counter["step0_done"] = True
+            return scores
+        # 第 1 步：A 先手选占用端口 (1, 0) 的首选主路
+        if fid == 0:
+            for idx, act in enumerate(actions):
+                if act.path and any(contested_port in e.endpoints for e in act.path):
+                    scores[idx] = 10.0
+                    break
+        return scores
+
+    q_net.q_values_single = _scripted_q  # type: ignore[method-assign]
+    transitions, _ = _collect_dqn_transitions(
+        env,
+        q_net,
+        rollout_steps=2,
+        epsilon=0.0,
+        order_rng=random.Random(7),
+        exp_rng=random.Random(7),
+        order_mode="arrival",
+        use_lookahead=True,
+        discount_rate=0.01,
+    )
+    # 找出流 B（fid=1）在第 0 步产生并在第 1 步顺位闭合的转移样本
+    b_step0 = [
+        t
+        for t in transitions
+        if t.graph.flow_ids[t.flow_index] == 1 and t.next_graph is not None
+    ][0]
+    b_next_actions = b_step0.next_graph.actions[b_step0.next_flow_index]
+    contested_indices = [
+        idx
+        for idx, act in enumerate(b_next_actions)
+        if act.path and any(contested_port in e.endpoints for e in act.path)
+    ]
+    assert len(contested_indices) == 1
+    assert b_step0.next_mask[contested_indices[0]].item() is False
+
+
+def test_dga_ies_centered_ranks_ties_zero_grad_and_permutation_invariant(tmp_path):
+    """验证 DGA-IES 同分回报采用平均秩：全同分梯度严格为零，部分同分置换不变。"""
+    assert torch.equal(_centered_ranks([0.0, 0.0, 0.0, 0.0]), torch.zeros(4))
+    assert torch.equal(_centered_ranks([3.5, 3.5, 3.5, 3.5]), torch.zeros(4))
+
+    r_a = _centered_ranks([1.0, 3.0, 1.0, 5.0])
+    r_b = _centered_ranks([1.0, 1.0, 3.0, 5.0])
+    assert r_a[0].item() == pytest.approx(r_a[2].item())
+    assert r_a[0].item() == pytest.approx(r_b[0].item())
+    assert r_a[1].item() == pytest.approx(r_b[2].item())
+    assert r_a[3].item() == pytest.approx(r_b[3].item())
+
+    # 无可用多跳（max_hops=1 且源宿不可直达）使全部个体同分，参数 L2 变化必须严格为 0
+    raw = {
+        "scenario": {
+            "kind": "two_flow",
+            "mode": "contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "hold_q_s": 6.0,
+            "backup_d_s": 5.0,
+        },
+        "environment": {
+            "delta_t": 1.0,
+            "max_hops": 1,
+            "allow_rejection": False,
+            "event_driven": True,
+        },
+        "training": {
+            "hidden_dim": 16,
+            "rollout_steps": 2,
+            "updates": 1,
+            "use_lookahead": True,
+        },
+    }
+    res1 = train_dga_ies(
+        raw,
+        DGAIESTrainConfig(
+            hidden_dim=16,
+            num_heads=2,
+            num_layers=1,
+            population_size=4,
+            rollout_steps=2,
+            updates=1,
+            seed=7,
+            order_seed=17,
+        ),
+        tmp_path / "dga_tied_1",
+        num_workers=1,
+        show_progress=False,
+    )
+    res2 = train_dga_ies(
+        raw,
+        DGAIESTrainConfig(
+            hidden_dim=16,
+            num_heads=2,
+            num_layers=1,
+            population_size=4,
+            rollout_steps=2,
+            updates=2,
+            seed=7,
+            order_seed=17,
+        ),
+        tmp_path / "dga_tied_2",
+        num_workers=1,
+        show_progress=False,
+    )
+    assert res1["last_update"]["max_fitness"] == pytest.approx(res1["last_update"]["min_fitness"])
+    p1 = load_dga_ies_policy(tmp_path / "dga_tied_1" / "checkpoint.pt")
+    p2 = load_dga_ies_policy(tmp_path / "dga_tied_2" / "checkpoint.pt")
+    for w1, w2 in zip(p1.policy.parameters(), p2.policy.parameters()):
+        torch.testing.assert_close(w1, w2)
+
+
+def test_eval_excludes_truncated_seeds_from_formal_summary():
+    """评估触发 hit_max_steps 截尾时，正式汇总不得混入不等长样本，并应标记待重跑种子。"""
+    raw = {
+        "scenario": {
+            "kind": "two_flow",
+            "mode": "contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "hold_q_s": 6.0,
+            "backup_d_s": 5.0,
+            "repeat_interval_s": 5.0,
+            "horizon_s": None,
+        },
+        "environment": {
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "max_hops": 6,
+            "max_paths": 8,
+            "allow_rejection": False,
+            "event_driven": True,
+            "channel_slots": 4,
+        },
+    }
+
+    # max_steps=2 远小于跑满 until_s=20.0 所需步数，必然触发 hit_max_steps
+    rep = evaluate_methods_parallel(
+        raw,
+        {"btrdr_rand": {"kind": "btrdr_rand", "order_seed": 17}},
+        [7],
+        until_s=20.0,
+        max_steps=2,
+        order_seeds=[17],
+        num_workers=1,
+    )
+    assert rep["runs"][0]["hit_max_steps"] is True
+    assert rep["complete_paired_verified"] is False
+    assert rep["truncated_seeds"] == [7]
+    assert rep["needs_rerun_seeds"] == [7]
+    assert rep["complete_seeds"] == []
+    assert rep["summary"][0]["n_total_seeds"] == 1
+    assert rep["summary"][0]["n_complete_seeds"] == 0
+    assert rep["summary"][0]["n_seeds"] == 0
+    assert rep["summary"][0]["cost_per_physical_second_mean"] is None
+
+    rep_allow = evaluate_methods_parallel(
+        raw,
+        {"btrdr_rand": {"kind": "btrdr_rand", "order_seed": 17}},
+        [7],
+        until_s=20.0,
+        max_steps=2,
+        order_seeds=[17],
+        num_workers=1,
+        allow_truncated_in_summary=True,
+    )
+    assert rep_allow["summary"][0]["n_seeds"] == 1
+    assert rep_allow["summary"][0]["cost_per_physical_second_mean"] is not None
+
+
+def test_rank_wait_bins_match_env_waiting_with_pat_completion_and_compute_delay():
+    """验证 Proto-Order 早/中/晚等待分箱与环境总等待流秒严格守恒（含区间末完成 PAT 与延迟期新到达）。"""
+    raw_pat_done = {
+        "scenario": {
+            "kind": "two_flow",
+            "mode": "contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "hold_q_s": 6.0,
+            "backup_d_s": 5.0,
+            "repeat_interval_s": 10.0,
+            "horizon_s": None,
+        },
+        "environment": {
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "max_hops": 6,
+            "max_paths": 8,
+            "allow_rejection": False,
+            "event_driven": True,
+            "channel_slots": 4,
+        },
+    }
+    rep_no_delay = evaluate_methods_parallel(
+        raw_pat_done,
+        {"btrdr_rand": {"kind": "btrdr_rand", "order_seed": 17}},
+        [7],
+        until_s=10.0,
+        order_seeds=[17],
+        num_workers=1,
+        compute_delay_mode="none",
+    )
+    row_nd = rep_no_delay["runs"][0]
+    assert row_nd["waiting_flow_seconds"] > 0.0
+    total_binned_nd = row_nd["early_rank_wait_s"] + row_nd["mid_rank_wait_s"] + row_nd["late_rank_wait_s"]
+    assert total_binned_nd == pytest.approx(row_nd["waiting_flow_seconds"], rel=1e-9, abs=1e-9)
+
+    raw_delay = {
+        **raw_pat_done,
+        "scenario": {**raw_pat_done["scenario"], "repeat_interval_s": 1.5},
+    }
+    rep_delay = evaluate_methods_parallel(
+        raw_delay,
+        {"btrdr_rand": {"kind": "btrdr_rand", "order_seed": 17}},
+        [7],
+        until_s=10.0,
+        order_seeds=[17],
+        num_workers=1,
+        compute_delay_mode="per_flow",
+        base_delay_ms=500.0,
+        per_flow_delay_ms=1000.0,
+    )
+    row_d = rep_delay["runs"][0]
+    assert row_d["compute_delay_total_s"] > 0.0
+    assert row_d["waiting_flow_seconds"] > 0.0
+    total_binned_d = row_d["early_rank_wait_s"] + row_d["mid_rank_wait_s"] + row_d["late_rank_wait_s"]
+    assert total_binned_d == pytest.approx(row_d["waiting_flow_seconds"], rel=1e-9, abs=1e-9)

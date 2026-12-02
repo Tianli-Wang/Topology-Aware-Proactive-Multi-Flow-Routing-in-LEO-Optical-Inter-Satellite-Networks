@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, replace
 import math
 import random
@@ -89,6 +89,8 @@ class RoutingEnv:
         self.latency_seconds_integral = 0.0
         self.propagation_seconds_integral = 0.0
         self.waiting_seconds = 0.0
+        # 逐流累计初次等待物理流秒，确保 Proto-Order 顺位等待归因与环境总等待完全守恒。
+        self.flow_waiting_seconds: dict[int, float] = defaultdict(float)
         self.interruption_seconds = 0.0
         self.active_slot_seconds = 0.0
         self.used_slot_seconds = 0.0
@@ -558,6 +560,7 @@ class RoutingEnv:
             else:
                 integrals["waiting"] += duration
                 self.waiting_seconds += duration
+                self.flow_waiting_seconds[flow.id] += duration
         for edge in self._occupied:
             link = self.links[edge]
             if link.status == LinkStatus.PAT:

@@ -249,6 +249,20 @@ class DQNTransition:
     next_mask: torch.Tensor | None
 
 
+def _flow_order(snapshot: Snapshot, order_rng: random.Random, order_mode: str) -> tuple[int, ...]:
+    """按指定模式（random / arrival / reverse）确定本轮流级决策顺序。"""
+    flow_ids = sorted(snapshot.flows)
+    if order_mode == "random":
+        return tuple(order_rng.sample(flow_ids, len(flow_ids)))
+    return tuple(
+        sorted(
+            flow_ids,
+            key=lambda fid: (snapshot.flows[fid].arrival_time, fid),
+            reverse=(order_mode == "reverse"),
+        )
+    )
+
+
 def _collect_dqn_transitions(
     env,
     q_net: GRoutingQNetwork,
@@ -261,13 +275,38 @@ def _collect_dqn_transitions(
     use_lookahead: bool = True,
     discount_rate: float = 0.01,
 ) -> tuple[list[DQNTransition], dict]:
-    """在 CPU 环境上按物理掩码执行 ε-greedy 逐流采样并构造连续折扣转移。"""
+    """在 CPU 环境上按物理掩码执行 ε-greedy 逐流采样并构造连续折扣转移。
+
+    为确保后手流的 Double-DQN bootstrap 状态与掩码严格包含下一轮全部前序流的实际占用，
+    上轮转移先暂存于 pending，待该流在下轮实际顺序解码时再闭合写入 transitions；
+    对已在中间退出网络的流闭合为终态，rollout 末步则基于当前物理快照做无副作用的
+    顺序贪心预览闭合。
+    """
     transitions: list[DQNTransition] = []
     compact = len(env.geometry.edges) > 500
     reward_sum = 0.0
     total_cand = 0
     masked_cand = 0
     flow_steps = 0
+    pending: dict[int, tuple[HeteroGraphInput, int, torch.Tensor, int, float, float]] = {}
+    last_result_snapshot: Snapshot | None = None
+
+    def _close_exited_flows(active_fids: set[int] | frozenset[int]) -> None:
+        for fid_done in [k for k in pending if k not in active_fids]:
+            g_cur, f_idx_cur, m_cur, a_idx_cur, rew_cur, dur_cur = pending.pop(fid_done)
+            transitions.append(
+                DQNTransition(
+                    graph=g_cur,
+                    flow_index=f_idx_cur,
+                    mask=m_cur,
+                    action_index=a_idx_cur,
+                    reward=rew_cur,
+                    duration_s=dur_cur,
+                    next_graph=None,
+                    next_flow_index=-1,
+                    next_mask=None,
+                )
+            )
 
     with torch.no_grad():
         for _ in range(rollout_steps):
@@ -279,28 +318,20 @@ def _collect_dqn_transitions(
                 use_lookahead=use_lookahead,
                 max_hops=env.config.max_hops,
             )
-            flow_ids = sorted(snapshot.flows)
-            if order_mode == "random":
-                order = tuple(order_rng.sample(flow_ids, len(flow_ids)))
-            else:
-                order = tuple(
-                    sorted(
-                        flow_ids,
-                        key=lambda fid: (snapshot.flows[fid].arrival_time, fid),
-                        reverse=(order_mode == "reverse"),
-                    )
-                )
+            _close_exited_flows(snapshot.flows.keys())
+            order = _flow_order(snapshot, order_rng, order_mode)
 
-            step_records: list[tuple[int, HeteroGraphInput, int, torch.Tensor, int]] = []
+            round_records: dict[int, tuple[HeteroGraphInput, int, torch.Tensor, int]] = {}
             actions = {}
             work_snap = snapshot
-            ep_ratios = compute_endpoint_avail_ratios(work_snap) if (compact or len(work_snap.links) > 500) else None
+            use_compact = compact or len(work_snap.links) > 500
+            ep_ratios = compute_endpoint_avail_ratios(work_snap) if use_compact else None
             for fid in order:
                 graph = build_hetero_graph(
                     work_snap,
                     allow_cancel=True,
                     use_lookahead=use_lookahead,
-                    compact_edges=compact or len(work_snap.links) > 500,
+                    compact_edges=use_compact,
                     endpoint_avail_ratios=ep_ratios,
                 )
                 f_idx = graph.flow_ids.index(fid)
@@ -308,6 +339,23 @@ def _collect_dqn_transitions(
                 previews = [env.preview_action(work_snap, fid, opt) for opt in options]
                 valid_flags = [pv is not None for pv in previews]
                 mask = torch.tensor(valid_flags, dtype=torch.bool)
+                if fid in pending:
+                    # 用本轮包含前序流实际占用后的图和掩码闭合上一轮样本
+                    g_prev, f_idx_prev, m_prev, a_prev, rew_prev, dur_prev = pending.pop(fid)
+                    transitions.append(
+                        DQNTransition(
+                            graph=g_prev,
+                            flow_index=f_idx_prev,
+                            mask=m_prev,
+                            action_index=a_prev,
+                            reward=rew_prev,
+                            duration_s=dur_prev,
+                            next_graph=graph,
+                            next_flow_index=f_idx,
+                            next_mask=mask,
+                        )
+                    )
+
                 total_cand += sum(1 for o in options if o.kind == ActionKind.ROUTE)
                 masked_cand += sum(
                     1 for o, ok in zip(options, valid_flags) if o.kind == ActionKind.ROUTE and not ok
@@ -319,7 +367,7 @@ def _collect_dqn_transitions(
                     q_vec = q_net.q_values_single(graph, f_idx)
                     act_idx = int(q_vec.masked_fill(~mask, -1e9).argmax())
 
-                step_records.append((fid, graph, f_idx, mask, act_idx))
+                round_records[fid] = (graph, f_idx, mask, act_idx)
                 actions[fid] = options[act_idx]
                 work_snap = previews[act_idx]
                 work_snap = replace(
@@ -332,68 +380,64 @@ def _collect_dqn_transitions(
             rew = float(result.discounted_reward)
             dur = float(result.duration_s)
             reward_sum += rew
+            last_result_snapshot = result.snapshot
+            for fid_cur, rec in round_records.items():
+                pending[fid_cur] = (*rec, rew, dur)
 
-            if step_records:
-                next_snap = btrdr_candidate_snapshot(
-                    result.snapshot,
+        if pending and last_result_snapshot is not None:
+            _close_exited_flows(last_result_snapshot.flows.keys())
+            if pending:
+                term_snap = btrdr_candidate_snapshot(
+                    last_result_snapshot,
                     processing_s=env.config.relay_processing_s,
                     max_paths=env.config.max_paths,
                     use_lookahead=use_lookahead,
                     max_hops=env.config.max_hops,
                 )
-                next_graph = (
-                    build_hetero_graph(
-                        next_snap,
+                # 末步预览仅推演局部 work_snap，不改变环境步数也不消费采样期 order_rng 状态
+                preview_rng = random.Random()
+                preview_rng.setstate(order_rng.getstate())
+                preview_order = _flow_order(term_snap, preview_rng, order_mode)
+                work_snap = term_snap
+                use_compact = compact or len(work_snap.links) > 500
+                ep_ratios = compute_endpoint_avail_ratios(work_snap) if use_compact else None
+                for fid in preview_order:
+                    graph = build_hetero_graph(
+                        work_snap,
                         allow_cancel=True,
                         use_lookahead=use_lookahead,
-                        compact_edges=compact or len(next_snap.links) > 500,
+                        compact_edges=use_compact,
+                        endpoint_avail_ratios=ep_ratios,
                     )
-                    if next_snap.flows
-                    else None
-                )
-                next_id_map = (
-                    {fid: i for i, fid in enumerate(next_graph.flow_ids)}
-                    if next_graph is not None
-                    else {}
-                )
-                # 对当前仍在网流检查在轮首快照的物理可行掩码供 Double-DQN 引导
-                next_masks: dict[int, torch.Tensor] = {}
-                if next_graph is not None:
-                    for fid_n, f_idx_n in next_id_map.items():
-                        opts_n = next_graph.actions[f_idx_n]
-                        next_masks[fid_n] = torch.tensor(
-                            [env.preview_action(next_snap, fid_n, o) is not None for o in opts_n],
-                            dtype=torch.bool,
-                        )
-                for fid, g_cur, f_idx_cur, m_cur, a_idx in step_records:
-                    if fid in next_id_map and next_graph is not None:
+                    f_idx = graph.flow_ids.index(fid)
+                    options = graph.actions[f_idx]
+                    previews = [env.preview_action(work_snap, fid, opt) for opt in options]
+                    valid_flags = [pv is not None for pv in previews]
+                    mask = torch.tensor(valid_flags, dtype=torch.bool)
+                    if fid in pending:
+                        g_prev, f_idx_prev, m_prev, a_prev, rew_prev, dur_prev = pending.pop(fid)
                         transitions.append(
                             DQNTransition(
-                                graph=g_cur,
-                                flow_index=f_idx_cur,
-                                mask=m_cur,
-                                action_index=a_idx,
-                                reward=rew,
-                                duration_s=dur,
-                                next_graph=next_graph,
-                                next_flow_index=next_id_map[fid],
-                                next_mask=next_masks[fid],
+                                graph=g_prev,
+                                flow_index=f_idx_prev,
+                                mask=m_prev,
+                                action_index=a_prev,
+                                reward=rew_prev,
+                                duration_s=dur_prev,
+                                next_graph=graph,
+                                next_flow_index=f_idx,
+                                next_mask=mask,
                             )
                         )
-                    else:
-                        transitions.append(
-                            DQNTransition(
-                                graph=g_cur,
-                                flow_index=f_idx_cur,
-                                mask=m_cur,
-                                action_index=a_idx,
-                                reward=rew,
-                                duration_s=dur,
-                                next_graph=None,
-                                next_flow_index=-1,
-                                next_mask=None,
-                            )
-                        )
+                    if not pending:
+                        break
+                    q_vec = q_net.q_values_single(graph, f_idx)
+                    act_idx = int(q_vec.masked_fill(~mask, -1e9).argmax())
+                    work_snap = previews[act_idx]
+                    work_snap = replace(
+                        work_snap,
+                        candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
+                    )
 
     stats = {
         "mean_reward": reward_sum / max(rollout_steps, 1),
