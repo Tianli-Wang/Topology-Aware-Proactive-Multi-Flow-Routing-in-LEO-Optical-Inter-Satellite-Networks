@@ -613,21 +613,21 @@ class RoutingEnv:
         switch_protocol: str,
         channel_slots: int | None,
         action: Action,
-    ) -> tuple[bool, Path | None, Path | None, Counter[Edge] | None]:
-        """纯物理合法性核验：返回 (是否不变直通, 新service_path, 新target_path, 更新后槽位计数)。"""
+    ) -> tuple[bool, bool, Path | None, Path | None, Counter[Edge] | None]:
+        """纯物理合法性核验：返回 (是否合法, 是否状态不变, 新service_path, 新target_path, 新槽位计数)。"""
         if action.kind == ActionKind.KEEP:
-            return True, flow.service_path, flow.target_path, None
+            return True, True, flow.service_path, flow.target_path, None
         if action.kind == ActionKind.CANCEL and flow.target_path is not None:
             service, target = flow.service_path, None
         elif action.kind == ActionKind.ROUTE and self._valid_path(flow, action.path):
             if action.path == flow.target_path or (
                 action.path == flow.service_path and flow.target_path is None
             ):
-                return True, flow.service_path, flow.target_path, None
+                return True, True, flow.service_path, flow.target_path, None
             service = flow.service_path if switch_protocol == "make_before_break" else None
             target = action.path
         else:
-            return False, None, None, None
+            return False, False, None, None, None
 
         # 按当前流引用的差集更新槽位。新旧路径重合时依旧只占一槽。
         old_edges = set((flow.service_path or ()) + (flow.target_path or ()))
@@ -639,32 +639,35 @@ class RoutingEnv:
         if not self._fits(slots) or (
             channel_slots is not None and any(count > channel_slots for count in slots.values())
         ):
-            return False, None, None, None
-        return False, service, target, slots
+            return False, False, None, None, None
+        return True, False, service, target, slots
 
     def can_preview_action(self, snapshot: Snapshot, fid: int, action: Action) -> bool:
         """轻量物理可行性核验：仅校验几何、终端互斥与槽位上限，不拷贝万级链路快照。"""
-        ok, _, _, _ = self._validate_preview_action(
+        valid, _, _, _, _ = self._validate_preview_action(
             snapshot.flows[fid],
             snapshot.occupied_slots,
             snapshot.switch_protocol,
             snapshot.channel_slots,
             action,
         )
-        return ok
+        return valid
 
     def preview_action(self, snapshot: Snapshot, fid: int, action: Action) -> Snapshot | None:
         """在独立轮内快照核验单流动作；保留旧服务引用且不抽样 PAT。"""
         flow = snapshot.flows[fid]
-        unchanged, service, target, slots = self._validate_preview_action(
+        valid, unchanged, service, target, slots = self._validate_preview_action(
             flow,
             snapshot.occupied_slots,
             snapshot.switch_protocol,
             snapshot.channel_slots,
             action,
         )
-        if slots is None:
-            return snapshot if unchanged else None
+        if not valid:
+            return None
+        if unchanged:
+            return snapshot
+        assert slots is not None
         flows = dict(snapshot.flows)
         flows[fid] = replace(flow, service_path=service, target_path=target)
         # 尚未提交的建链只显示名义 PAT 时间。仅当占用边集合发生变化时才拷贝 links 字典。
@@ -714,14 +717,14 @@ class RoutingEnv:
         planned_paths: dict[int, tuple[Path | None, Path | None]] = {}
         for fid in order:
             flow = self.flows[fid]
-            unchanged, service, target, new_slots = self._validate_preview_action(
+            valid, _, service, target, new_slots = self._validate_preview_action(
                 flow,
                 slots,
                 self.config.switch_protocol,
                 self.channel_slots,
                 actions[fid],
             )
-            if new_slots is None and not unchanged:
+            if not valid:
                 raise ValueError(f"流 {fid} 的逐流动作违反物理掩码")
             planned_paths[fid] = (service, target)
             if new_slots is not None:
