@@ -1,4 +1,5 @@
 import { Target, apiBase, socketBase, remote } from "./Target";
+import { ExternalRuns } from "./ExternalRuns";
 import { ConfigSection } from "./ConfigSection";
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -744,6 +745,10 @@ function App() {
               {err}
             </pre>
           )}
+          {remote &&
+            ["Dashboard", "Experiments", "Training Monitor"].includes(page) && (
+              <ExternalRuns />
+            )}
           {page === "New Experiment" ? (
             <Editor
               created={(k) => {

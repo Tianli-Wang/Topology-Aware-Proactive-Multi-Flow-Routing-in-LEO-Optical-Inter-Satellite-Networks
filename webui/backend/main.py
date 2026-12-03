@@ -240,6 +240,8 @@ async def lifespan(app):
 
 
 app = FastAPI(title="RL Training Studio", lifespan=lifespan)
+from .external_runs import router as external_router
+app.include_router(external_router)
 from . import ssh_target
 app.include_router(ssh_target.router)
 hosts = {"localhost", "127.0.0.1", "::1"}
