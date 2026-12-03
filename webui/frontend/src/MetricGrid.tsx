@@ -1,9 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import { apiBase } from "./Target";
+import {
+  delayTrend,
+  metricNotes,
+  trainingTrend,
+  type Point,
+} from "./metricTrend";
 
 type Row = Record<string, unknown>;
-type Point = [number, number | null];
 const primary = [
   ["mean_reward", "Mean Reward"],
   ["explained_variance", "Explained Variance"],
@@ -17,11 +22,15 @@ function Tile({
   points,
   delay = false,
   empty,
+  metric,
+  comparable = [],
 }: {
   title: string;
   points: Point[];
   delay?: boolean;
   empty?: string;
+  metric?: string;
+  comparable?: { update: number; ms: number }[];
 }) {
   const element = useRef<HTMLDivElement>(null),
     chart = useRef<echarts.ECharts | null>(null);
@@ -83,6 +92,11 @@ function Tile({
     });
   }, [visible, points, delay]);
   const last = points.at(-1)?.[1];
+  const verdict = metric
+    ? delay
+      ? delayTrend(comparable, points)
+      : trainingTrend(metric, points)
+    : null;
   return (
     <div className="metric-tile">
       <header>
@@ -100,6 +114,13 @@ function Tile({
           <span>{empty ?? "等待训练指标"}</span>
         )}
       </div>
+      {verdict && (
+        <footer className="metric-verdict" title={metricNotes[metric!]}>
+          <strong data-tone={verdict.tone}>{verdict.label}</strong>
+          <small>{verdict.note}</small>
+          <small>{metricNotes[metric!]}</small>
+        </footer>
+      )}
     </div>
   );
 }
@@ -114,9 +135,13 @@ export function MetricGrid({
   runId?: string;
 }) {
   const [evalRows, setEval] = useState<Point[]>([]),
+    [comparable, setComparable] = useState<{ update: number; ms: number }[]>(
+      [],
+    ),
     [error, setError] = useState(false);
   useEffect(() => {
     setEval([]);
+    setComparable([]);
     setError(false);
     if (!runId) return;
     let live = true,
@@ -127,15 +152,40 @@ export function MetricGrid({
         if (!r.ok) throw Error();
         const jobs = await r.json(),
           points: Point[] = [];
+        const observations: {
+          protocol: string;
+          update: number;
+          ms: number;
+          ended: number;
+        }[] = [];
         for (const j of jobs) {
           if (j.run_id !== runId || j.status !== "COMPLETED") continue;
           const value = j.summary?.find(
             (s: Row) => s.method === "MAPPO",
           )?.mean_end_to_end_seconds_mean;
-          if (Number.isFinite(value) && Number.isFinite(j.ended))
+          if (Number.isFinite(value) && Number.isFinite(j.ended)) {
             points.push([j.ended * 1000, value * 1000]);
+            if (j.evaluation_protocol && Number.isInteger(j.checkpoint_update))
+              observations.push({
+                protocol: j.evaluation_protocol,
+                update: j.checkpoint_update,
+                ms: value * 1000,
+                ended: j.ended,
+              });
+          }
         }
         if (live) {
+          // 以最新有效评估的协议为准，并按模型 Update 而非报告完成时间比较。
+          observations.sort((a, b) => a.ended - b.ended);
+          const protocol = observations.at(-1)?.protocol;
+          const byUpdate = new Map(
+            observations
+              .filter((o) => o.protocol === protocol)
+              .map((o) => [o.update, o]),
+          );
+          setComparable(
+            [...byUpdate.values()].sort((a, b) => a.update - b.update),
+          );
           setEval(points.sort((a, b) => a[0] - b[0]));
           setError(false);
         }
@@ -174,12 +224,14 @@ export function MetricGrid({
     <>
       <div className="metric-grid" aria-label="核心训练与评估指标">
         {series.slice(0, 5).map((s) => (
-          <Tile key={s.key} title={s.title} points={s.points} />
+          <Tile key={s.key} title={s.title} points={s.points} metric={s.key} />
         ))}
         <Tile
           title="Evaluation E2E Delay"
           points={evaluations ?? evalRows}
           delay
+          metric="evaluation_delay"
+          comparable={comparable}
           empty={error ? "评估数据读取失败" : "暂无有效的独立评估时延"}
         />
       </div>

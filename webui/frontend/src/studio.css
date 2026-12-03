@@ -263,3 +263,22 @@ aside {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
+.metric-verdict {
+  display: grid;
+  gap: 3px;
+  border-top: 1px solid #293649;
+  padding-top: 8px;
+  font-size: 12px;
+}
+.metric-verdict strong[data-tone="positive"] {
+  color: #79d9a8;
+}
+.metric-verdict strong[data-tone="negative"] {
+  color: #ffab91;
+}
+.metric-verdict strong[data-tone="neutral"] {
+  color: #b9d0e7;
+}
+.metric-verdict small {
+  font-size: 11px;
+}

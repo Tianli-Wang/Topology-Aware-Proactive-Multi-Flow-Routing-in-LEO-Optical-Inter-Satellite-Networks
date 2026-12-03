@@ -241,8 +241,10 @@ async def lifespan(app):
 
 app = FastAPI(title="RL Training Studio", lifespan=lifespan)
 from .external_runs import router as external_router
+
 app.include_router(external_router)
 from . import ssh_target
+
 app.include_router(ssh_target.router)
 hosts = {"localhost", "127.0.0.1", "::1"}
 
@@ -637,6 +639,9 @@ def dispatch_evaluation():
 
 @app.get("/api/evaluations")
 def eval_list():
+    from hashlib import sha256
+    import re
+
     results = []
     for p in sorted(
         DATA.glob("*/evaluation/*/status.json"),
@@ -644,10 +649,36 @@ def eval_list():
         reverse=True,
     ):
         report = p.parent / "main_perf_report.json"
+        # 用实际评估协议分组，避免跨场景、种子和评估窗口比较时延。
+        comparison = {}
+        try:
+            request = json.loads((p.parent / "request.json").read_text(encoding="utf8"))
+            checkpoint = re.fullmatch(r"update-(\d+)\.pt", request["checkpoint"])
+            if checkpoint:
+                protocol = {
+                    k: request.get(k)
+                    for k in (
+                        "scenario",
+                        "environment",
+                        "seeds",
+                        "steps",
+                        "traffic_scale",
+                        "baseline",
+                    )
+                }
+                comparison = dict(
+                    checkpoint_update=int(checkpoint[1]),
+                    evaluation_protocol=sha256(
+                        json.dumps(protocol, sort_keys=True).encode()
+                    ).hexdigest(),
+                )
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
         results.append(
             dict(
                 id=p.parent.name,
                 run_id=p.parents[2].name,
+                **comparison,
                 **json.loads(p.read_text(encoding="utf8")),
                 summary=(
                     json.loads(report.read_text(encoding="utf8"))["summary"]
