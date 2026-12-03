@@ -115,6 +115,33 @@ def build_env_from_raw(
     return env
 
 
+def _warmup_env_with_btrdr(
+    env: RoutingEnv,
+    warmup_seconds: float,
+    order_seed: int,
+    use_lookahead: bool,
+) -> None:
+    """使用 BTRDR-Rand 将训练环境预热至稳态活跃流密度，消除空网冷启单调爬坡对 Critic 估值的干扰。"""
+    if warmup_seconds <= 0.0:
+        return
+    from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
+
+    policy = BTRDRRandPolicy(
+        order_seed=order_seed,
+        use_lookahead=use_lookahead,
+        max_paths=env.config.max_paths,
+    )
+    target_t = env.time + float(warmup_seconds)
+    max_steps = max(200, int(warmup_seconds * 12))
+    snap = env.observe()
+    for _ in range(max_steps):
+        if env.time >= target_t - 1e-9:
+            break
+        order, actions = policy.decide(env, snap)
+        res = env.step(actions, order=order, until=target_t)
+        snap = res.snapshot
+
+
 def _rollout_worker_loop(
     conn,
     raw_config: dict,
@@ -144,6 +171,7 @@ def _rollout_worker_loop(
         )
         if not env.config.event_driven:
             raise ValueError("逐流异构图 MAPPO 并行训练需要启用 event_driven")
+        _warmup_env_with_btrdr(env, cfg.warmup_seconds, worker_order_seed, cfg.use_lookahead)
         model = build_actor_critic(
             arch=cfg.arch,
             hidden_dim=cfg.hidden_dim,
@@ -224,13 +252,19 @@ class ParallelRolloutPool:
             self._single_env = build_env_from_raw(config.seed, self.raw_config)
             if not self._single_env.config.event_driven:
                 raise ValueError("逐流异构图 MAPPO 训练需要启用 event_driven")
+            _warmup_env_with_btrdr(
+                self._single_env, config.warmup_seconds, config.order_seed, config.use_lookahead
+            )
             self._single_order_rng = random.Random(config.order_seed)
         else:
             from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable
 
             self._shared_table = SharedWalkerGeometryTable(
                 self.raw_config,
-                max_start_offset_s=max(0, self.num_workers - 1) * max(0.0, self.phase_stride_s),
+                max_start_offset_s=(
+                    max(0, self.num_workers - 1) * max(0.0, self.phase_stride_s)
+                    + max(0.0, float(config.warmup_seconds))
+                ),
                 enabled=True,
             )
             ctx = multiprocessing.get_context("spawn")

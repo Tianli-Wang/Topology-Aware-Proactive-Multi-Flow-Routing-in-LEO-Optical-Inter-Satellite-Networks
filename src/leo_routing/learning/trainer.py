@@ -68,6 +68,8 @@ class TrainConfig:
     clip_mode: str = "per_flow"
     device: str = "cpu"
     compact_graph: bool | None = None
+    # 可选 BTRDR-Rand 训练预热物理时长（秒）；>0 时跳过空网 0→稳态爬坡期，避免失真 Critic 估值
+    warmup_seconds: float = 0.0
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -89,6 +91,8 @@ class TrainConfig:
         for name in ("learning_rate", "max_grad_norm"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} 必须是有限正数")
+        if not math.isfinite(self.warmup_seconds) or self.warmup_seconds < 0.0:
+            raise ValueError("warmup_seconds 必须是非负有限数")
         if self.critic_learning_rate is not None and (
             not math.isfinite(self.critic_learning_rate) or self.critic_learning_rate <= 0
         ):
