@@ -108,3 +108,109 @@ def test_random_order_respects_shared_slot_capacity():
     result = env.step({first: Action.route((edge,)), second: Action.keep()}, order=order)
     assert result.snapshot.occupied_slots == {edge: 1}
     assert result.events["invalid"] == 0
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("lookahead", [False, True])
+def test_incremental_graph_matches_rebuild(compact, lookahead):
+    """逐流比较所有特征及紧凑索引，覆盖取消、共享槽位、候选退出和空路径集。"""
+    from dataclasses import fields, replace
+    from leo_routing.learning.graph import RoundGraphCache, build_hetero_graph
+
+    shared, alternate = Edge(0, 0, 1, 0), Edge(0, 1, 1, 1)
+    env = make_round_env({shared: 8, alternate: 9},
+                         flows=[task(0), task(1), task(2)], heartbeat=1)
+    env.step({0: Action.route((shared,)), 1: Action.keep(), 2: Action.keep()}, order=(0, 1, 2))
+    state = env.observe()
+    state.candidates = {0: [(alternate,)], 1: [(shared,)], 2: [(shared,)]}
+    cache = RoundGraphCache(state)
+    choices = [(0, Action.cancel()), (2, Action.route((shared,))), (1, Action.keep())]
+    for step in range(len(choices) + 1):
+        kwargs = dict(compact_edges=compact, use_lookahead=lookahead)
+        expected = build_hetero_graph(state, **kwargs)
+        actual = build_hetero_graph(state, round_cache=cache, **kwargs)
+        for field in fields(expected):
+            left, right = getattr(expected, field.name), getattr(actual, field.name)
+            if isinstance(left, torch.Tensor):
+                assert torch.equal(left, right), field.name
+            else:
+                assert left == right, field.name
+        if step < len(choices):
+            fid, choice = choices[step]
+            after = env.preview_action(state, fid, choice)
+            cache.advance(state, after, fid)
+            state = replace(after, candidates={k: v for k, v in state.candidates.items() if k != fid})
+
+
+@pytest.mark.parametrize("clip_mode", ["per_flow", "joint"])
+def test_packed_rollout_update_matches_unpacked(clip_mode):
+    """验证 Worker 侧 PackedRollout 打包更新与原始 Rollout 更新参数和诊断严格数值等价。"""
+    from copy import deepcopy
+    from leo_routing.learning.batching import pack_rollout_for_ipc
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import update_mappo_from_rollouts
+    from leo_routing.learning.trainer import TrainConfig, collect_rollout, split_actor_critic_params
+
+    edge = Edge(0, 0, 1, 0)
+    alt = Edge(0, 1, 1, 1)
+    env0 = make_round_env({edge: 8, alt: 9}, flows=[task(0), task(1)], heartbeat=1)
+    env1 = make_round_env({edge: 8, alt: 9}, flows=[task(0), task(1)], heartbeat=2)
+
+    torch.manual_seed(11)
+    m_ref = build_actor_critic(arch="r3_hetero", hidden_dim=16)
+    m_pack = deepcopy(m_ref)
+
+    cfg = TrainConfig(
+        rollout_steps=3,
+        updates=1,
+        epochs=2,
+        hidden_dim=16,
+        order_mode="random",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        clip_mode=clip_mode,
+        device="cpu",
+    )
+    r0 = collect_rollout(env0, m_ref, 3, cfg, random.Random(3))
+    r1 = collect_rollout(env1, m_ref, 3, cfg, random.Random(5))
+    packed = [
+        pack_rollout_for_ipc(r, arch=cfg.arch, clip_mode=cfg.clip_mode, chunk_size=2)
+        for r in (r0, r1)
+    ]
+
+    ap_ref, cp_ref = split_actor_critic_params(m_ref)
+    ao_ref = torch.optim.Adam(ap_ref, lr=cfg.learning_rate)
+    co_ref = torch.optim.Adam(cp_ref, lr=cfg.learning_rate)
+    diag_ref = update_mappo_from_rollouts(
+        m_ref, ao_ref, co_ref, ap_ref, cp_ref, [r0, r1], cfg, chunk_size=2
+    )
+
+    ap_pack, cp_pack = split_actor_critic_params(m_pack)
+    ao_pack = torch.optim.Adam(ap_pack, lr=cfg.learning_rate)
+    co_pack = torch.optim.Adam(cp_pack, lr=cfg.learning_rate)
+    diag_pack = update_mappo_from_rollouts(
+        m_pack, ao_pack, co_pack, ap_pack, cp_pack, packed, cfg, chunk_size=2
+    )
+
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_pack.named_parameters()):
+        assert n1 == n2
+        torch.testing.assert_close(p1, p2, atol=1e-5, rtol=1e-5)
+
+    for key in (
+        "loss",
+        "actor_loss",
+        "value_loss",
+        "entropy",
+        "actor_gradient_norm",
+        "critic_gradient_norm",
+        "clip_fraction",
+        "approx_kl",
+        "joint_log_ratio_abs_mean",
+        "mean_k_flows",
+        "mean_candidates_per_flow",
+        "masked_candidate_ratio",
+        "only_keep_ratio",
+        "only_keep_or_cancel_ratio",
+    ):
+        assert diag_pack[key] == pytest.approx(diag_ref[key], abs=1e-5, rel=1e-5), key
+    assert diag_pack["clip_fraction_by_k"] == diag_ref["clip_fraction_by_k"]

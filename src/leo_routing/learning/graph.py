@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 import math
 
@@ -256,6 +257,95 @@ def compute_endpoint_avail_ratios(snapshot: Snapshot) -> dict[int, float]:
     }
 
 
+def _cached_path_readiness(
+    snapshot: Snapshot,
+    path: tuple,
+    *,
+    use_lookahead: bool,
+    readiness_cache: dict | None,
+) -> dict[str, float]:
+    """在同一决策快照时刻内，按路径与逐跳 PAT 状态缓存 FOU-PAT 就绪特征，避免重复数值积分。"""
+    if readiness_cache is None or not path:
+        return path_readiness_features(snapshot, path, use_lookahead=use_lookahead)
+    state_sig = tuple(
+        (
+            st.status,
+            snapshot.pat_elapsed_s.get(e, 0.0) if st.status == LinkStatus.PAT else 0.0,
+            (
+                st.remaining_pat
+                if (st.status == LinkStatus.PAT and snapshot.pat_descriptors.get(e) is None)
+                else 0.0
+            ),
+        )
+        for e in path
+        for st in (snapshot.links[e],)
+    )
+    key = (snapshot.time, snapshot.horizon, use_lookahead, path, state_sig)
+    cached = readiness_cache.get(key)
+    if cached is None:
+        cached = path_readiness_features(snapshot, path, use_lookahead=use_lookahead)
+        readiness_cache[key] = cached
+    return cached
+
+
+class RoundGraphCache:
+    """同一决策事件内复用特征行和轮首关联表，每个事件单独创建。"""
+
+    def __init__(self, snapshot: Snapshot):
+        self.edge_rows = {}
+        self.flow_rows = {}
+        self.path_rows = {}
+        self.paths_by_edge = defaultdict(set)
+        self.targets_by_edge = defaultdict(set)
+        self.base = None
+        self.base_edges = ()
+        self.acted = set()
+        for fid, flow in snapshot.flows.items():
+            for edge in flow.target_path or ():
+                self.targets_by_edge[edge].add(fid)
+
+    def advance(self, before: Snapshot, after: Snapshot, fid: int):
+        """轮内预演只改动该流新旧引用上的资源，其他流的路径行可直接复用。"""
+        self.acted.add(fid)
+        old, new = before.flows[fid], after.flows[fid]
+        if before is after:
+            return
+        self.flow_rows.pop(fid, None)
+        for edge in new.target_path or ():
+            self.targets_by_edge[edge].add(fid)
+        edges = set(old.service_path or ()).union(old.target_path or (),
+                                                 new.service_path or (), new.target_path or ())
+        for edge in edges:
+            if (before.links[edge] == after.links[edge]
+                    and before.occupied_slots.get(edge) == after.occupied_slots.get(edge)
+                    and before.active_slots.get(edge) == after.active_slots.get(edge)):
+                continue
+            self.edge_rows.pop(edge, None)
+            for key in self.paths_by_edge[edge]:
+                self.path_rows.pop(key, None)
+            for owner in self.targets_by_edge[edge]:
+                self.flow_rows.pop(owner, None)
+
+    def relations(self, edge_to_idx):
+        """从轮首图筛去已决策流的候选关联，再映射到当前紧凑图的连续编号。"""
+        base = self.base
+        pending = torch.tensor([fid not in self.acted for fid in base.flow_ids], dtype=torch.bool)
+        paths = pending[base.path_owner_flow]
+        demands = pending[base.demand_flow_idx]
+        hops = paths[base.pe_path_idx]
+        edge_map = torch.tensor([edge_to_idx.get(e, -1) for e in self.base_edges], dtype=torch.long)
+        return dict(
+            path_owner_flow=base.path_owner_flow[paths],
+            path_action_slot=base.path_action_slot[paths],
+            pe_path_idx=(paths.long().cumsum(0) - 1)[base.pe_path_idx[hops]],
+            pe_edge_idx=edge_map[base.pe_edge_idx[hops]],
+            pe_demand_idx=(demands.long().cumsum(0) - 1)[base.pe_demand_idx[hops]],
+            pe_features=base.pe_features[hops],
+            demand_flow_idx=base.demand_flow_idx[demands],
+            demand_edge_idx=edge_map[base.demand_edge_idx[demands]],
+        )
+
+
 def build_hetero_graph(
     snapshot: Snapshot,
     *,
@@ -263,6 +353,8 @@ def build_hetero_graph(
     use_lookahead: bool = True,
     compact_edges: bool = False,
     endpoint_avail_ratios: dict[int, float] | None = None,
+    readiness_cache: dict | None = None,
+    round_cache: RoundGraphCache | None = None,
 ) -> HeteroGraphInput:
     """将当前快照构建为支持式(29)–(30)双通路消息传递的异构拓扑信息图。
 
@@ -365,28 +457,33 @@ def build_hetero_graph(
                 node_total_edges[n] = node_total_edges.get(n, 0) + 1
                 if avail:
                     node_avail_edges[n] = node_avail_edges.get(n, 0) + 1
-        used = snapshot.occupied_slots.get(e, 0)
-        srv = snapshot.active_slots.get(e, 0)
-        desc = snapshot.pat_descriptors.get(e)
-        elapsed = snapshot.pat_elapsed_s.get(e, 0.0) if state.status == LinkStatus.PAT else 0.0
-        omega = max(0.0, snapshot.angular_rate_rad_s.get(e, 0.0))
-        lifetime = snapshot.future_lifetime.get(e, 0.0) if use_lookahead else 0.0
-        edge_rows.append([
-            float(state.status == LinkStatus.OFF),
-            float(state.status == LinkStatus.PAT),
-            float(state.status == LinkStatus.ACTIVE),
-            math.log1p(elapsed),
-            min(state.remaining_pat / horizon, 10.0),
-            desc.scan_success_prob if desc is not None else 1.0,
-            snapshot.distance_m.get(e, 0.0) / 1e7,
-            math.log1p(omega * 1000.0),
-            srv / slot_denom,
-            used / slot_denom,
-            max(0, channel_slots - used) / slot_denom,
-            min(lifetime / horizon, 1.0),
-            float(avail),
-            float(e.i in snapshot.ground_nodes or e.j in snapshot.ground_nodes),
-        ])
+        row = round_cache.edge_rows.get(e) if round_cache is not None else None
+        if row is None:
+            used = snapshot.occupied_slots.get(e, 0)
+            srv = snapshot.active_slots.get(e, 0)
+            desc = snapshot.pat_descriptors.get(e)
+            elapsed = snapshot.pat_elapsed_s.get(e, 0.0) if state.status == LinkStatus.PAT else 0.0
+            omega = max(0.0, snapshot.angular_rate_rad_s.get(e, 0.0))
+            lifetime = snapshot.future_lifetime.get(e, 0.0) if use_lookahead else 0.0
+            row = [
+                float(state.status == LinkStatus.OFF),
+                float(state.status == LinkStatus.PAT),
+                float(state.status == LinkStatus.ACTIVE),
+                math.log1p(elapsed),
+                min(state.remaining_pat / horizon, 10.0),
+                desc.scan_success_prob if desc is not None else 1.0,
+                snapshot.distance_m.get(e, 0.0) / 1e7,
+                math.log1p(omega * 1000.0),
+                srv / slot_denom,
+                used / slot_denom,
+                max(0, channel_slots - used) / slot_denom,
+                min(lifetime / horizon, 1.0),
+                float(avail),
+                float(e.i in snapshot.ground_nodes or e.j in snapshot.ground_nodes),
+            ]
+            if round_cache is not None:
+                round_cache.edge_rows[e] = row
+        edge_rows.append(row)
         t0, t1 = e.endpoints
         edge_term_rows.append([terminal_to_idx[t0], terminal_to_idx[t1]])
 
@@ -419,57 +516,72 @@ def build_hetero_graph(
 
     for f_idx, (fid, flow) in enumerate(sorted(snapshot.flows.items())):
         flow_ids.append(fid)
-        if ep_ratios is not None:
-            src_ratio = ep_ratios.get(flow.source, 0.0)
-            dst_ratio = ep_ratios.get(flow.destination, 0.0)
-        else:
-            src_ratio = node_avail_edges.get(flow.source, 0) / max(1, node_total_edges.get(flow.source, 1))
-            dst_ratio = node_avail_edges.get(flow.destination, 0) / max(1, node_total_edges.get(flow.destination, 1))
-        if flow.service_path and use_lookahead:
-            srv_min_life = min(snapshot.future_lifetime.get(e, 0.0) for e in flow.service_path)
-            srv_life_norm = min(srv_min_life / horizon, 1.0)
-        else:
-            srv_life_norm = 0.0
-        if flow.target_path:
-            tar_readiness = path_readiness_features(snapshot, flow.target_path, use_lookahead=use_lookahead)
-            tar_life_norm = min(tar_readiness["min_lifetime_s"] / horizon, 1.0)
-            tar_ready_prob = tar_readiness["ready_prob"]
-            tar_exp_ready_log = math.log1p(tar_readiness["expected_ready_s"])
-            tar_p90_ready_log = math.log1p(tar_readiness["p90_ready_s"])
-        else:
-            tar_life_norm = 0.0
-            tar_ready_prob = 0.0
-            tar_exp_ready_log = 0.0
-            tar_p90_ready_log = 0.0
-        flow_rows.append([
-            flow.remaining_data / flow.total_data,
-            math.log1p(flow.rate) / 20.0,
-            math.log1p(max(flow.remaining_data / flow.rate, 0.0)),
-            math.log1p(max(snapshot.time - flow.arrival_time, 0.0)),
-            float(flow.service_path is None and not flow.ever_served),
-            float(flow.service_path is not None),
-            float(flow.service_path is None and flow.ever_served),
-            float(flow.target_path is not None),
-            src_ratio,
-            dst_ratio,
-            srv_life_norm,
-            tar_life_norm,
-            tar_ready_prob,
-            tar_exp_ready_log,
-            tar_p90_ready_log,
-        ])
+        row = round_cache.flow_rows.get(fid) if round_cache is not None else None
+        if row is None:
+            if ep_ratios is not None:
+                src_ratio = ep_ratios.get(flow.source, 0.0)
+                dst_ratio = ep_ratios.get(flow.destination, 0.0)
+            else:
+                src_ratio = node_avail_edges.get(flow.source, 0) / max(1, node_total_edges.get(flow.source, 1))
+                dst_ratio = node_avail_edges.get(flow.destination, 0) / max(1, node_total_edges.get(flow.destination, 1))
+            if flow.service_path and use_lookahead:
+                srv_min_life = min(snapshot.future_lifetime.get(e, 0.0) for e in flow.service_path)
+                srv_life_norm = min(srv_min_life / horizon, 1.0)
+            else:
+                srv_life_norm = 0.0
+            if flow.target_path:
+                tar_readiness = _cached_path_readiness(
+                    snapshot,
+                    flow.target_path,
+                    use_lookahead=use_lookahead,
+                    readiness_cache=readiness_cache,
+                )
+                tar_life_norm = min(tar_readiness["min_lifetime_s"] / horizon, 1.0)
+                tar_ready_prob = tar_readiness["ready_prob"]
+                tar_exp_ready_log = math.log1p(tar_readiness["expected_ready_s"])
+                tar_p90_ready_log = math.log1p(tar_readiness["p90_ready_s"])
+            else:
+                tar_life_norm = 0.0
+                tar_ready_prob = 0.0
+                tar_exp_ready_log = 0.0
+                tar_p90_ready_log = 0.0
+            row = [
+                flow.remaining_data / flow.total_data,
+                math.log1p(flow.rate) / 20.0,
+                math.log1p(max(flow.remaining_data / flow.rate, 0.0)),
+                math.log1p(max(snapshot.time - flow.arrival_time, 0.0)),
+                float(flow.service_path is None and not flow.ever_served),
+                float(flow.service_path is not None),
+                float(flow.service_path is None and flow.ever_served),
+                float(flow.target_path is not None),
+                src_ratio,
+                dst_ratio,
+                srv_life_norm,
+                tar_life_norm,
+                tar_ready_prob,
+                tar_exp_ready_log,
+                tar_p90_ready_log,
+            ]
+            if round_cache is not None:
+                round_cache.flow_rows[fid] = row
+        flow_rows.append(row)
         options: list[Action] = [Action.keep()]
         can_cancel = bool(allow_cancel and flow.target_path is not None)
         has_cancel_list.append(can_cancel)
         if can_cancel:
             options.append(Action.cancel())
 
-        unique_paths = dict.fromkeys(snapshot.candidates.get(fid, []))
-        valid_paths = [
-            p for p in unique_paths
-            if p and all(snapshot.available.get(e, False) for e in p)
-            and (p != flow.target_path and (p != flow.service_path or flow.target_path is not None))
-        ]
+        if round_cache is not None and round_cache.base is not None:
+            # 预演只改变已行动流的服务/目标路径；其他流的候选顺序和几何可见性固定。
+            original = round_cache.base.actions[f_idx]
+            valid_paths = () if fid in round_cache.acted else (a.path for a in original if a.path)
+        else:
+            unique_paths = dict.fromkeys(snapshot.candidates.get(fid, []))
+            valid_paths = [
+                p for p in unique_paths
+                if p and all(snapshot.available.get(e, False) for e in p)
+                and (p != flow.target_path and (p != flow.service_path or flow.target_path is not None))
+            ]
         srv_set = set(flow.service_path or ())
         tar_set = set(flow.target_path or ())
 
@@ -481,29 +593,46 @@ def build_hetero_graph(
             path_action_slot.append(slot)
             hops = len(path)
             denom = max(hops, 1)
-            dist_sum = sum(snapshot.distance_m.get(e, 0.0) for e in path)
-            lat_s = dist_sum / snapshot.light_speed + hops * snapshot.relay_processing_s
-            readiness = path_readiness_features(snapshot, path, use_lookahead=use_lookahead)
-            min_rem_cap = min(
-                max(0, channel_slots - snapshot.occupied_slots.get(e, 0)) / slot_denom
-                for e in path
-            )
-            path_rows.append([
-                hops / 10.0,
-                dist_sum / 1e7,
-                lat_s,
-                sum(snapshot.links[e].status == LinkStatus.ACTIVE for e in path) / denom,
-                sum(snapshot.links[e].status == LinkStatus.PAT for e in path) / denom,
-                sum(snapshot.links[e].status == LinkStatus.OFF for e in path) / denom,
-                min_rem_cap,
-                readiness["ready_prob"],
-                math.log1p(readiness["expected_ready_s"]),
-                math.log1p(readiness["p90_ready_s"]),
-                min(readiness["min_lifetime_s"] / horizon, 1.0),
-                float(all(snapshot.links[e].status == LinkStatus.ACTIVE for e in path)),
-                float(any(e in srv_set for e in path)),
-                float(any(e in tar_set for e in path)),
-            ])
+            key = (fid, path)
+            row = round_cache.path_rows.get(key) if round_cache is not None else None
+            if row is None:
+                dist_sum = sum(snapshot.distance_m.get(e, 0.0) for e in path)
+                lat_s = dist_sum / snapshot.light_speed + hops * snapshot.relay_processing_s
+                readiness = _cached_path_readiness(
+                    snapshot,
+                    path,
+                    use_lookahead=use_lookahead,
+                    readiness_cache=readiness_cache,
+                )
+                min_rem_cap = min(
+                    max(0, channel_slots - snapshot.occupied_slots.get(e, 0)) / slot_denom
+                    for e in path
+                )
+                row = [
+                    hops / 10.0,
+                    dist_sum / 1e7,
+                    lat_s,
+                    sum(snapshot.links[e].status == LinkStatus.ACTIVE for e in path) / denom,
+                    sum(snapshot.links[e].status == LinkStatus.PAT for e in path) / denom,
+                    sum(snapshot.links[e].status == LinkStatus.OFF for e in path) / denom,
+                    min_rem_cap,
+                    readiness["ready_prob"],
+                    math.log1p(readiness["expected_ready_s"]),
+                    math.log1p(readiness["p90_ready_s"]),
+                    min(readiness["min_lifetime_s"] / horizon, 1.0),
+                    float(all(snapshot.links[e].status == LinkStatus.ACTIVE for e in path)),
+                    float(any(e in srv_set for e in path)),
+                    float(any(e in tar_set for e in path)),
+                ]
+                if round_cache is not None:
+                    round_cache.path_rows[key] = row
+                    if round_cache.base is None:
+                        for edge in path:
+                            round_cache.paths_by_edge[edge].add(key)
+            path_rows.append(row)
+            # 候选路径只会随已决策流退出，余下路径的逐跳关系沿用轮首表。
+            if round_cache is not None and round_cache.base is not None:
+                continue
             for hop_pos, e in enumerate(path):
                 e_idx = edge_to_idx[e]
                 key = (f_idx, e_idx)
@@ -542,7 +671,23 @@ def build_hetero_graph(
         math.log1p(interrupted),
     ], dtype=torch.float32)
 
-    return HeteroGraphInput(
+    if round_cache is not None and round_cache.base is not None:
+        relations = round_cache.relations(edge_to_idx)
+    else:
+        relations = dict(
+            path_owner_flow=torch.tensor(path_owner_flow, dtype=torch.long),
+            path_action_slot=torch.tensor(path_action_slot, dtype=torch.long),
+            pe_path_idx=torch.tensor(pe_path_idx, dtype=torch.long),
+            pe_edge_idx=torch.tensor(pe_edge_idx, dtype=torch.long),
+            pe_demand_idx=torch.tensor(pe_demand_idx, dtype=torch.long),
+            pe_features=(
+                torch.tensor(pe_feat_rows, dtype=torch.float32)
+                if pe_feat_rows else torch.zeros((0, HETERO_PATH_EDGE_DIM), dtype=torch.float32)
+            ),
+            demand_flow_idx=torch.tensor(demand_flow_idx, dtype=torch.long),
+            demand_edge_idx=torch.tensor(demand_edge_idx, dtype=torch.long),
+        )
+    graph = HeteroGraphInput(
         flow_features=(
             torch.tensor(flow_rows, dtype=torch.float32)
             if flow_rows else torch.zeros((0, HETERO_FLOW_DIM), dtype=torch.float32)
@@ -556,18 +701,12 @@ def build_hetero_graph(
         global_features=global_features,
         flow_ids=tuple(flow_ids),
         actions=tuple(action_lists),
-        path_owner_flow=torch.tensor(path_owner_flow, dtype=torch.long),
-        path_action_slot=torch.tensor(path_action_slot, dtype=torch.long),
-        pe_path_idx=torch.tensor(pe_path_idx, dtype=torch.long),
-        pe_edge_idx=torch.tensor(pe_edge_idx, dtype=torch.long),
-        pe_demand_idx=torch.tensor(pe_demand_idx, dtype=torch.long),
-        pe_features=(
-            torch.tensor(pe_feat_rows, dtype=torch.float32)
-            if pe_feat_rows else torch.zeros((0, HETERO_PATH_EDGE_DIM), dtype=torch.float32)
-        ),
-        demand_flow_idx=torch.tensor(demand_flow_idx, dtype=torch.long),
-        demand_edge_idx=torch.tensor(demand_edge_idx, dtype=torch.long),
+        **relations,
         edge_terminal_idx=edge_terminal_idx,
         flow_counts=(len(flow_ids), waiting, interrupted),
         has_cancel=tuple(has_cancel_list),
     )
+    if round_cache is not None and round_cache.base is None:
+        round_cache.base = graph
+        round_cache.base_edges = tuple(edge_to_idx)
+    return graph

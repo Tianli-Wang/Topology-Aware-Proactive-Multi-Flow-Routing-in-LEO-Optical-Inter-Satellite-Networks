@@ -25,6 +25,7 @@ from leo_routing.core.models import ActionKind
 from leo_routing.core.progress import make_progress
 from .graph import (
     HETERO_EDGE_DIM,
+    RoundGraphCache,
     HETERO_FLOW_DIM,
     build_hetero_graph,
     compute_endpoint_avail_ratios,
@@ -155,6 +156,8 @@ def sample_round(
     arch: str = "r3_hetero",
     use_lookahead: bool = True,
     compact_edges: bool | None = None,
+    readiness_cache: dict | None = None,
+    round_cache: RoundGraphCache | None = None,
 ):
     """按给定轮内顺位逐流生成动作，每步后立即刷新临时资源记录与图消息。"""
     del arch
@@ -171,15 +174,25 @@ def sample_round(
             )
         )
     ep_ratios = compute_endpoint_avail_ratios(snapshot) if use_compact else None
+    # 同一决策轮内各流共享就绪特征缓存，避免未变动路径重复执行 FOU-PAT 数值积分
+    local_readiness_cache = readiness_cache if readiness_cache is not None else {}
+    if round_cache is None:
+        round_cache = RoundGraphCache(snapshot)
     actions, samples = {}, []
     for fid in order:
-        graph = build_hetero_graph(
-            snapshot,
-            allow_cancel=True,
-            use_lookahead=use_lookahead,
-            compact_edges=use_compact,
-            endpoint_avail_ratios=ep_ratios,
-        )
+        # 训练时集中 Critic 已使用相同轮首快照构图，首个 Actor 可直接读取。
+        if not actions and round_cache.base is not None:
+            graph = round_cache.base
+        else:
+            graph = build_hetero_graph(
+                snapshot,
+                allow_cancel=True,
+                use_lookahead=use_lookahead,
+                compact_edges=use_compact,
+                endpoint_avail_ratios=ep_ratios,
+                readiness_cache=local_readiness_cache,
+                round_cache=round_cache,
+            )
         index = graph.flow_ids.index(fid)
         options = graph.actions[index]
         previews = [env.preview_action(snapshot, fid, option) for option in options]
@@ -224,6 +237,7 @@ def sample_round(
             )
         )
         actions[fid] = options[action_index]
+        round_cache.advance(snapshot, previews[action_index], fid)
         snapshot = previews[action_index]
         # 已行动流只保留本轮确定的占用引用，撤去其未选候选需求，防止干扰后续流。
         snapshot = replace(
@@ -240,8 +254,9 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
     if order_rng is None:
         order_rng = random.Random(cfg.order_seed)
     with torch.no_grad():
+        # 直接接力 env.step() 返回的 result.snapshot，消除每步重复调用 env.observe()
+        snapshot = env.observe()
         for _ in range(length):
-            snapshot = env.observe()
             if cfg.btrdr_candidates:
                 t_cand = perf_counter()
                 snapshot = btrdr_candidate_snapshot(
@@ -259,11 +274,15 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 if cfg.compact_graph is None
                 else cfg.compact_graph
             )
+            step_readiness_cache: dict = {}
+            round_cache = RoundGraphCache(snapshot)
             graph = build_hetero_graph(
                 snapshot,
                 allow_cancel=True,
                 use_lookahead=cfg.use_lookahead,
                 compact_edges=use_compact,
+                readiness_cache=step_readiness_cache,
+                round_cache=round_cache,
             )
             # 集中 Critic 在抽取排列前读取轮首全网图，自然对均匀排列取期望。
             rollout.values.append(float(model.value(graph)))
@@ -277,6 +296,8 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 arch=cfg.arch,
                 use_lookahead=cfg.use_lookahead,
                 compact_edges=use_compact,
+                readiness_cache=step_readiness_cache,
+                round_cache=round_cache,
             )
             rollout.round_decode_ms.append((perf_counter() - t_start) * 1000.0)
             result = env.step(actions, order=order, discount_rate=cfg.discount_rate)
@@ -286,8 +307,11 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
             if result.terminated or result.truncated:
                 raise RuntimeError("持续运行训练器要求环境不在 rollout 内终止或截断")
             rollout.graphs.append(graph)
+            # 优先复用 step() 已生成的快照；兼容未返回 snapshot 字段的轻量测试替身环境
+            next_snapshot = getattr(result, "snapshot", None)
+            snapshot = next_snapshot if next_snapshot is not None else env.observe()
         # 片段截断时利用末端真实下一状态的 Critic 估值补全后续回报（Bootstrap）。
-        last_snapshot = env.observe()
+        last_snapshot = snapshot
         if cfg.btrdr_candidates:
             last_snapshot = btrdr_candidate_snapshot(
                 last_snapshot,

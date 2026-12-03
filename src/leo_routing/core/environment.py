@@ -55,6 +55,10 @@ class RoutingEnv:
         self.channel_slots = config.channel_slots
         if self.channel_slots is None and config.event_driven:
             self.channel_slots = 4
+        # 帧级可见边排序缓存：同一几何帧内 frame_data["edges"] 身份不变时避免每步重排上万条链路
+        self._cached_frame_edges_ref: object | None = None
+        self._cached_frame_edges_set: set[Edge] = set()
+        self._cached_frame_edges_sorted: tuple[Edge, ...] = ()
         self.reset()
 
     def reset(self, seed: int | None = None) -> Snapshot:
@@ -62,6 +66,9 @@ class RoutingEnv:
         self.time = 0.0
         self.step_index = 0
         self.links = {edge: LinkState(edge=edge) for edge in self.geometry.edges}
+        self._cached_frame_edges_ref = None
+        self._cached_frame_edges_set = set()
+        self._cached_frame_edges_sorted = ()
         # 只在真实占用边上推进物理状态；数万条候选 OFF 边不需要逐事件扫描。
         self._occupied: set[Edge] = set()
         self.flows: dict[int, Flow] = {}
@@ -155,7 +162,7 @@ class RoutingEnv:
             frame_data = frame_provider(
                 self.time, self.config.lookahead, self.config.pat_duration, self._fou_model
             )
-            edges = set(frame_data["edges"]) | self._occupied
+            frame_edges = frame_data["edges"]
             available = frame_data["available"]
             distances = frame_data["distance_m"]
             angular_rates = frame_data["angular_rate_rad_s"]
@@ -163,8 +170,24 @@ class RoutingEnv:
             nominal = frame_data["pat_duration_s"]
             pat_descriptors = frame_data["pat_descriptors"]
             btrdr_frame = frame_data.get("btrdr_frame")
-            for e in edges:
-                self._ensure_link(e)
+            if frame_edges is not self._cached_frame_edges_ref:
+                # 仅在几何帧切换时重建帧边集合与排序结果，并对新帧边按需注册
+                frame_set = set(frame_edges)
+                for e in frame_edges:
+                    self._ensure_link(e)
+                self._cached_frame_edges_ref = frame_edges
+                self._cached_frame_edges_set = frame_set
+                self._cached_frame_edges_sorted = tuple(sorted(frame_set))
+
+            frame_set = self._cached_frame_edges_set
+            extra_occupied = [e for e in self._occupied if e not in frame_set]
+            if extra_occupied:
+                for e in extra_occupied:
+                    self._ensure_link(e)
+                ordered_edges = sorted(frame_set | self._occupied)
+            else:
+                ordered_edges = self._cached_frame_edges_sorted
+
             for e in self._occupied:
                 if e not in available:
                     available[e] = self.geometry.available(e, self.time)
@@ -199,7 +222,7 @@ class RoutingEnv:
 
             # 仅为可见/占用边构造独立 LinkState 副本（无需 deepcopy 上万 OFF 边）
             links = {}
-            for e in sorted(edges):
+            for e in ordered_edges:
                 orig = self.links[e]
                 links[e] = LinkState(e, orig.status, orig.remaining_pat)
         else:
