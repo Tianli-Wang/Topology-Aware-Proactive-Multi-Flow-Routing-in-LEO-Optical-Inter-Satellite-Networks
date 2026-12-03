@@ -1,23 +1,30 @@
 #!/usr/bin/env bash
-# qx-server 大规模 Phase 3 仿真启动脚本（NUMA 绑定 + 单线程 BLAS/PyTorch 限流）
+# qx-server 大规模 Phase 3 仿真启动脚本（NUMA 绑定 + PCI_BUS_ID GPU 锁定 + 单线程 BLAS/PyTorch 限流）
 # 用法示例：
-#   GPU_ID=4 NUMA_NODE=1 WORKERS=24 bash scripts/run_phase3_server.sh medium
+#   GPU_ID=4 NUMA_NODE=1 WORKERS=48 bash scripts/run_phase3_server.sh medium
 # 可选环境变量：
-#   RUN_COMPUTE_DELAY=1  启用 Main-Perf 计入计算延迟对照评估
-#   RUN_PROTO_ORDER=1    启用 Proto-Order（Seq-Arrival / Joint-Clip / Parallel-Arb / Cent-Joint）训练与评估
+#   OUT_ROOT=...                  自定义输出根目录（默认带时间戳与进程 PID，防止多路并发启动撞目录）
+#   NUMA_MEM_POLICY=preferred     NUMA 内存分配策略：preferred（优先本节点，默认）或 membind（严格本节点）
+#   RUN_COMPUTE_DELAY=1           启用 Main-Perf 计入计算延迟对照评估
+#   RUN_PROTO_ORDER=1             启用 Proto-Order（Seq-Arrival / Joint-Clip / Parallel-Arb / Cent-Joint）训练与评估
 
 set -euo pipefail
 
 TIER="${1:-medium}"
 GPU_ID="${GPU_ID:-4}"
 NUMA_NODE="${NUMA_NODE:-1}"
+# 默认采用 preferred 内存策略，避免某节点 page cache 未回收时严格 membind 误触 OOM
+NUMA_MEM_POLICY="${NUMA_MEM_POLICY:-preferred}"
 WORKERS="${WORKERS:-24}"
 SEEDS="${SEEDS:-7 17 42 73 101}"
 RUN_COMPUTE_DELAY="${RUN_COMPUTE_DELAY:-1}"
 RUN_PROTO_ORDER="${RUN_PROTO_ORDER:-1}"
 CONFIG="configs/v12_phase3_mega_${TIER}.json"
-OUT_ROOT="outputs/phase3_${TIER}_$(date +%Y%m%d_%H%M%S)"
+# 支持外部覆写 OUT_ROOT；默认拼入 _p$$，避免多路同时启动写入同一目录
+OUT_ROOT="${OUT_ROOT:-outputs/phase3_${TIER}_$(date +%Y%m%d_%H%M%S)_p$$}"
 
+# 强制按 PCIe 总线顺序编号 GPU，确保 GPU_ID 与 nvidia-smi 编号一致（避免 PyTorch 默认 FASTEST_FIRST 漂移）
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export CUDA_VISIBLE_DEVICES="${GPU_ID}"
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
@@ -25,11 +32,20 @@ export OPENBLAS_NUM_THREADS=1
 
 RUN_PREFIX=""
 if command -v numactl >/dev/null 2>&1; then
-  RUN_PREFIX="numactl --cpunodebind=${NUMA_NODE} --membind=${NUMA_NODE}"
+  if [ "${NUMA_MEM_POLICY}" = "membind" ]; then
+    # 严格绑定 CPU 与内存到指定 NUMA 节点
+    RUN_PREFIX="numactl --cpunodebind=${NUMA_NODE} --membind=${NUMA_NODE}"
+  elif [ "${NUMA_MEM_POLICY}" = "preferred" ]; then
+    # 绑定 CPU 到指定 NUMA 节点，优先使用本地内存并在不足时允许跨节点回退
+    RUN_PREFIX="numactl --cpunodebind=${NUMA_NODE} --preferred=${NUMA_NODE}"
+  else
+    echo "错误：不支持的 NUMA_MEM_POLICY=${NUMA_MEM_POLICY}（仅支持 preferred 或 membind）" >&2
+    exit 1
+  fi
 fi
 
 echo "=== Phase 3 服务器运行配置 ==="
-echo "Tier=${TIER} | Config=${CONFIG} | GPU=${GPU_ID} | NUMA=${NUMA_NODE} | Workers=${WORKERS}"
+echo "Tier=${TIER} | Config=${CONFIG} | GPU=${GPU_ID} | CUDA_DEVICE_ORDER=${CUDA_DEVICE_ORDER} | NUMA=${NUMA_NODE} (${NUMA_MEM_POLICY}) | Workers=${WORKERS}"
 echo "Output Root=${OUT_ROOT}"
 mkdir -p "${OUT_ROOT}"
 
