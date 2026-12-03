@@ -49,6 +49,7 @@ from .batching import (
     _split_event_sample_spans,
     _split_graph_indices,
     pack_rollout_for_ipc,
+    resolve_chunk_limits,
 )
 from .hetero_model import build_actor_critic
 from .rollout import Rollout, continuous_time_gae
@@ -117,6 +118,8 @@ def _rollout_worker_loop(
     base_order_seed: int,
     phase_stride_s: float,
     shared_table_spec: dict | None = None,
+    pack_chunk_size: int = 32,
+    pack_max_demands: int | None = None,
 ) -> None:
     """持久化 CPU 采样工作进程：跨多次 PPO 更新持续推进各自独立的连续时间环境。"""
     env = None
@@ -154,7 +157,13 @@ def _rollout_worker_loop(
             rollout = collect_rollout(env, model, rollout_steps, cfg, order_rng)
             # 合批架构在 worker 侧预合并分块并剥离无用字段，避免主进程 Pipe 单线程反序列化数十万零散对象
             payload = (
-                pack_rollout_for_ipc(rollout, arch=cfg.arch, clip_mode=cfg.clip_mode)
+                pack_rollout_for_ipc(
+                    rollout,
+                    arch=cfg.arch,
+                    clip_mode=cfg.clip_mode,
+                    chunk_size=pack_chunk_size,
+                    max_demands_per_chunk=pack_max_demands,
+                )
                 if cfg.arch in _BATCHED_ARCHES
                 else rollout
             )
@@ -217,6 +226,9 @@ class ParallelRolloutPool:
             )
             ctx = multiprocessing.get_context("spawn")
             cfg_dict = asdict(config)
+            pack_chunk_size, pack_max_demands = resolve_chunk_limits(
+                config.arch, _resolve_device(config.device)
+            )
             try:
                 for wid in range(self.num_workers):
                     parent_conn, child_conn = ctx.Pipe()
@@ -231,6 +243,8 @@ class ParallelRolloutPool:
                             config.order_seed,
                             self.phase_stride_s,
                             self._shared_table.spec,
+                            pack_chunk_size,
+                            pack_max_demands,
                         ),
                         daemon=True,
                     )
@@ -356,7 +370,7 @@ def update_mappo_from_rollouts(
     config: TrainConfig,
     *,
     normalize_per_env: bool = True,
-    chunk_size: int = 32,
+    chunk_size: int | None = None,
 ) -> dict:
     """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
     device = next(model.parameters()).device
@@ -448,8 +462,9 @@ def update_mappo_from_rollouts(
             event_sample_ranges.append((s_start, len(flat_samples)))
         total_flows = len(flat_samples)
 
-    # r2_attention 包含 O(U^2) 稠密掩码，显式收紧单块需求边上限确保显存可控
-    max_demands = 1536 if model.arch == "r2_attention" else 4096
+    # 按架构与设备显存自适应选择分块粒度；显式传入 chunk_size 时优先尊重调用方指定值
+    default_chunk_size, max_demands = resolve_chunk_limits(model.arch, device)
+    eff_chunk_size = default_chunk_size if chunk_size is None else int(chunk_size)
     num_events = len(rewards_all)
     non_empty_ev_ids = [idx for idx, (s, e) in enumerate(event_sample_ranges) if e > s]
     non_empty_events = len(non_empty_ev_ids)
@@ -471,7 +486,7 @@ def update_mappo_from_rollouts(
                 flow_offset += r.total_flows
         else:
             critic_chunks = _prepare_critic_chunks(
-                env_graphs, device, chunk_size=chunk_size, max_demands_per_chunk=max_demands
+                env_graphs, device, chunk_size=eff_chunk_size, max_demands_per_chunk=max_demands
             )
             sample_graphs = [s.graph for s in flat_samples]
             if flat_samples:
@@ -479,18 +494,18 @@ def update_mappo_from_rollouts(
                     _split_event_sample_spans(
                         sample_graphs,
                         event_sample_ranges,
-                        chunk_size=chunk_size,
+                        chunk_size=eff_chunk_size,
                         max_demands_per_chunk=max_demands,
                     )
                     if config.clip_mode == "joint"
                     else _split_graph_indices(
-                        sample_graphs, chunk_size=chunk_size, max_demands_per_chunk=max_demands
+                        sample_graphs, chunk_size=eff_chunk_size, max_demands_per_chunk=max_demands
                     )
                 )
                 actor_chunks = _prepare_actor_chunks(
                     flat_samples,
                     device,
-                    chunk_size=chunk_size,
+                    chunk_size=eff_chunk_size,
                     max_demands_per_chunk=max_demands,
                     spans=actor_spans,
                 )
@@ -675,14 +690,14 @@ def update_mappo_from_rollouts(
             values = _batched_critic_values(
                 model,
                 env_graphs,
-                chunk_size=chunk_size,
+                chunk_size=eff_chunk_size,
                 max_demands_per_chunk=max_demands,
                 prepared_chunks=None,
             )
             new_lps_all, ent_all = _batched_actor_logprobs_and_entropy(
                 model,
                 flat_samples,
-                chunk_size=chunk_size,
+                chunk_size=eff_chunk_size,
                 max_demands_per_chunk=max_demands,
                 prepared_chunks=None,
             )

@@ -364,15 +364,35 @@ class PackedRollout:
     round_decode_ms: list[float]
 
 
+def resolve_chunk_limits(arch: str, device: torch.device) -> tuple[int, int]:
+    """按模型架构与目标设备显存自适应选择 (chunk_size, max_demands_per_chunk)。"""
+    # r2_attention 包含 O(U^2) 稠密掩码，保持小块以防大张量显存溢出
+    if arch == "r2_attention":
+        return 32, 1536
+    if device.type == "cuda" and torch.cuda.is_available():
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        total_gib = torch.cuda.get_device_properties(idx).total_memory / (1024.0**3)
+        # 24 GiB 以上大显存显卡（如 A100 80 GB）使用大块，显著减少零碎 kernel 调度开销
+        if total_gib >= 24.0:
+            return 256, 32768
+        return 64, 8192
+    return 32, 4096
+
+
 def pack_rollout_for_ipc(
     rollout,
     *,
     arch: str,
     clip_mode: str,
     chunk_size: int = 32,
+    max_demands_per_chunk: int | None = None,
 ) -> PackedRollout:
     """在采样进程内完成 Critic/Actor 分块超图合并并剥离 actions/flow_ids，大幅降低 Pipe 反序列化开销。"""
-    max_demands = 1536 if arch == "r2_attention" else 4096
+    max_demands = (
+        int(max_demands_per_chunk)
+        if max_demands_per_chunk is not None
+        else (1536 if arch == "r2_attention" else 4096)
+    )
     critic_chunks_cpu = _prepare_critic_chunks_cpu(
         rollout.graphs,
         chunk_size=chunk_size,
