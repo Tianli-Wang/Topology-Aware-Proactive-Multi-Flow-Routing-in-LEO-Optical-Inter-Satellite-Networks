@@ -117,13 +117,18 @@ def _sample_parallel_arb_round(
         else h_flow.new_zeros((0,))
     )
 
+    can_preview = getattr(env, "can_preview_action", None)
     actions = {}
     samples: list[FlowSample] = []
     total_cand = masked_cand = only_keep_cnt = only_kc_cnt = seq_sum = 0
     for f_idx, fid in enumerate(graph.flow_ids):
         options = graph.actions[f_idx]
         # 每条流仅针对当前轮首静态快照做单流物理检查（并发互不感知，交由环境仲裁）
-        valid_flags = [env.preview_action(snapshot, fid, opt) is not None for opt in options]
+        valid_flags = (
+            [can_preview(snapshot, fid, opt) for opt in options]
+            if can_preview is not None
+            else [env.preview_action(snapshot, fid, opt) is not None for opt in options]
+        )
         mask = torch.tensor(valid_flags, dtype=torch.bool)
         logit_parts = [keep_all[f_idx : f_idx + 1]]
         if graph.has_cancel[f_idx]:
@@ -682,20 +687,28 @@ def _sample_cent_joint_round(
             endpoint_avail_ratios=ep_ratios,
         )
         rem_indices = tuple(graph.flow_ids.index(fid) for fid in rem_fids)
+        can_preview = getattr(env, "can_preview_action", None)
         flat_meta: list[tuple[int, int, object, object | None]] = []
         flat_flags: list[bool] = []
         for fid, f_idx in zip(rem_fids, rem_indices):
             options = graph.actions[f_idx]
             for opt_idx, opt in enumerate(options):
-                pv = env.preview_action(work_snap, fid, opt)
-                flat_meta.append((fid, opt_idx, opt, pv))
-                flat_flags.append(pv is not None)
+                if can_preview is not None:
+                    flag = can_preview(work_snap, fid, opt)
+                    flat_meta.append((fid, opt_idx, opt, None))
+                    flat_flags.append(flag)
+                else:
+                    pv = env.preview_action(work_snap, fid, opt)
+                    flat_meta.append((fid, opt_idx, opt, pv))
+                    flat_flags.append(pv is not None)
 
         flat_mask = torch.tensor(flat_flags, dtype=torch.bool)
         dist = model.joint_distribution(graph, rem_indices, flat_mask)
         choice = dist.probs.argmax() if deterministic else dist.sample()
         flat_idx = int(choice)
         sel_fid, _, sel_opt, sel_pv = flat_meta[flat_idx]
+        if sel_pv is None:
+            sel_pv = env.preview_action(work_snap, sel_fid, sel_opt)
 
         # 仅对当前被选中流统计本轮候选与掩码指标，保证与分布式方法严格可比
         sel_f_idx = graph.flow_ids.index(sel_fid)

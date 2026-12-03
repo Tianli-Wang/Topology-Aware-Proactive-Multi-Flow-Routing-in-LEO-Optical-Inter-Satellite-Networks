@@ -336,8 +336,13 @@ def _collect_dqn_transitions(
                 )
                 f_idx = graph.flow_ids.index(fid)
                 options = graph.actions[f_idx]
-                previews = [env.preview_action(work_snap, fid, opt) for opt in options]
-                valid_flags = [pv is not None for pv in previews]
+                can_preview = getattr(env, "can_preview_action", None)
+                if can_preview is not None:
+                    previews = None
+                    valid_flags = [can_preview(work_snap, fid, opt) for opt in options]
+                else:
+                    previews = [env.preview_action(work_snap, fid, opt) for opt in options]
+                    valid_flags = [pv is not None for pv in previews]
                 mask = torch.tensor(valid_flags, dtype=torch.bool)
                 if fid in pending:
                     # 用本轮包含前序流实际占用后的图和掩码闭合上一轮样本
@@ -369,7 +374,11 @@ def _collect_dqn_transitions(
 
                 round_records[fid] = (graph, f_idx, mask, act_idx)
                 actions[fid] = options[act_idx]
-                work_snap = previews[act_idx]
+                work_snap = (
+                    env.preview_action(work_snap, fid, options[act_idx])
+                    if previews is None
+                    else previews[act_idx]
+                )
                 work_snap = replace(
                     work_snap,
                     candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
@@ -411,8 +420,13 @@ def _collect_dqn_transitions(
                     )
                     f_idx = graph.flow_ids.index(fid)
                     options = graph.actions[f_idx]
-                    previews = [env.preview_action(work_snap, fid, opt) for opt in options]
-                    valid_flags = [pv is not None for pv in previews]
+                    can_preview = getattr(env, "can_preview_action", None)
+                    if can_preview is not None:
+                        previews = None
+                        valid_flags = [can_preview(work_snap, fid, opt) for opt in options]
+                    else:
+                        previews = [env.preview_action(work_snap, fid, opt) for opt in options]
+                        valid_flags = [pv is not None for pv in previews]
                     mask = torch.tensor(valid_flags, dtype=torch.bool)
                     if fid in pending:
                         g_prev, f_idx_prev, m_prev, a_prev, rew_prev, dur_prev = pending.pop(fid)
@@ -433,7 +447,11 @@ def _collect_dqn_transitions(
                         break
                     q_vec = q_net.q_values_single(graph, f_idx)
                     act_idx = int(q_vec.masked_fill(~mask, -1e9).argmax())
-                    work_snap = previews[act_idx]
+                    work_snap = (
+                        env.preview_action(work_snap, fid, options[act_idx])
+                        if previews is None
+                        else previews[act_idx]
+                    )
                     work_snap = replace(
                         work_snap,
                         candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
@@ -896,8 +914,13 @@ class LoadedGRoutingPolicy:
                 )
                 f_idx = graph.flow_ids.index(fid)
                 options = graph.actions[f_idx]
-                previews = [env.preview_action(work_snap, fid, o) for o in options]
-                valid_flags = [pv is not None for pv in previews]
+                can_preview = getattr(env, "can_preview_action", None)
+                if can_preview is not None:
+                    previews = None
+                    valid_flags = [can_preview(work_snap, fid, o) for o in options]
+                else:
+                    previews = [env.preview_action(work_snap, fid, o) for o in options]
+                    valid_flags = [pv is not None for pv in previews]
                 mask = torch.tensor(valid_flags, dtype=torch.bool)
                 q_vec = self.q_net.q_values_single(graph, f_idx)
                 masked_q = q_vec.masked_fill(~mask, -torch.inf)
@@ -920,7 +943,11 @@ class LoadedGRoutingPolicy:
                         only_keep_cnt += 1
 
                 actions[fid] = options[act_idx]
-                work_snap = previews[act_idx]
+                work_snap = (
+                    env.preview_action(work_snap, fid, options[act_idx])
+                    if previews is None
+                    else previews[act_idx]
+                )
                 work_snap = replace(
                     work_snap,
                     candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
