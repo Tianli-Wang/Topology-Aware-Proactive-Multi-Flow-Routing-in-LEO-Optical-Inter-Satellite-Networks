@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 
 from .graph import HeteroGraphInput
@@ -145,6 +147,34 @@ def _to_device_graph(graph: HeteroGraphInput, device: torch.device) -> HeteroGra
     )
 
 
+def _prepare_critic_chunks_cpu(
+    graphs: list[HeteroGraphInput],
+    chunk_size: int = 32,
+    *,
+    max_demands_per_chunk: int | None = None,
+) -> list[tuple[HeteroGraphInput, torch.Tensor, torch.Tensor, int]]:
+    """在 CPU 侧预先合并 Critic 分块超图，供 worker 打包回传或直接驻留。"""
+    chunks = []
+    for start, end in _split_graph_indices(graphs, chunk_size, max_demands_per_chunk):
+        sub = graphs[start:end]
+        bg, fgid, egid, _, _ = _merge_disjoint_graphs(sub)
+        chunks.append((bg, fgid, egid, len(sub)))
+    return chunks
+
+
+def _move_critic_chunks(
+    chunks_cpu: list[tuple[HeteroGraphInput, torch.Tensor, torch.Tensor, int]],
+    device: torch.device,
+) -> list[tuple[HeteroGraphInput, torch.Tensor, torch.Tensor, int]]:
+    """将 CPU 预合并 Critic 分块迁移至目标计算设备（CPU 设备零拷贝直通）。"""
+    if device.type == "cpu":
+        return chunks_cpu
+    return [
+        (_to_device_graph(bg, device), fgid.to(device), egid.to(device), n_sub)
+        for bg, fgid, egid, n_sub in chunks_cpu
+    ]
+
+
 def _prepare_critic_chunks(
     graphs: list[HeteroGraphInput],
     device: torch.device,
@@ -153,12 +183,12 @@ def _prepare_critic_chunks(
     max_demands_per_chunk: int | None = None,
 ) -> list[tuple[HeteroGraphInput, torch.Tensor, torch.Tensor, int]]:
     """预先合并并驻留 Critic 分块超图，供多轮 PPO epoch 直接复用。"""
-    chunks = []
-    for start, end in _split_graph_indices(graphs, chunk_size, max_demands_per_chunk):
-        sub = graphs[start:end]
-        bg, fgid, egid, _, _ = _merge_disjoint_graphs(sub)
-        chunks.append((_to_device_graph(bg, device), fgid.to(device), egid.to(device), len(sub)))
-    return chunks
+    return _move_critic_chunks(
+        _prepare_critic_chunks_cpu(
+            graphs, chunk_size=chunk_size, max_demands_per_chunk=max_demands_per_chunk
+        ),
+        device,
+    )
 
 
 def _split_event_sample_spans(
@@ -194,15 +224,14 @@ def _split_event_sample_spans(
     return spans
 
 
-def _prepare_actor_chunks(
+def _prepare_actor_chunks_cpu(
     flat_samples: list,
-    device: torch.device,
     chunk_size: int = 32,
     *,
     max_demands_per_chunk: int | None = None,
     spans: list[tuple[int, int]] | None = None,
 ) -> list[tuple]:
-    """预先合并并驻留 Actor 分块超图及向量化索引/掩码/动作张量，消除逐样本 H2D 传输与分支循环。"""
+    """在 CPU 侧合并 Actor 分块超图并打包向量化索引/掩码/动作张量，便于跨进程批量传输。"""
     chunks = []
     sample_graphs = [s.graph for s in flat_samples]
     use_spans = (
@@ -244,18 +273,165 @@ def _prepare_actor_chunks(
                     path_src_idx.extend((matched + pa).tolist())
 
         chunks.append((
+            bg,
+            n_sub,
+            max_actions,
+            torch.tensor(gf_indices_list, dtype=torch.long),
+            torch.tensor(has_cancel_list, dtype=torch.bool),
+            masks_pad,
+            torch.tensor(acts_list, dtype=torch.long),
+            torch.tensor(path_dst_sample, dtype=torch.long),
+            torch.tensor(path_dst_slot, dtype=torch.long),
+            torch.tensor(path_src_idx, dtype=torch.long),
+        ))
+    return chunks
+
+
+def _move_actor_chunks(chunks_cpu: list[tuple], device: torch.device) -> list[tuple]:
+    """将 CPU 预合并 Actor 分块迁移至目标计算设备（CPU 设备零拷贝直通）。"""
+    if device.type == "cpu":
+        return chunks_cpu
+    return [
+        (
             _to_device_graph(bg, device),
             n_sub,
             max_actions,
-            torch.tensor(gf_indices_list, dtype=torch.long, device=device),
-            torch.tensor(has_cancel_list, dtype=torch.bool, device=device),
+            gf_indices.to(device),
+            has_cancel_t.to(device),
             masks_pad.to(device),
-            torch.tensor(acts_list, dtype=torch.long, device=device),
-            torch.tensor(path_dst_sample, dtype=torch.long, device=device),
-            torch.tensor(path_dst_slot, dtype=torch.long, device=device),
-            torch.tensor(path_src_idx, dtype=torch.long, device=device),
-        ))
-    return chunks
+            acts_t.to(device),
+            path_dst_sample.to(device),
+            path_dst_slot.to(device),
+            path_src_idx.to(device),
+        )
+        for (
+            bg,
+            n_sub,
+            max_actions,
+            gf_indices,
+            has_cancel_t,
+            masks_pad,
+            acts_t,
+            path_dst_sample,
+            path_dst_slot,
+            path_src_idx,
+        ) in chunks_cpu
+    ]
+
+
+def _prepare_actor_chunks(
+    flat_samples: list,
+    device: torch.device,
+    chunk_size: int = 32,
+    *,
+    max_demands_per_chunk: int | None = None,
+    spans: list[tuple[int, int]] | None = None,
+) -> list[tuple]:
+    """预先合并并驻留 Actor 分块超图及向量化索引/掩码/动作张量，消除逐样本 H2D 传输与分支循环。"""
+    return _move_actor_chunks(
+        _prepare_actor_chunks_cpu(
+            flat_samples,
+            chunk_size=chunk_size,
+            max_demands_per_chunk=max_demands_per_chunk,
+            spans=spans,
+        ),
+        device,
+    )
+
+
+@dataclass
+class PackedRollout:
+    """Worker 侧预分块合并并剥离无用字段后的轻量化跨进程回传结构。"""
+
+    rewards: list[float]
+    values: list[float]
+    durations: list[float]
+    bootstrap_value: float
+    critic_chunks_cpu: list[tuple[HeteroGraphInput, torch.Tensor, torch.Tensor, int]]
+    actor_chunks_cpu: list[tuple]
+    actor_spans: list[tuple[int, int]]
+    event_sample_ranges: list[tuple[int, int]]
+    sample_old_lps: list[float]
+    total_flows: int
+    arch: str
+    clip_mode: str
+    total_candidates: int
+    masked_candidates: int
+    only_keep_count: int
+    only_keep_or_cancel_count: int
+    distinct_node_sequences: int
+    candidate_gen_ms: list[float]
+    round_decode_ms: list[float]
+
+
+def pack_rollout_for_ipc(
+    rollout,
+    *,
+    arch: str,
+    clip_mode: str,
+    chunk_size: int = 32,
+) -> PackedRollout:
+    """在采样进程内完成 Critic/Actor 分块超图合并并剥离 actions/flow_ids，大幅降低 Pipe 反序列化开销。"""
+    max_demands = 1536 if arch == "r2_attention" else 4096
+    critic_chunks_cpu = _prepare_critic_chunks_cpu(
+        rollout.graphs,
+        chunk_size=chunk_size,
+        max_demands_per_chunk=max_demands,
+    )
+    flat_samples: list = []
+    event_sample_ranges: list[tuple[int, int]] = []
+    for samples in rollout.flow_samples:
+        s_start = len(flat_samples)
+        flat_samples.extend(samples)
+        event_sample_ranges.append((s_start, len(flat_samples)))
+
+    if flat_samples:
+        sample_graphs = [s.graph for s in flat_samples]
+        actor_spans = (
+            _split_event_sample_spans(
+                sample_graphs,
+                event_sample_ranges,
+                chunk_size=chunk_size,
+                max_demands_per_chunk=max_demands,
+            )
+            if clip_mode == "joint"
+            else _split_graph_indices(
+                sample_graphs,
+                chunk_size=chunk_size,
+                max_demands_per_chunk=max_demands,
+            )
+        )
+        actor_chunks_cpu = _prepare_actor_chunks_cpu(
+            flat_samples,
+            chunk_size=chunk_size,
+            max_demands_per_chunk=max_demands,
+            spans=actor_spans,
+        )
+    else:
+        actor_spans = []
+        actor_chunks_cpu = []
+
+    return PackedRollout(
+        rewards=list(rollout.rewards),
+        values=list(rollout.values),
+        durations=list(rollout.durations),
+        bootstrap_value=float(rollout.bootstrap_value),
+        critic_chunks_cpu=critic_chunks_cpu,
+        actor_chunks_cpu=actor_chunks_cpu,
+        actor_spans=actor_spans,
+        event_sample_ranges=event_sample_ranges,
+        sample_old_lps=[float(s.old_log_prob) for s in flat_samples],
+        total_flows=len(flat_samples),
+        arch=arch,
+        clip_mode=clip_mode,
+        total_candidates=sum(s.total_candidates for s in flat_samples),
+        masked_candidates=sum(s.masked_candidates for s in flat_samples),
+        only_keep_count=sum(1 for s in flat_samples if s.only_keep),
+        only_keep_or_cancel_count=sum(1 for s in flat_samples if s.only_keep_or_cancel),
+        distinct_node_sequences=sum(s.distinct_node_sequences for s in flat_samples),
+        candidate_gen_ms=list(rollout.candidate_gen_ms),
+        round_decode_ms=list(rollout.round_decode_ms),
+    )
 
 
 def _forward_critic_chunk(

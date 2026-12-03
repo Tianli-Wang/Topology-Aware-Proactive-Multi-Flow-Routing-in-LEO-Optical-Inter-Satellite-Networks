@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import multiprocessing
+from multiprocessing import connection as mp_connection
 import os
 from pathlib import Path
 import random
@@ -36,14 +37,18 @@ from leo_routing.core.models import Action, ActionKind
 from leo_routing.core.progress import make_progress
 from .batching import (
     _BATCHED_ARCHES,
+    PackedRollout,
     _batched_actor_logprobs_and_entropy,
     _batched_critic_values,
     _forward_actor_chunk,
     _forward_critic_chunk,
+    _move_actor_chunks,
+    _move_critic_chunks,
     _prepare_actor_chunks,
     _prepare_critic_chunks,
     _split_event_sample_spans,
     _split_graph_indices,
+    pack_rollout_for_ipc,
 )
 from .hetero_model import build_actor_critic
 from .rollout import Rollout, continuous_time_gae
@@ -147,10 +152,16 @@ def _rollout_worker_loop(
             state_dict_cpu, rollout_steps = msg
             model.load_state_dict(state_dict_cpu)
             rollout = collect_rollout(env, model, rollout_steps, cfg, order_rng)
+            # 合批架构在 worker 侧预合并分块并剥离无用字段，避免主进程 Pipe 单线程反序列化数十万零散对象
+            payload = (
+                pack_rollout_for_ipc(rollout, arch=cfg.arch, clip_mode=cfg.clip_mode)
+                if cfg.arch in _BATCHED_ARCHES
+                else rollout
+            )
             conn.send(
                 (
                     "ok",
-                    rollout,
+                    payload,
                     {
                         "env_time": float(env.time),
                         "arrivals": int(env.totals["arrivals"]),
@@ -276,14 +287,18 @@ class ParallelRolloutPool:
         state_cpu = {k: v.detach().cpu() for k, v in model.state_dict().items()}
         for conn in self._conns:
             conn.send((state_cpu, rollout_steps))
-        rollouts: list[Rollout] = []
-        worker_stats: list[dict] = []
-        for wid, conn in enumerate(self._conns):
-            reply = conn.recv()
-            if not isinstance(reply, tuple) or reply[0] != "ok":
-                raise RuntimeError(f"采样进程 {wid} 运行失败：{reply}")
-            rollouts.append(reply[1])
-            worker_stats.append(reply[2])
+        # 按先到先收顺序读取 Pipe，收齐后按 wid 还原确定性顺序
+        pending = {conn: wid for wid, conn in enumerate(self._conns)}
+        rollouts: list = [None] * self.num_workers
+        worker_stats: list[dict] = [{} for _ in range(self.num_workers)]
+        while pending:
+            for conn in mp_connection.wait(pending.keys()):
+                wid = pending.pop(conn)
+                reply = conn.recv()
+                if not isinstance(reply, tuple) or reply[0] != "ok":
+                    raise RuntimeError(f"采样进程 {wid} 运行失败：{reply}")
+                rollouts[wid] = reply[1]
+                worker_stats[wid] = reply[2]
         return rollouts, worker_stats
 
     def primary_env_summary(self) -> dict | None:
@@ -337,7 +352,7 @@ def update_mappo_from_rollouts(
     critic_optimizer: torch.optim.Optimizer,
     actor_params: list[torch.nn.Parameter],
     critic_params: list[torch.nn.Parameter],
-    rollouts: list[Rollout],
+    rollouts: list[Rollout | PackedRollout],
     config: TrainConfig,
     *,
     normalize_per_env: bool = True,
@@ -345,6 +360,20 @@ def update_mappo_from_rollouts(
 ) -> dict:
     """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
     device = next(model.parameters()).device
+    packed_flags = [isinstance(r, PackedRollout) for r in rollouts]
+    is_packed = bool(rollouts) and all(packed_flags)
+    if any(packed_flags) and not is_packed:
+        raise TypeError("update_mappo_from_rollouts 不支持混用 Rollout 与 PackedRollout")
+    if is_packed:
+        if model.arch not in _BATCHED_ARCHES:
+            raise ValueError(f"PackedRollout 仅支持合批架构，收到：{model.arch}")
+        for r in rollouts:
+            assert isinstance(r, PackedRollout)
+            if r.arch != model.arch or r.clip_mode != config.clip_mode:
+                raise ValueError(
+                    f"PackedRollout 配置不匹配：packed=({r.arch}, {r.clip_mode}) vs ({model.arch}, {config.clip_mode})"
+                )
+
     env_advantages: list[torch.Tensor] = []
     env_targets: list[torch.Tensor] = []
     env_graphs: list = []
@@ -366,8 +395,9 @@ def update_mappo_from_rollouts(
         )
         env_advantages.append(raw_adv.detach())
         env_targets.append(targets.detach())
-        env_graphs.extend(rollout.graphs)
-        env_samples.extend(rollout.flow_samples)
+        if not is_packed:
+            env_graphs.extend(rollout.graphs)
+            env_samples.extend(rollout.flow_samples)
         all_rewards.extend(rollout.rewards)
         all_old_values.extend(rollout.values)
 
@@ -403,46 +433,71 @@ def update_mappo_from_rollouts(
 
     flat_samples: list = []
     event_sample_ranges: list[tuple[int, int]] = []
-    for samples in env_samples:
-        s_start = len(flat_samples)
-        flat_samples.extend(samples)
-        event_sample_ranges.append((s_start, len(flat_samples)))
+    if is_packed:
+        flow_offset = 0
+        for r in rollouts:
+            assert isinstance(r, PackedRollout)
+            for s_s, s_e in r.event_sample_ranges:
+                event_sample_ranges.append((flow_offset + s_s, flow_offset + s_e))
+            flow_offset += r.total_flows
+        total_flows = flow_offset
+    else:
+        for samples in env_samples:
+            s_start = len(flat_samples)
+            flat_samples.extend(samples)
+            event_sample_ranges.append((s_start, len(flat_samples)))
+        total_flows = len(flat_samples)
 
     # r2_attention 包含 O(U^2) 稠密掩码，显式收紧单块需求边上限确保显存可控
     max_demands = 1536 if model.arch == "r2_attention" else 4096
     num_events = len(rewards_all)
-    total_flows = len(flat_samples)
     non_empty_ev_ids = [idx for idx, (s, e) in enumerate(event_sample_ranges) if e > s]
     non_empty_events = len(non_empty_ev_ids)
 
     if model.arch in _BATCHED_ARCHES:
-        critic_chunks = _prepare_critic_chunks(
-            env_graphs, device, chunk_size=chunk_size, max_demands_per_chunk=max_demands
-        )
-        sample_graphs = [s.graph for s in flat_samples]
-        if flat_samples:
-            actor_spans = (
-                _split_event_sample_spans(
-                    sample_graphs,
-                    event_sample_ranges,
+        if is_packed:
+            critic_chunks = []
+            actor_chunks = []
+            actor_spans: list[tuple[int, int]] = []
+            sample_old_lps: list[float] = []
+            flow_offset = 0
+            for r in rollouts:
+                assert isinstance(r, PackedRollout)
+                critic_chunks.extend(_move_critic_chunks(r.critic_chunks_cpu, device))
+                actor_chunks.extend(_move_actor_chunks(r.actor_chunks_cpu, device))
+                for a_s, a_e in r.actor_spans:
+                    actor_spans.append((flow_offset + a_s, flow_offset + a_e))
+                sample_old_lps.extend(r.sample_old_lps)
+                flow_offset += r.total_flows
+        else:
+            critic_chunks = _prepare_critic_chunks(
+                env_graphs, device, chunk_size=chunk_size, max_demands_per_chunk=max_demands
+            )
+            sample_graphs = [s.graph for s in flat_samples]
+            if flat_samples:
+                actor_spans = (
+                    _split_event_sample_spans(
+                        sample_graphs,
+                        event_sample_ranges,
+                        chunk_size=chunk_size,
+                        max_demands_per_chunk=max_demands,
+                    )
+                    if config.clip_mode == "joint"
+                    else _split_graph_indices(
+                        sample_graphs, chunk_size=chunk_size, max_demands_per_chunk=max_demands
+                    )
+                )
+                actor_chunks = _prepare_actor_chunks(
+                    flat_samples,
+                    device,
                     chunk_size=chunk_size,
                     max_demands_per_chunk=max_demands,
+                    spans=actor_spans,
                 )
-                if config.clip_mode == "joint"
-                else _split_graph_indices(
-                    sample_graphs, chunk_size=chunk_size, max_demands_per_chunk=max_demands
-                )
-            )
-            actor_chunks = _prepare_actor_chunks(
-                flat_samples,
-                device,
-                chunk_size=chunk_size,
-                max_demands_per_chunk=max_demands,
-                spans=actor_spans,
-            )
-        else:
-            actor_spans = []
-            actor_chunks = []
+            else:
+                actor_spans = []
+                actor_chunks = []
+            sample_old_lps = [float(s.old_log_prob) for s in flat_samples]
 
         # 预先建立样本到事件/顺位流数/旧对数概率的映射，供分块梯度累积复用
         sample_event_idx = [0] * total_flows
@@ -452,7 +507,6 @@ def update_mappo_from_rollouts(
             for idx in range(s_start, s_end):
                 sample_event_idx[idx] = ev_idx
                 sample_k_flows[idx] = k_f
-        sample_old_lps = [float(s.old_log_prob) for s in flat_samples]
 
         actor_chunk_meta: list[dict] = []
         clip_k_labels_cpu: list[int] = []
@@ -718,7 +772,7 @@ def update_mappo_from_rollouts(
     # 抽样测量打分头 tanh 前幅值与饱和率（复用首批轮首图，开销极小）
     abs_u_vals: list[torch.Tensor] = []
     sat_vals: list[torch.Tensor] = []
-    if critic_chunks is not None:
+    if critic_chunks:
         with torch.no_grad():
             bg0 = critic_chunks[0][0]
             hf, hp, _ = model.actor_encoder.encode(bg0)
@@ -741,20 +795,27 @@ def update_mappo_from_rollouts(
         else 0.0
     )
 
-    total_cand = sum(s.total_candidates for s in flat_samples)
-    masked_cand = sum(s.masked_candidates for s in flat_samples)
-    only_keep_cnt = sum(1 for s in flat_samples if s.only_keep)
-    only_kc_cnt = sum(1 for s in flat_samples if s.only_keep_or_cancel)
-    seq_sum = sum(s.distinct_node_sequences for s in flat_samples)
+    if is_packed:
+        total_cand = sum(r.total_candidates for r in rollouts)
+        masked_cand = sum(r.masked_candidates for r in rollouts)
+        only_keep_cnt = sum(r.only_keep_count for r in rollouts)
+        only_kc_cnt = sum(r.only_keep_or_cancel_count for r in rollouts)
+        seq_sum = sum(r.distinct_node_sequences for r in rollouts)
+    else:
+        total_cand = sum(s.total_candidates for s in flat_samples)
+        masked_cand = sum(s.masked_candidates for s in flat_samples)
+        only_keep_cnt = sum(1 for s in flat_samples if s.only_keep)
+        only_kc_cnt = sum(1 for s in flat_samples if s.only_keep_or_cancel)
+        seq_sum = sum(s.distinct_node_sequences for s in flat_samples)
     cand_ms = [ms for r in rollouts for ms in r.candidate_gen_ms]
     dec_ms = [ms for r in rollouts for ms in r.round_decode_ms]
     num_events = len(event_sample_ranges)
     last_diag.update(
-        mean_k_flows=(len(flat_samples) / num_events) if num_events > 0 else 0.0,
-        mean_candidates_per_flow=(total_cand / len(flat_samples)) if flat_samples else 0.0,
-        mean_distinct_node_sequences=(seq_sum / len(flat_samples)) if flat_samples else 0.0,
-        only_keep_ratio=(only_keep_cnt / len(flat_samples)) if flat_samples else 0.0,
-        only_keep_or_cancel_ratio=(only_kc_cnt / len(flat_samples)) if flat_samples else 0.0,
+        mean_k_flows=(total_flows / num_events) if num_events > 0 else 0.0,
+        mean_candidates_per_flow=(total_cand / total_flows) if total_flows else 0.0,
+        mean_distinct_node_sequences=(seq_sum / total_flows) if total_flows else 0.0,
+        only_keep_ratio=(only_keep_cnt / total_flows) if total_flows else 0.0,
+        only_keep_or_cancel_ratio=(only_kc_cnt / total_flows) if total_flows else 0.0,
         masked_candidate_ratio=(masked_cand / total_cand) if total_cand > 0 else 0.0,
         mean_candidate_gen_ms=(sum(cand_ms) / len(cand_ms)) if cand_ms else 0.0,
         mean_round_decode_ms=(sum(dec_ms) / len(dec_ms)) if dec_ms else 0.0,
