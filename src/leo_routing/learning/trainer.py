@@ -25,6 +25,7 @@ from leo_routing.core.models import ActionKind
 from leo_routing.core.progress import make_progress
 from .graph import (
     HETERO_EDGE_DIM,
+    RoundGraphCache,
     HETERO_FLOW_DIM,
     build_hetero_graph,
     compute_endpoint_avail_ratios,
@@ -156,6 +157,7 @@ def sample_round(
     use_lookahead: bool = True,
     compact_edges: bool | None = None,
     readiness_cache: dict | None = None,
+    round_cache: RoundGraphCache | None = None,
 ):
     """按给定轮内顺位逐流生成动作，每步后立即刷新临时资源记录与图消息。"""
     del arch
@@ -174,16 +176,23 @@ def sample_round(
     ep_ratios = compute_endpoint_avail_ratios(snapshot) if use_compact else None
     # 同一决策轮内各流共享就绪特征缓存，避免未变动路径重复执行 FOU-PAT 数值积分
     local_readiness_cache = readiness_cache if readiness_cache is not None else {}
+    if round_cache is None:
+        round_cache = RoundGraphCache(snapshot)
     actions, samples = {}, []
     for fid in order:
-        graph = build_hetero_graph(
-            snapshot,
-            allow_cancel=True,
-            use_lookahead=use_lookahead,
-            compact_edges=use_compact,
-            endpoint_avail_ratios=ep_ratios,
-            readiness_cache=local_readiness_cache,
-        )
+        # 训练时集中 Critic 已使用相同轮首快照构图，首个 Actor 可直接读取。
+        if not actions and round_cache.base is not None:
+            graph = round_cache.base
+        else:
+            graph = build_hetero_graph(
+                snapshot,
+                allow_cancel=True,
+                use_lookahead=use_lookahead,
+                compact_edges=use_compact,
+                endpoint_avail_ratios=ep_ratios,
+                readiness_cache=local_readiness_cache,
+                round_cache=round_cache,
+            )
         index = graph.flow_ids.index(fid)
         options = graph.actions[index]
         previews = [env.preview_action(snapshot, fid, option) for option in options]
@@ -228,6 +237,7 @@ def sample_round(
             )
         )
         actions[fid] = options[action_index]
+        round_cache.advance(snapshot, previews[action_index], fid)
         snapshot = previews[action_index]
         # 已行动流只保留本轮确定的占用引用，撤去其未选候选需求，防止干扰后续流。
         snapshot = replace(
@@ -265,12 +275,14 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 else cfg.compact_graph
             )
             step_readiness_cache: dict = {}
+            round_cache = RoundGraphCache(snapshot)
             graph = build_hetero_graph(
                 snapshot,
                 allow_cancel=True,
                 use_lookahead=cfg.use_lookahead,
                 compact_edges=use_compact,
                 readiness_cache=step_readiness_cache,
+                round_cache=round_cache,
             )
             # 集中 Critic 在抽取排列前读取轮首全网图，自然对均匀排列取期望。
             rollout.values.append(float(model.value(graph)))
@@ -285,6 +297,7 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 use_lookahead=cfg.use_lookahead,
                 compact_edges=use_compact,
                 readiness_cache=step_readiness_cache,
+                round_cache=round_cache,
             )
             rollout.round_decode_ms.append((perf_counter() - t_start) * 1000.0)
             result = env.step(actions, order=order, discount_rate=cfg.discount_rate)

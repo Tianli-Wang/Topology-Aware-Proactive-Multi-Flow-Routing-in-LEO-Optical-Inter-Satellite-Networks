@@ -108,3 +108,35 @@ def test_random_order_respects_shared_slot_capacity():
     result = env.step({first: Action.route((edge,)), second: Action.keep()}, order=order)
     assert result.snapshot.occupied_slots == {edge: 1}
     assert result.events["invalid"] == 0
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("lookahead", [False, True])
+def test_incremental_graph_matches_rebuild(compact, lookahead):
+    """逐流比较所有特征及紧凑索引，覆盖取消、共享槽位、候选退出和空路径集。"""
+    from dataclasses import fields, replace
+    from leo_routing.learning.graph import RoundGraphCache, build_hetero_graph
+
+    shared, alternate = Edge(0, 0, 1, 0), Edge(0, 1, 1, 1)
+    env = make_round_env({shared: 8, alternate: 9},
+                         flows=[task(0), task(1), task(2)], heartbeat=1)
+    env.step({0: Action.route((shared,)), 1: Action.keep(), 2: Action.keep()}, order=(0, 1, 2))
+    state = env.observe()
+    state.candidates = {0: [(alternate,)], 1: [(shared,)], 2: [(shared,)]}
+    cache = RoundGraphCache(state)
+    choices = [(0, Action.cancel()), (2, Action.route((shared,))), (1, Action.keep())]
+    for step in range(len(choices) + 1):
+        kwargs = dict(compact_edges=compact, use_lookahead=lookahead)
+        expected = build_hetero_graph(state, **kwargs)
+        actual = build_hetero_graph(state, round_cache=cache, **kwargs)
+        for field in fields(expected):
+            left, right = getattr(expected, field.name), getattr(actual, field.name)
+            if isinstance(left, torch.Tensor):
+                assert torch.equal(left, right), field.name
+            else:
+                assert left == right, field.name
+        if step < len(choices):
+            fid, choice = choices[step]
+            after = env.preview_action(state, fid, choice)
+            cache.advance(state, after, fid)
+            state = replace(after, candidates={k: v for k, v in state.candidates.items() if k != fid})
