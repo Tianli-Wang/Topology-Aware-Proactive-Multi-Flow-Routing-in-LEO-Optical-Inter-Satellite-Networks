@@ -1,6 +1,7 @@
 """只读发现同一账户在受信项目目录启动的 Phase 3 CLI 训练。"""
 
 import json
+import csv
 import os
 from pathlib import Path
 
@@ -30,7 +31,7 @@ def latest_updates(path):
 
 
 @router.get("/api/runs/external/active")
-def active():
+def active(include_recent: bool = False):
     """仅识别原生模块的 train 子命令，不接受客户端传入进程号或文件路径。"""
     roots = {ROOT.resolve(), (ROOT.parent / SOURCE).resolve()}
     jobs = []
@@ -78,4 +79,62 @@ def active():
         except (psutil.Error, OSError, TypeError, ValueError, IndexError):
             # 扫描时任务可能自然结束；其他用户或不能核实来源的进程不展示。
             continue
+    if include_recent:
+        # 训练进程退出后，配对评估才可能生成结果。保留最近完成的实验供页面继续观察。
+        known = {j["output"] for j in jobs}
+        for root in roots:
+            base = root / "outputs"
+            files = [
+                p
+                for p in base.glob("phase3_*/train/*/seed_*/summary.json")
+                if p.resolve() == p
+            ]
+            for p in sorted(files, key=lambda f: f.stat().st_mtime, reverse=True)[:8]:
+                folder = p.parent
+                if str(folder) in known or not (folder / "training.jsonl").is_file():
+                    continue
+                try:
+                    summary = json.loads(p.read_text(encoding="utf8"))
+                    jobs.append(
+                        dict(
+                            output=str(folder),
+                            name=folder.parents[2].name,
+                            method=folder.parent.name,
+                            device=summary.get("resolved_device"),
+                            workers=summary.get("num_workers"),
+                            total_updates=summary.get("config", {}).get("updates"),
+                            metrics=summary.get("last_update", {}),
+                            pid=None,
+                        )
+                    )
+                    known.add(str(folder))
+                except (OSError, ValueError):
+                    continue
+        for job in jobs:
+            folder = Path(job["output"])
+            log = folder / "training.jsonl"
+            job["history"] = (
+                latest_updates(log) if log.resolve() == log and log.is_file() else []
+            )
+            job["evaluations"] = []
+            # 仅使用同实验、同训练种子、同方法的标准配对评估；其他协议单独存储。
+            if folder.parents[1].name != "train" or not folder.name.startswith("seed_"):
+                continue
+            report = (
+                folder.parents[2]
+                / "eval"
+                / ("train_" + folder.name)
+                / "main_perf_summary.csv"
+            )
+            if report.is_file() and report.resolve() == report:
+                try:
+                    with report.open(encoding="utf-8-sig", newline="") as stream:
+                        for row in csv.DictReader(stream):
+                            delay = row.get("mean_end_to_end_seconds_mean")
+                            if row.get("method") == job["method"] and delay:
+                                job["evaluations"].append(
+                                    [report.stat().st_mtime * 1000, float(delay) * 1000]
+                                )
+                except (OSError, ValueError):
+                    pass
     return jobs

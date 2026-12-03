@@ -54,6 +54,8 @@ node webui/frontend/smoke.mjs
 
 ## 适用边界
 
+Training Monitor 并排显示 Mean Reward、Explained Variance、Value Loss、Entropy、Approx KL 和 Evaluation E2E Delay。训练曲线的横轴是 Update；时延图以独立评估完成时间为横轴，显示评估器跨种子汇总的平均端到端时延（ms）。脚本任务每五秒读取一次，最多展示最近 100 条完整 Update 记录。配对评估结束后，从同一训练种子和方法的标准评估报告读取时延；没有有效观测时留空。
+
 本次全量回归为 147 项通过，已有张量转标量测试出现 1 条 PyTorch 警告。最终生产包通过 TypeScript 和 Vite 构建。Edge 已核对实际 WebSocket 帧中的 Rollout、PPO、Epoch、Update 四类事件。生产包包含完整 ECharts，Vite 对大于 500 kB 的资源块给出体积提示。
 
 - Worker 环境与队列未序列化，检查点支持近似续训。进程内暂停恢复保留其现场。

@@ -1,5 +1,6 @@
 import { Target, apiBase, socketBase, remote } from "./Target";
 import { ExternalRuns } from "./ExternalRuns";
+import { MetricGrid } from "./MetricGrid";
 import { ConfigSection } from "./ConfigSection";
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -747,7 +748,7 @@ function App() {
           )}
           {remote &&
             ["Dashboard", "Experiments", "Training Monitor"].includes(page) && (
-              <ExternalRuns />
+              <ExternalRuns monitor={page === "Training Monitor"} />
             )}
           {page === "New Experiment" ? (
             <Editor
@@ -825,20 +826,29 @@ function App() {
                 )}
                 {run?.error && <pre>{run.error}</pre>}
               </section>
-              <div className="cards">
-                {[
-                  ...metrics.slice(0, 9),
-                  "environment_steps_per_second",
-                  "rollout_collect_s",
-                  "ppo_update_s",
-                  "peak_vram_mb",
-                ].map((k) => (
-                  <div key={k}>
-                    <small>{k}</small>
-                    <strong>{format(m[k])}</strong>
-                  </div>
-                ))}
-              </div>
+              {page === "Training Monitor" && run && (
+                <MetricGrid
+                  key={run.id}
+                  rows={rows.map((r) => ({ ...r.metrics, update: r.update }))}
+                  runId={run.id}
+                />
+              )}
+              {page === "Dashboard" && (
+                <div className="cards">
+                  {[
+                    ...metrics.slice(0, 9),
+                    "environment_steps_per_second",
+                    "rollout_collect_s",
+                    "ppo_update_s",
+                    "peak_vram_mb",
+                  ].map((k) => (
+                    <div key={k}>
+                      <small>{k}</small>
+                      <strong>{format(m[k])}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
               <Diagnostics rows={rows} />
               <Chart rows={rows} runs={runs} current={id} />
               {page === "Dashboard" && table}
