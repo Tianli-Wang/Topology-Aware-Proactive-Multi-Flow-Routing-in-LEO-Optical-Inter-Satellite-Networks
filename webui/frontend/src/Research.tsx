@@ -1,3 +1,4 @@
+import { apiBase } from "./Target";
 import React, { useEffect, useState } from "react";
 import { EvaluationSummary } from "./EvaluationSummary";
 type Props = {
@@ -193,7 +194,9 @@ export function Research({ page, run, api }: Props) {
                   ].map((n) => (
                     <a
                       key={n}
-                      href={"/api/evaluations/" + run.id + "/" + j.id + "/" + n}
+                      href={
+                        apiBase + "evaluations/" + run.id + "/" + j.id + "/" + n
+                      }
                       download
                     >
                       {n}

@@ -1,0 +1,15 @@
+[Unit]
+Description=RL Training Studio remote control API
+After=network.target
+
+[Service]
+# asus-server 的用户级部署。只复用已有解释器，不向推理环境安装依赖。
+WorkingDirectory=%h/Projects/rl-training-studio-deploy
+Environment=PYTHONPATH=%h/Projects/rl-training-studio-deploy/src:%h/Projects/rl-training-studio-deploy
+ExecStart=%h/miniconda3/envs/vllm/bin/python -m uvicorn webui.backend.main:app --host 127.0.0.1 --port 18765
+Restart=on-failure
+KillMode=process
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

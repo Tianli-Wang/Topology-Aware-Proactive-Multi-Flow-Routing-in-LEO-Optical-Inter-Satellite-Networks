@@ -1,3 +1,4 @@
+import { Target, apiBase, socketBase, remote } from "./Target";
 import { ConfigSection } from "./ConfigSection";
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -36,7 +37,7 @@ const pages = {
 type Page = keyof typeof pages;
 async function api(path: string, body?: unknown) {
   const r = await fetch(
-    "/api/" + path,
+    apiBase + path,
     body === undefined
       ? {}
       : {
@@ -498,7 +499,11 @@ function Editor({ created }: { created: (id: string) => void }) {
 function App() {
   const [page, nav] = useState<Page>("Dashboard"),
     [runs, setRuns] = useState<Dict[]>([]),
-    [id, select] = useState(sessionStorage.getItem("studio.run") || ""),
+    [id, select] = useState(
+      sessionStorage.getItem(
+        "studio.run." + (remote ? "asus-server" : "local"),
+      ) || "",
+    ),
     [events, setEvents] = useState<Dict[]>([]),
     [extra, setExtra] = useState<any>(),
     [err, error] = useState(""),
@@ -506,7 +511,10 @@ function App() {
     [showArchived, includeArchived] = useState(false),
     [sort, setSort] = useState("created");
   useEffect(() => {
-    sessionStorage.setItem("studio.run", id);
+    sessionStorage.setItem(
+      "studio.run." + (remote ? "asus-server" : "local"),
+      id,
+    );
   }, [id]);
   const run = runs.find((r) => r.id === id),
     rows = React.useMemo(
@@ -556,7 +564,8 @@ function App() {
         ws = new WebSocket(
           (location.protocol === "https:" ? "wss://" : "ws://") +
             location.host +
-            "/ws/runs/" +
+            socketBase +
+            "runs/" +
             id,
         );
         ws.onmessage = (e) => {
@@ -855,14 +864,14 @@ function App() {
               <pre>{extra ? JSON.stringify(extra, null, 2) : "正在读取…"}</pre>
               <div className="tools">
                 <a
-                  href="/api/topology/leoRoutingWebUI.html"
+                  href={apiBase + "topology/leoRoutingWebUI.html"}
                   target="_blank"
                   rel="noreferrer"
                 >
                   二维拓扑与候选路径
                 </a>
                 <a
-                  href="/api/topology/leoRouting3DWebUI.html"
+                  href={apiBase + "topology/leoRouting3DWebUI.html"}
                   target="_blank"
                   rel="noreferrer"
                 >
@@ -876,4 +885,8 @@ function App() {
     </>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <Target>
+    <App />
+  </Target>,
+);

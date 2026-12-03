@@ -22,6 +22,14 @@ systemd 模板见 rl-training-studio.service，安装前修改 User、WorkingDir
 
 ## 使用
 
+### 从本机控制 asus-server
+
+打开 [本机工作台的服务器视图](http://127.0.0.1:8000/?target=asus-server)，或在页面顶部「运行目标」选择 asus-server。看到「SSH 已连接」即可新建实验、暂停、恢复、停止或查看服务器资源。原有本机实验可切换回「本机」查看。每个标签页独立选择目标。
+
+本机 API 使用已配置的 OpenSSH 别名与密钥，在随机本机端口建立到服务器 127.0.0.1:18765 的 SSH 转发。HTTP 控制、日志、资源采样、报告下载和 WebSocket 训练事件经此通道传输。SSH 断线时远程页面暂停控制并自动重试，重连后补读服务器指标。模型与完整实验文件保存在服务器部署目录的 outputs/studio 下。训练控制页面只管理这个服务创建的实验。
+
+服务器控制 API 使用用户级 systemd 服务 rl-studio-control；登录服务器后可用 `systemctl --user status rl-studio-control` 和 `journalctl --user -u rl-studio-control` 检查状态及启动日志。安装模板见 rl-studio-control.service。浏览器端到端验收命令为 `node webui/frontend/ssh-smoke.mjs`，会实际创建一个两轮的服务器 CPU 实验。
+
 1. New Experiment 可选择仓库模板或浏览器保存的模板，导入 JSON，修改训练、PPO、模型、管理参数或直接编辑环境与场景 JSON。多卡选择指定 CUDA 可见范围，当前优化器使用单卡。训练与评估各有一个执行槽。
 2. Dashboard 和 Training Monitor 根据真实事件展示采样、优化和 Update。WebSocket 重连补读历史。曲线支持三类横轴、五轮滑动均值、实验比较、CSV、JSON、SVG 和 PNG 导出。缺失值留空。估计剩余时间采用最近五轮采样和优化的实测耗时，不含排队与暂停。
 3. Pause、Stop、手动保存均由训练进程在 Update 边界执行。暂停保留进程、Worker 和显存。Force Stop 仅针对当前平台记录并核实身份的进程。停止的实验可通过 continue 创建近似续训任务，再点击 start。该任务使用父模型和两组 Adam 状态，重新创建环境、Worker 与随机序列，从零记录本次新增 Update。

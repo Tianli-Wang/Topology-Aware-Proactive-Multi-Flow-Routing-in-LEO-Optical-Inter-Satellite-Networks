@@ -193,3 +193,24 @@ progress {
   grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
   gap: 10px;
 }
+.target-bar {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 48px;
+  padding: 4px 20px;
+  background: #142338;
+  border-bottom: 1px solid #33445d;
+}
+.target-bar span {
+  color: #67d4dd;
+}
+.connection-panel {
+  margin: 32px;
+}
+aside {
+  top: 48px;
+}

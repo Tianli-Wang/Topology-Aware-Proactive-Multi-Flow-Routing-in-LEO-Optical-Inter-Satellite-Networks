@@ -233,12 +233,15 @@ async def dispatcher():
 async def lifespan(app):
     task = asyncio.create_task(dispatcher())
     yield
+    ssh_target.close()
     task.cancel()
     with suppress(asyncio.CancelledError):
         await task
 
 
 app = FastAPI(title="RL Training Studio", lifespan=lifespan)
+from . import ssh_target
+app.include_router(ssh_target.router)
 hosts = {"localhost", "127.0.0.1", "::1"}
 
 
