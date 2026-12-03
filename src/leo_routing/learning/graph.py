@@ -256,6 +256,37 @@ def compute_endpoint_avail_ratios(snapshot: Snapshot) -> dict[int, float]:
     }
 
 
+def _cached_path_readiness(
+    snapshot: Snapshot,
+    path: tuple,
+    *,
+    use_lookahead: bool,
+    readiness_cache: dict | None,
+) -> dict[str, float]:
+    """在同一决策快照时刻内，按路径与逐跳 PAT 状态缓存 FOU-PAT 就绪特征，避免重复数值积分。"""
+    if readiness_cache is None or not path:
+        return path_readiness_features(snapshot, path, use_lookahead=use_lookahead)
+    state_sig = tuple(
+        (
+            st.status,
+            snapshot.pat_elapsed_s.get(e, 0.0) if st.status == LinkStatus.PAT else 0.0,
+            (
+                st.remaining_pat
+                if (st.status == LinkStatus.PAT and snapshot.pat_descriptors.get(e) is None)
+                else 0.0
+            ),
+        )
+        for e in path
+        for st in (snapshot.links[e],)
+    )
+    key = (snapshot.time, snapshot.horizon, use_lookahead, path, state_sig)
+    cached = readiness_cache.get(key)
+    if cached is None:
+        cached = path_readiness_features(snapshot, path, use_lookahead=use_lookahead)
+        readiness_cache[key] = cached
+    return cached
+
+
 def build_hetero_graph(
     snapshot: Snapshot,
     *,
@@ -263,6 +294,7 @@ def build_hetero_graph(
     use_lookahead: bool = True,
     compact_edges: bool = False,
     endpoint_avail_ratios: dict[int, float] | None = None,
+    readiness_cache: dict | None = None,
 ) -> HeteroGraphInput:
     """将当前快照构建为支持式(29)–(30)双通路消息传递的异构拓扑信息图。
 
@@ -431,7 +463,12 @@ def build_hetero_graph(
         else:
             srv_life_norm = 0.0
         if flow.target_path:
-            tar_readiness = path_readiness_features(snapshot, flow.target_path, use_lookahead=use_lookahead)
+            tar_readiness = _cached_path_readiness(
+                snapshot,
+                flow.target_path,
+                use_lookahead=use_lookahead,
+                readiness_cache=readiness_cache,
+            )
             tar_life_norm = min(tar_readiness["min_lifetime_s"] / horizon, 1.0)
             tar_ready_prob = tar_readiness["ready_prob"]
             tar_exp_ready_log = math.log1p(tar_readiness["expected_ready_s"])
@@ -483,7 +520,12 @@ def build_hetero_graph(
             denom = max(hops, 1)
             dist_sum = sum(snapshot.distance_m.get(e, 0.0) for e in path)
             lat_s = dist_sum / snapshot.light_speed + hops * snapshot.relay_processing_s
-            readiness = path_readiness_features(snapshot, path, use_lookahead=use_lookahead)
+            readiness = _cached_path_readiness(
+                snapshot,
+                path,
+                use_lookahead=use_lookahead,
+                readiness_cache=readiness_cache,
+            )
             min_rem_cap = min(
                 max(0, channel_slots - snapshot.occupied_slots.get(e, 0)) / slot_denom
                 for e in path
