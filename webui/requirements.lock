@@ -1,0 +1,20 @@
+# 服务直接依赖锁定；PyTorch 沿用项目已有、与服务器 CUDA 驱动匹配的环境。
+fastapi==0.121.1
+pydantic==2.12.4
+uvicorn==0.38.0
+psutil==5.9.0
+websockets==16.0
+nvidia-ml-py==12.570.86
+# 以下为开发机实际验收的服务间接依赖；colorama 仅在 Windows 终端使用。
+typing-inspection==0.4.2
+typing_extensions==4.15.0
+pydantic_core==2.41.5
+annotated-types==0.6.0
+h11==0.14.0
+click==8.1.7
+colorama==0.4.6; sys_platform == "win32"
+annotated-doc==0.0.4
+starlette==0.49.3
+anyio==4.2.0
+sniffio==1.3.0
+idna==3.7

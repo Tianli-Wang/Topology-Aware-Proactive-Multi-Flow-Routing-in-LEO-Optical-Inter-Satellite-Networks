@@ -1,0 +1,19 @@
+[Unit]
+Description=RL Training Studio
+After=network.target
+
+[Service]
+# 根据实际仓库和 Python 环境修改路径；使用专用非 root 账户运行。
+User=rlstudio
+WorkingDirectory=/opt/leo-routing
+Environment=PATH=/opt/leo-routing/.venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=RL_STUDIO_DATA=/var/lib/rl-training-studio
+StateDirectory=rl-training-studio
+ExecStart=/bin/bash /opt/leo-routing/webui/start.sh production
+Restart=on-failure
+# 仅重启 API 时保留训练进程，由 SQLite 和进程创建时间重新核实身份。
+KillMode=process
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

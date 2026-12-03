@@ -1,0 +1,195 @@
+@import "tailwindcss";
+/* 桌面固定导航与独立内容区；窄屏收缩左栏并允许表格横向滚动。 */
+:root {
+  color-scheme: dark;
+  font:
+    14px Inter,
+    "Segoe UI",
+    sans-serif;
+  color: #deebfd;
+  background: #0b111c;
+  font-variant-numeric: tabular-nums;
+}
+aside {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: 243px;
+  background: #101927;
+  border-right: 1px solid #273448;
+  padding: 24px 16px;
+}
+header,
+.top,
+.heading,
+.tools,
+nav button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+header {
+  font-size: 21px;
+  font-weight: 650;
+}
+header svg,
+.top svg {
+  color: #5acada;
+}
+small,
+p,
+label {
+  color: #99adc4;
+}
+aside small {
+  font-size: 10px;
+}
+nav {
+  margin-top: 32px;
+}
+button,
+select,
+input,
+textarea {
+  border: 1px solid #33445d;
+  background: #162235;
+  color: inherit;
+  border-radius: 6px;
+  padding: 7px 10px;
+}
+button {
+  cursor: pointer;
+}
+button:hover,
+button.active {
+  background: #203956;
+  color: #a4d5ff;
+}
+nav button {
+  width: 100%;
+  background: none;
+  border: 0;
+  text-align: left;
+  margin: 5px 0;
+  padding: 11px;
+}
+main {
+  margin-left: 243px;
+}
+.top {
+  padding: 12px 4%;
+  border-bottom: 1px solid #273448;
+}
+.top b {
+  margin-left: auto;
+}
+article {
+  padding: 24px 4%;
+  max-width: 1630px;
+  margin: auto;
+}
+.heading {
+  justify-content: space-between;
+  margin-bottom: 20px;
+}
+h1 {
+  font-size: 27px;
+  font-weight: 630;
+}
+h2 {
+  font-size: 16px;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+.primary {
+  background: #2666b5;
+}
+section,
+.cards > div {
+  background: #111d2d;
+  border: 1px solid #293a50;
+  border-radius: 9px;
+  padding: 18px;
+  margin-bottom: 15px;
+  overflow: auto;
+}
+.tools {
+  flex-wrap: wrap;
+}
+.cards,
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+.cards strong,
+.fields input {
+  display: block;
+  margin-top: 6px;
+}
+.cards strong {
+  font:
+    22px Consolas,
+    monospace;
+  color: #6dd9df;
+}
+.fields input {
+  max-width: 100%;
+}
+p {
+  margin: 8px 0;
+}
+progress,
+textarea,
+table {
+  width: 100%;
+}
+textarea {
+  height: 180px;
+  font-family: monospace;
+}
+table {
+  border-collapse: collapse;
+  margin-top: 14px;
+}
+td,
+th {
+  text-align: left;
+  padding: 9px;
+  border-bottom: 1px solid #26384d;
+}
+tbody tr {
+  cursor: pointer;
+}
+tbody tr:hover {
+  background: #1d3047;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font:
+    13px/1.5 Consolas,
+    monospace;
+}
+progress {
+  accent-color: #4389d8;
+}
+@media (max-width: 780px) {
+  aside {
+    width: 165px;
+    padding: 14px 8px;
+  }
+  main {
+    margin-left: 165px;
+  }
+  header {
+    font-size: 15px;
+  }
+  .cards {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+.cores {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
+  gap: 10px;
+}

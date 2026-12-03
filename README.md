@@ -1,5 +1,7 @@
 # 拓扑感知的主动多流路由研究框架
 
+[RL Training Studio](webui/README.md) 提供真实 MAPPO 训练控制、实验监控、检查点及配对评估，并包含本机与服务器启动说明。
+
 这是新论文的可运行研究框架，已对齐 [v12 研究大纲](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md) 完成连续时间 RL 训练环境与双通路异构图策略配置，提供“可预测几何（含可选 $J_2$ 摄动与大气余量）→ 随机到达 → BTRDR Top-8 候选 → FOU–PAT/终端/容量事件推进 → 双通路异构图 GNN–MAPPO 逐流选路 → 连续物理时间 GAE 与 PPO 更新”的完整闭环。
 
 - **Gate 2 两流验收训练（$\delta=2\text{ s}, q=6\text{ s}, d=5\text{ s}$）**：

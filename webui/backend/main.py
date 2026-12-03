@@ -1,0 +1,694 @@
+"""RL Training Studio 单实例服务。队列持久化，训练子进程独立于浏览器和服务。"""
+
+import asyncio
+from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+import psutil
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from leo_routing.learning.trainer import TrainConfig
+from leo_routing.core.config import EnvConfig
+from .store import ACTIVE, DATA, ROOT, db, state, write_json
+
+
+class Experiment(BaseModel):
+    """通过核心数据类校验数学参数；管理字段单独校验并限制文件范围。"""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    experiment_name: str = Field(default="Two-flow MAPPO", min_length=1, max_length=160)
+    description: str = ""
+    parent_run: UUID | None = None
+    parent_checkpoint: str | None = Field(default=None, pattern=r"^update-[0-9]+\.pt$")
+    tags: list[str] = []
+    training: dict = {}
+    environment: dict = {}
+    scenario: dict = {"kind": "two_flow"}
+    num_workers: int = Field(default=1, ge=1, le=128, strict=True)
+    phase_stride_s: float = Field(default=0, ge=0)
+    checkpoint_interval: int = Field(default=10, ge=1, strict=True)
+    eval_interval: int = Field(default=0, ge=0, strict=True)
+    log_interval: int = Field(default=1, ge=1, strict=True)
+    gpu_devices: str = Field(default="", pattern=r"^(\d+(,\d+)*)?$")
+
+
+def validated(spec):
+    data = spec.model_dump(mode="json")
+    if spec.parent_run or spec.parent_checkpoint:
+        if not (
+            spec.parent_run
+            and spec.parent_checkpoint
+            and (
+                DATA / str(spec.parent_run) / "checkpoints" / spec.parent_checkpoint
+            ).is_file()
+        ):
+            raise HTTPException(422, "续训需要已有实验的编号检查点")
+    try:
+        for cls, section in [(TrainConfig, "training"), (EnvConfig, "environment")]:
+            values = data[section]
+            if values.keys() - cls.__dataclass_fields__.keys():
+                raise ValueError(f"{section} 含未知参数")
+            # 严格检查每个已提供字段，保留场景工厂负责补齐的环境默认值。
+            from typing import get_type_hints
+
+            for k, v in values.items():
+                if k != "weights":
+                    TypeAdapter(get_type_hints(cls)[k]).validate_python(v, strict=True)
+        data["training"] = asdict(TrainConfig(**data["training"]))
+        TypeAdapter(EnvConfig).validate_python(data["environment"])
+        scenario = data["scenario"]
+        if scenario.get("kind") not in (
+            "two_flow",
+            "small_constellation",
+            "mega_constellation",
+        ):
+            raise ValueError("未知场景")
+        for k in ("traffic_pairs_file", "ground_stations_file"):
+            if k in scenario:
+                p = (ROOT / scenario[k]).resolve()
+                if (
+                    not p.is_relative_to(ROOT / "configs")
+                    or p.suffix != ".csv"
+                    or not p.is_file()
+                ):
+                    raise ValueError("场景 CSV 必须位于 configs 下")
+        json.dumps(data, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, str(exc))
+    return data
+
+
+def getrun(key):
+    with db() as conn:
+        row = conn.execute("select * from runs where id=?", (str(key),)).fetchone()
+    if not row:
+        raise HTTPException(404, "实验不存在")
+    return describe(row)
+
+
+def describe(row):
+    """由规范化配置和实际文件补全实验摘要，避免复制可能失效的模型文件指针。"""
+    spec = json.loads(row["config"])
+    folder = DATA / row["id"]
+    checkpoint_dir = folder / "checkpoints"
+    return {
+        **dict(row),
+        "config": spec,
+        "algorithm": f"continuous_time_sequential_{spec['training']['arch']}_mappo",
+        "output_directory": str(folder),
+        "latest_checkpoint": (
+            "latest.pt" if (checkpoint_dir / "latest.pt").exists() else None
+        ),
+        "best_checkpoint": "best.pt" if (checkpoint_dir / "best.pt").exists() else None,
+    }
+
+
+def process(row):
+    """联合核对 PID、系统创建时间与专属启动参数，防止 PID 回收后误操作。"""
+    try:
+        p = psutil.Process(row["pid"]) if row["pid"] else None
+        if (
+            p
+            and p.create_time() == row["birth"]
+            and p.cmdline()[-2:] == ["webui.backend.runner", row["id"]]
+            and p.status() != psutil.STATUS_ZOMBIE
+        ):
+            return p
+    except psutil.Error:
+        pass
+
+
+children = {}
+
+
+def schedule():
+    """事务内领取一个任务，每次最多占用一个训练槽位。重启后重新核实进程。"""
+    for key, child in list(children.items()):
+        if child.poll() is not None:
+            del children[key]
+    with db() as conn:
+        conn.execute("begin immediate")
+        for row in conn.execute("select * from runs"):
+            if row["status"] in ACTIVE:
+                if process(row) or (
+                    not row["pid"] and time.time() - row["started"] < 30
+                ):
+                    return
+                conn.execute(
+                    "update runs set status='FAILED',ended=?,error=? where id=?",
+                    (time.time(), "训练进程异常退出，请查看日志", row["id"]),
+                )
+        row = conn.execute(
+            "select * from runs where requested=1 and status='QUEUED' order by created limit 1"
+        ).fetchone()
+        if not row:
+            return
+        key = row["id"]
+        spec = json.loads(row["config"])
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(ROOT / "src") + os.pathsep + str(ROOT),
+            "PYTHONUNBUFFERED": "1",
+        }
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        try:
+            if spec["training"]["device"] != "cpu":
+                devices = gpu_stats()
+                allowed = os.environ.get("CUDA_VISIBLE_DEVICES")
+                selected = spec["gpu_devices"] or (
+                    (allowed or "").split(",")[0] if allowed is not None else "0"
+                )
+                indices = [int(x) for x in selected.split(",")]
+                if allowed is not None and not set(selected.split(",")).issubset(
+                    allowed.split(",")
+                ):
+                    raise ValueError("设备选择超出服务的 CUDA_VISIBLE_DEVICES 范围")
+                if not devices or any(
+                    i >= len(devices)
+                    or devices[i]["used_mb"] > 256
+                    or devices[i]["compute_processes"]
+                    for i in indices
+                ):
+                    raise ValueError("GPU 未确认空闲或 NVML 不可用")
+                env["CUDA_VISIBLE_DEVICES"] = ",".join(
+                    devices[i]["uuid"] for i in indices
+                )
+            else:
+                env["CUDA_VISIBLE_DEVICES"] = ""
+            with (DATA / key / "logs" / "train.log").open("ab") as log:
+                child = subprocess.Popen(
+                    [sys.executable, "-m", "webui.backend.runner", key],
+                    env=env,
+                    cwd=ROOT,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=os.name != "nt",
+                    creationflags=(
+                        subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+                    ),
+                )
+            children[key] = child
+            conn.execute(
+                "update runs set status='STARTING',started=?,pid=?,birth=?,pgid=? where id=?",
+                (
+                    time.time(),
+                    child.pid,
+                    psutil.Process(child.pid).create_time(),
+                    child.pid,
+                    key,
+                ),
+            )
+        except (ValueError, OSError, psutil.Error) as exc:
+            conn.execute(
+                "update runs set status='FAILED',ended=?,error=? where id=?",
+                (time.time(), str(exc), key),
+            )
+
+
+async def dispatcher():
+    while True:
+        # 单个采样周期遇到瞬时文件占用时保留后台调度；异常写入服务日志供排查。
+        for callback in (schedule, dispatch_evaluation):
+            try:
+                await asyncio.to_thread(callback)
+            except Exception:
+                import logging
+
+                logging.getLogger("uvicorn.error").exception("工作台调度失败")
+        await asyncio.sleep(1)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(dispatcher())
+    yield
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+
+app = FastAPI(title="RL Training Studio", lifespan=lifespan)
+hosts = {"localhost", "127.0.0.1", "::1"}
+
+
+def local(headers):
+    """生产环境经 SSH/Tailscale 隧道转发到 loopback，拒绝外站浏览器请求。"""
+    return urlsplit("//" + headers.get("host", "")).hostname in hosts and (
+        not headers.get("origin") or urlsplit(headers["origin"]).hostname in hosts
+    )
+
+
+@app.middleware("http")
+async def protect(request, call_next):
+    if not local(request.headers):
+        return JSONResponse({"detail": "仅接受本机或本地隧道访问"}, status_code=403)
+    return await call_next(request)
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "max_active": 1, "data_directory": str(DATA)}
+
+
+@app.get("/api/config/templates")
+def templates():
+    results = {}
+    for p in sorted((ROOT / "configs").glob("*.json")):
+        d = json.loads(p.read_text(encoding="utf8"))
+        if "training" in d:
+            results[p.stem] = validated(
+                Experiment(**{k: d[k] for k in ("training", "environment", "scenario")})
+            )
+    return results
+
+
+@app.get("/api/config/schema")
+def schema():
+    return {
+        "experiment": Experiment.model_json_schema(),
+        "training": TypeAdapter(TrainConfig).json_schema(),
+        "environment": TypeAdapter(EnvConfig).json_schema(),
+    }
+
+
+@app.get("/api/runs")
+def runs():
+    with db() as conn:
+        return [
+            describe(r)
+            for r in conn.execute("select * from runs order by created desc")
+        ]
+
+
+@app.post("/api/runs")
+def create(spec: Experiment):
+    data = validated(spec)
+    key = str(uuid4())
+    folder = DATA / key
+    for name in ("logs", "checkpoints", "evaluation"):
+        (folder / name).mkdir(parents=True)
+
+    def git(*args):
+        r = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    dirty = git("status", "--porcelain", "--ignore-submodules=all")
+    commit = git("rev-parse", "HEAD")
+    write_json(folder / "config.json", data)
+    write_json(
+        folder / "metadata.json",
+        dict(
+            run_id=key,
+            git_commit=commit,
+            git_dirty=None if dirty is None else bool(dirty),
+        ),
+    )
+    with db() as conn:
+        conn.execute(
+            "insert into runs(id,name,config,status,created,git_commit,dirty) values(?,?,?,'QUEUED',?,?,?)",
+            (
+                key,
+                spec.experiment_name,
+                json.dumps(data),
+                time.time(),
+                commit,
+                None if dirty is None else bool(dirty),
+            ),
+        )
+    return getrun(key)
+
+
+@app.get("/api/runs/{key}")
+def detail(key: UUID):
+    return getrun(key)
+
+
+@app.get("/api/runs/{key}/metrics")
+def metrics(key: UUID):
+    getrun(key)
+    path = DATA / str(key) / "metrics.jsonl"
+    if not path.exists():
+        return []
+    with path.open(encoding="utf8") as stream:
+        return [json.loads(line) for line in stream if line.endswith("\n")]
+
+
+@app.get("/api/runs/{key}/logs")
+def logs(key: UUID):
+    p = DATA / str(key) / "logs" / "train.log"
+    if not p.exists():
+        return ""
+    with p.open("rb") as f:
+        f.seek(max(0, p.stat().st_size - 64000))
+        return f.read().decode("utf8", errors="replace")
+
+
+@app.get("/api/runs/{key}/checkpoints")
+def checkpoints(key: UUID):
+    return [
+        {"name": p.name, "bytes": p.stat().st_size}
+        for p in sorted((DATA / str(key) / "checkpoints").glob("*.pt"))
+    ]
+
+
+@app.post("/api/runs/{key}/{action}")
+def control(key: UUID, action: str):
+    row = getrun(key)
+    if action == "continue":
+        points = sorted(
+            (DATA / str(key) / "checkpoints").glob("update-*.pt"),
+            key=lambda p: int(p.stem[7:]),
+        )
+        if not points:
+            raise HTTPException(409, "没有可用检查点")
+        return create(
+            Experiment(
+                **{
+                    **row["config"],
+                    "parent_run": key,
+                    "parent_checkpoint": points[-1].name,
+                    "experiment_name": row["name"] + " · 近似续训",
+                }
+            )
+        )
+    if action == "clone":
+        return create(
+            Experiment(**{**row["config"], "experiment_name": row["name"] + " · 副本"})
+        )
+    with db() as conn:
+        conn.execute("begin immediate")
+        row = conn.execute("select * from runs where id=?", (str(key),)).fetchone()
+        status = row["status"]
+        changes = {
+            "start": (["QUEUED"], "requested=1"),
+            "pause": (["RUNNING"], "status='PAUSING'"),
+            "resume": (["PAUSED"], "status='RUNNING'"),
+            "checkpoint": (["RUNNING", "PAUSED"], "save=1"),
+            "archive": (["STOPPED", "COMPLETED", "FAILED"], "archived=1"),
+            "stop": (
+                ["QUEUED", "STARTING", "RUNNING", "PAUSING", "PAUSED", "STOPPING"],
+                (
+                    "status='STOPPING'"
+                    if status != "QUEUED"
+                    else "status='STOPPED',ended=unixepoch()"
+                ),
+            ),
+        }
+        if action == "force-stop" and status in ACTIVE:
+            p = process(row)
+            if not p:
+                raise HTTPException(409, "进程身份无法核实")
+            if os.name == "nt":
+                for worker in p.children(recursive=True):
+                    worker.kill()
+                p.kill()
+            else:
+                os.killpg(p.pid, signal.SIGKILL)
+            changes[action] = (ACTIVE, "status='STOPPED',ended=unixepoch()")
+        if action not in changes or status not in changes[action][0]:
+            raise HTTPException(409, "当前状态不支持此操作")
+        conn.execute(
+            "update runs set " + changes[action][1] + " where id=?", (str(key),)
+        )
+    return getrun(key)
+
+
+def gpu_stats():
+    """NVML 缺失时返回空设备列表；卡级占用不计作训练进程占用。"""
+    try:
+        import pynvml as nv
+
+        nv.nvmlInit()
+        try:
+            result = []
+            for i in range(nv.nvmlDeviceGetCount()):
+                h = nv.nvmlDeviceGetHandleByIndex(i)
+                mem = nv.nvmlDeviceGetMemoryInfo(h)
+                result.append(
+                    dict(
+                        index=i,
+                        name=nv.nvmlDeviceGetName(h),
+                        uuid=nv.nvmlDeviceGetUUID(h),
+                        compute_processes=[
+                            dict(
+                                pid=p.pid,
+                                used_mb=(
+                                    p.usedGpuMemory / 2**20
+                                    if isinstance(p.usedGpuMemory, int)
+                                    and 0 <= p.usedGpuMemory <= mem.total
+                                    else None
+                                ),
+                            )
+                            for p in nv.nvmlDeviceGetComputeRunningProcesses(h)
+                        ],
+                        used_mb=mem.used / 2**20,
+                        total_mb=mem.total / 2**20,
+                        util=nv.nvmlDeviceGetUtilizationRates(h).gpu,
+                        temperature=nv.nvmlDeviceGetTemperature(h, 0),
+                        watts=nv.nvmlDeviceGetPowerUsage(h) / 1000,
+                    )
+                )
+            return result
+        finally:
+            nv.nvmlShutdown()
+    except (ImportError, RuntimeError):
+        return []
+    except Exception:
+        return []
+
+
+@app.get("/api/system/resources")
+def resources():
+    DATA.mkdir(parents=True, exist_ok=True)
+    processes = []
+    cards = gpu_stats()
+    gpu_memory = {
+        p["pid"]: p["used_mb"] for card in cards for p in card["compute_processes"]
+    }
+    for row in runs():
+        if row["status"] in ACTIVE and (p := process(row)):
+            with suppress(psutil.Error):
+                for proc in [p, *p.children(recursive=True)]:
+                    processes.append(
+                        dict(
+                            pid=proc.pid,
+                            role="训练主进程" if proc.pid == p.pid else "子进程",
+                            gpu_memory_mb=gpu_memory.get(proc.pid),
+                            rss_mb=proc.memory_info().rss / 2**20,
+                            cpu_seconds=sum(proc.cpu_times()[:2]),
+                        )
+                    )
+    return dict(
+        cpu=psutil.cpu_percent(),
+        cores=psutil.cpu_percent(percpu=True),
+        memory=psutil.virtual_memory()._asdict(),
+        swap=psutil.swap_memory()._asdict(),
+        disk=shutil.disk_usage(DATA)._asdict(),
+        gpus=cards,
+        processes=processes,
+    )
+
+
+@app.websocket("/ws/runs/{key}")
+async def updates(ws: WebSocket, key: UUID):
+    if not local(ws.headers):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    offset = 0
+    path = DATA / str(key) / "metrics.jsonl"
+    try:
+        while True:
+            if path.exists():
+                with path.open("rb") as stream:
+                    stream.seek(offset)
+                    for line in stream:
+                        if not line.endswith(b"\n"):
+                            break
+                        await ws.send_json(json.loads(line))
+                        offset = stream.tell()
+            # 空闲或已完成任务也要回收断开的连接，避免轮询协程长期残留。
+            try:
+                msg = await asyncio.wait_for(ws.receive(), timeout=0.5)
+                if msg["type"] == "websocket.disconnect":
+                    break
+            except asyncio.TimeoutError:
+                pass
+    except (WebSocketDisconnect, RuntimeError, OSError):
+        pass
+
+
+@app.websocket("/ws/system/resources")
+async def live_resources(ws: WebSocket):
+    if not local(ws.headers):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    try:
+        while True:
+            await ws.send_json(await asyncio.to_thread(resources))
+            await asyncio.sleep(2)
+    except (WebSocketDisconnect, RuntimeError, OSError):
+        pass
+
+
+class Evaluation(BaseModel):
+    """评估仅接受平台自产的编号模型；固定文件名避免 latest 在运行时变化。"""
+
+    run_id: UUID
+    checkpoint: str = Field(pattern=r"^update-[0-9]+\.pt$")
+    seeds: list[int] = Field(default=[7], min_length=1, max_length=32)
+    steps: int = Field(default=20, ge=1, le=100000)
+    traffic_scale: float | None = Field(default=None, gt=0)
+    baseline: bool = True
+    template: str | None = None
+
+
+@app.post("/api/evaluations")
+def launch_eval(job: Evaluation):
+    key = str(job.run_id)
+    row = getrun(key)
+    if not (DATA / key / "checkpoints" / job.checkpoint).is_file():
+        raise HTTPException(404, "模型不存在")
+    config = row["config"]
+    if job.template:
+        config = templates().get(job.template)
+        if config is None:
+            raise HTTPException(422, "未知评估场景模板")
+    if len(set(job.seeds)) != len(job.seeds):
+        raise HTTPException(422, "评估种子必须互异")
+    if job.traffic_scale is not None and config["scenario"]["kind"] == "two_flow":
+        raise HTTPException(422, "双流验收场景不支持 traffic_scale")
+    job_id = str(uuid4())
+    folder = DATA / key / "evaluation" / job_id
+    folder.mkdir()
+    write_json(
+        folder / "request.json",
+        {
+            **job.model_dump(mode="json"),
+            "scenario": config["scenario"],
+            "environment": config["environment"],
+        },
+    )
+    write_json(folder / "status.json", {"status": "QUEUED"})
+    return {"id": job_id}
+
+
+def dispatch_evaluation():
+    """单独调度 CPU 评估，每次领取一个。重启后校验旧任务 PID 再继续领取。"""
+    pending = []
+    for item in DATA.glob("*/evaluation/*/status.json"):
+        status = json.loads(item.read_text(encoding="utf8"))
+        if status["status"] in ("STARTING", "RUNNING"):
+            identity = item.parent / "process.json"
+            if identity.exists():
+                proc_data = json.loads(identity.read_text(encoding="utf8"))
+                with suppress(psutil.Error):
+                    proc = psutil.Process(proc_data["pid"])
+                    if (
+                        proc.create_time() == proc_data["birth"]
+                        and proc.status() != psutil.STATUS_ZOMBIE
+                    ):
+                        return
+            write_json(item, {"status": "FAILED", "error": "评估进程异常退出"})
+        if status["status"] == "QUEUED":
+            pending.append(item)
+    if not pending:
+        return
+    folder = min(pending, key=lambda p: p.stat().st_mtime).parent
+    key, job_id = folder.parents[1].name, folder.name
+    write_json(folder / "status.json", {"status": "STARTING"})
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(ROOT / "src") + os.pathsep + str(ROOT),
+        "CUDA_VISIBLE_DEVICES": "",
+    }
+    with (folder / "eval.log").open("ab") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "webui.backend.evaluation", key, job_id],
+            cwd=ROOT,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=os.name != "nt",
+        )
+    children[job_id] = proc
+    write_json(
+        folder / "process.json",
+        dict(pid=proc.pid, birth=psutil.Process(proc.pid).create_time()),
+    )
+
+
+@app.get("/api/evaluations")
+def eval_list():
+    results = []
+    for p in sorted(
+        DATA.glob("*/evaluation/*/status.json"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    ):
+        report = p.parent / "main_perf_report.json"
+        results.append(
+            dict(
+                id=p.parent.name,
+                run_id=p.parents[2].name,
+                **json.loads(p.read_text(encoding="utf8")),
+                summary=(
+                    json.loads(report.read_text(encoding="utf8"))["summary"]
+                    if report.exists()
+                    and json.loads(p.read_text(encoding="utf8"))["status"]
+                    == "COMPLETED"
+                    else None
+                ),
+            )
+        )
+    return results
+
+
+@app.get("/api/evaluations/{key}/{job}/{filename}")
+def report_file(key: UUID, job: UUID, filename: str):
+    """导出仅允许评估器实际写出的三个科研结果文件。"""
+    if filename not in (
+        "main_perf_report.json",
+        "main_perf_runs.csv",
+        "main_perf_summary.csv",
+    ):
+        raise HTTPException(404)
+    path = DATA / str(key) / "evaluation" / str(job) / filename
+    if not path.is_file():
+        raise HTTPException(404)
+    return FileResponse(path, filename=filename)
+
+
+@app.get("/api/topology/{asset}")
+def topology(asset: str):
+    """以白名单复用子模块的原生 2D/3D 路由日志查看器。"""
+    if asset not in (
+        "leoRoutingWebUI.html",
+        "leoRouting3DWebUI.html",
+        "map.jpg",
+        "leo_routing_adapter.js",
+        "leo_routing_3d.js",
+        "leo_routing_3d_math.js",
+    ):
+        raise HTTPException(404)
+    path = ROOT / "external" / "Satellate-2D-visualization" / asset
+    if not path.is_file():
+        raise HTTPException(404, "可视化子模块尚未安装")
+    return FileResponse(path)
+
+
+dist = ROOT / "webui" / "frontend" / "dist"
+if dist.is_dir():
+    app.mount("/", StaticFiles(directory=dist, html=True), name="studio")

@@ -1,0 +1,95 @@
+"""用真实双流训练验证 API、进程跨服务存活、指标一致性与安全边界。"""
+
+import json
+import os
+import time
+
+from fastapi.testclient import TestClient
+
+
+def test_training_lifecycle(tmp_path, monkeypatch):
+    from webui.backend import main, store
+
+    monkeypatch.setenv("RL_STUDIO_DATA", str(tmp_path))
+    monkeypatch.setattr(main, "DATA", tmp_path)
+    monkeypatch.setattr(store, "DATA", tmp_path)
+
+    def client():
+        return TestClient(main.app, base_url="http://localhost")
+
+    def wait(c, route, values):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            row = c.get(route).json()
+            assert row["status"] != "FAILED", row
+            if row["status"] in values:
+                return row
+            time.sleep(0.15)
+        raise AssertionError(row)
+
+    with client() as c:
+        spec = c.get("/api/config/templates").json()["v12_gate2_two_flow"]
+        assert (
+            c.post(
+                "/api/runs", json=spec, headers={"Origin": "https://example.org"}
+            ).status_code
+            == 403
+        )
+        spec["training"].update(updates=3, rollout_steps=4, epochs=1)
+        spec["eval_interval"] = 3
+        run = c.post("/api/runs", json=spec).json()
+        key = run["id"]
+        route = "/api/runs/" + key
+        c.post(route + "/start")
+        wait(c, route, ["RUNNING"])
+        assert c.post(route + "/pause").status_code == 200
+        wait(c, route, ["PAUSED"])
+    # 新服务接管同一 WAL 数据库，子进程仍在优化器安全边界等待。
+    with client() as c:
+        assert c.get(route).json()["status"] == "PAUSED"
+        assert c.post(route + "/resume").status_code == 200
+        wait(c, route, ["COMPLETED"])
+        rows = [
+            r["metrics"]
+            for r in c.get(route + "/metrics").json()
+            if r["event"] == "update_completed"
+        ]
+        source = (
+            (tmp_path / key / "training" / "training.jsonl").read_text().splitlines()
+        )
+        assert rows == [json.loads(s) for s in source]
+        assert rows[-1]["steps"] == 12
+        assert (tmp_path / key / "checkpoints" / "latest.pt").is_file()
+        # 使用相同种子、相同训练器关闭观察器重跑，逐张量核对最终模型。
+        import torch
+        from leo_routing.learning.parallel import train_parallel_mappo
+        from leo_routing.learning.trainer import TrainConfig
+
+        train_parallel_mappo(
+            spec,
+            TrainConfig(**spec["training"]),
+            tmp_path / "control",
+            show_progress=True,
+        )
+
+        def weights(path):
+            return torch.load(path, map_location="cpu", weights_only=True)[
+                "model_state"
+            ]
+
+        reference = weights(tmp_path / "control" / "checkpoint.pt")
+        actual = weights(tmp_path / key / "checkpoints" / "latest.pt")
+        assert all(torch.equal(reference[k], actual[k]) for k in reference)
+        resumed = c.post(route + "/continue").json()["id"]
+        c.post("/api/runs/" + resumed + "/start")
+        wait(c, "/api/runs/" + resumed, ["COMPLETED"])
+        deadline = time.monotonic() + 90
+        while not (tmp_path / key / "checkpoints" / "best.pt").exists():
+            assert time.monotonic() < deadline, c.get("/api/evaluations").json()
+            time.sleep(0.3)
+        clone = c.post(route + "/clone").json()["id"]
+        route = "/api/runs/" + clone
+        c.post(route + "/start")
+        wait(c, route, ["RUNNING"])
+        c.post(route + "/stop")
+        wait(c, route, ["STOPPED"])

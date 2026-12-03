@@ -157,7 +157,9 @@ def _rollout_worker_loop(
                 break
             state_dict_cpu, rollout_steps = msg
             model.load_state_dict(state_dict_cpu)
+            collect_start = perf_counter()
             rollout = collect_rollout(env, model, rollout_steps, cfg, order_rng)
+            collect_seconds = perf_counter() - collect_start
             # 合批架构在 worker 侧预合并分块并剥离无用字段，避免主进程 Pipe 单线程反序列化数十万零散对象
             payload = (
                 pack_rollout_for_ipc(rollout, arch=cfg.arch, clip_mode=cfg.clip_mode)
@@ -170,6 +172,7 @@ def _rollout_worker_loop(
                     payload,
                     {
                         "env_time": float(env.time),
+                        "collect_s": collect_seconds,
                         "arrivals": int(env.totals["arrivals"]),
                         "completions": int(env.totals["completions"]),
                         "invalid": int(env.totals["invalid"]),
@@ -275,6 +278,7 @@ class ParallelRolloutPool:
                     {k: v.detach().cpu() for k, v in model.state_dict().items()}
                 )
                 sample_model = self._single_model
+            collect_start = perf_counter()
             rollout = collect_rollout(
                 self._single_env,
                 sample_model,
@@ -283,6 +287,7 @@ class ParallelRolloutPool:
                 self._single_order_rng,
             )
             stats = {
+                "collect_s": perf_counter() - collect_start,
                 "env_time": float(self._single_env.time),
                 "arrivals": int(self._single_env.totals["arrivals"]),
                 "completions": int(self._single_env.totals["completions"]),
@@ -363,6 +368,7 @@ def update_mappo_from_rollouts(
     *,
     normalize_per_env: bool = True,
     chunk_size: int = 32,
+    epoch_callback=None,
 ) -> dict:
     """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
     device = next(model.parameters()).device
@@ -549,7 +555,7 @@ def update_mappo_from_rollouts(
         model.train()
         last_diag: dict = {}
         denom_clip = total_flows if config.clip_mode == "per_flow" else non_empty_events
-        for _ in range(config.epochs):
+        for epoch_index in range(config.epochs):
             actor_optimizer.zero_grad()
             critic_optimizer.zero_grad()
 
@@ -670,6 +676,8 @@ def update_mappo_from_rollouts(
                     joint_abs_log_ratio_sum / non_empty_events if non_empty_events > 0 else 0.0
                 ),
             }
+            if epoch_callback:
+                epoch_callback(epoch_index + 1)
     else:
         critic_chunks = None
         if device.type == "cuda":
@@ -677,7 +685,7 @@ def update_mappo_from_rollouts(
 
         model.train()
         last_diag = {}
-        for _ in range(config.epochs):
+        for epoch_index in range(config.epochs):
             values = _batched_critic_values(
                 model,
                 env_graphs,
@@ -775,6 +783,9 @@ def update_mappo_from_rollouts(
                 ),
             }
 
+            if epoch_callback:
+                epoch_callback(epoch_index + 1)
+
     # 抽样测量打分头 tanh 前幅值与饱和率（复用首批轮首图，开销极小）
     abs_u_vals: list[torch.Tensor] = []
     sat_vals: list[torch.Tensor] = []
@@ -840,6 +851,7 @@ def train_parallel_mappo(
     phase_stride_s: float = 0.0,
     normalize_per_env: bool = True,
     show_progress: bool = False,
+    observer=None,
 ) -> dict:
     """运行多进程并行采集 + GPU 合批更新的连续时间 MAPPO 训练并保存标准检查点。"""
     output_dir = Path(output_dir)
@@ -869,6 +881,9 @@ def train_parallel_mappo(
         )
         actor_optimizer = torch.optim.Adam(actor_params, lr=config.learning_rate)
         critic_optimizer = torch.optim.Adam(critic_params, lr=critic_lr)
+        if observer:
+            # 可选续训只载入模型和优化器；新任务仍按原有方式初始化各条环境轨迹。
+            observer.initialize(model, actor_optimizer, critic_optimizer)
         initial = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
         initial_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
         history: list[dict] = []
@@ -888,9 +903,15 @@ def train_parallel_mappo(
             env_config_dict, scenario_config_dict = pool.primary_env_configs()
             allow_rej = bool(env_config_dict.get("allow_rejection", False))
             for update_index in range(config.updates):
+                # 工作台通过可选观察器记录采样阶段。命令行调用默认跳过全部回调。
+                if observer:
+                    observer.phase("rollout_started", update_index + 1)
                 t0 = perf_counter()
                 rollouts, worker_stats = pool.collect(model, config.rollout_steps)
                 t_collect = perf_counter() - t0
+                if observer:
+                    observer.phase("rollout_completed", update_index + 1)
+                    observer.phase("ppo_started", update_index + 1)
                 t1 = perf_counter()
                 metrics = update_mappo_from_rollouts(
                     model,
@@ -901,6 +922,8 @@ def train_parallel_mappo(
                     rollouts,
                     config,
                     normalize_per_env=normalize_per_env,
+                    epoch_callback=(lambda epoch: observer.phase("epoch_completed", update_index + 1,
+                                    {"epoch":epoch})) if observer else None,
                 )
                 t_update = perf_counter() - t1
                 metrics.update(
@@ -912,6 +935,12 @@ def train_parallel_mappo(
                     total_invalid=sum(ws["invalid"] for ws in worker_stats),
                 )
                 history.append(metrics)
+                if observer:
+                    # 附加统计仅用于工作台日志，吞吐分母含采样与本轮 PPO 优化。
+                    metrics.update(environment_steps_per_second=config.rollout_steps*num_workers/(t_collect+t_update),
+                                   worker_collect_s=[ws["collect_s"] for ws in worker_stats],
+                                   parameter_l2_change=float((torch.cat([p.detach().flatten() for p in model.parameters()])-initial).norm().cpu()),
+                                   actor_parameter_l2_change=float((torch.cat([p.detach().flatten() for p in actor_params])-initial_actor).norm().cpu()))
                 log_file.write(json.dumps(metrics, ensure_ascii=False, allow_nan=False) + "\n")
                 log_file.flush()
                 pbar.set_postfix(
@@ -922,6 +951,10 @@ def train_parallel_mappo(
                     refresh=False,
                 )
                 pbar.update(1)
+                # 仅在优化器完成当前轮、日志已落盘时响应暂停或停止请求。
+                if observer:
+                    observer.boundary(metrics, model, actor_optimizer, critic_optimizer,
+                                      env_config_dict, scenario_config_dict)
             env_sum = pool.primary_env_summary()
 
         final = torch.cat([p.detach().flatten().clone() for p in model.parameters()])

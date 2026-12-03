@@ -18,3 +18,4 @@ dist/
 myPapers/
 workingPaper/
 docs/figures/Gemini_Generated_Image_*.jpg
+node_modules/
