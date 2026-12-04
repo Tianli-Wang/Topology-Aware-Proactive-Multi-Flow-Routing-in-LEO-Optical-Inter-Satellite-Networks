@@ -80,6 +80,17 @@ def test_training_lifecycle(tmp_path, monkeypatch):
         reference = weights(tmp_path / "control" / "checkpoint.pt")
         actual = weights(tmp_path / key / "checkpoints" / "latest.pt")
         assert all(torch.equal(reference[k], actual[k]) for k in reference)
+        # 校验增强后的实验摘要、检查点元信息、按 run_id 过滤的评估列表以及归档/删除接口。
+        refreshed = c.get(route).json()
+        assert refreshed["last_update"] == 3
+        assert refreshed["environment_steps"] == 12
+        assert refreshed["has_numbered_checkpoint"] is True
+        ckpts = c.get(route + "/checkpoints").json()
+        assert any(item["name"] == "latest.pt" and item["is_latest"] for item in ckpts)
+        assert any(item["name"].startswith("update-") and item["update"] == 3 for item in ckpts)
+        assert c.get(route + "/logs/download").status_code == 200
+        assert c.post(route + "/archive").json()["archived"] == 1
+        assert c.post(route + "/unarchive").json()["archived"] == 0
         resumed = c.post(route + "/continue").json()["id"]
         c.post("/api/runs/" + resumed + "/start")
         wait(c, "/api/runs/" + resumed, ["COMPLETED"])
@@ -87,9 +98,17 @@ def test_training_lifecycle(tmp_path, monkeypatch):
         while not (tmp_path / key / "checkpoints" / "best.pt").exists():
             assert time.monotonic() < deadline, c.get("/api/evaluations").json()
             time.sleep(0.3)
+        evals = c.get(f"/api/evaluations?run_id={key}").json()
+        assert evals and evals[0]["checkpoint"] == "update-000003.pt"
+        assert evals[0]["automatic"] is True
+        assert evals[0]["has_log"] is True
+        assert c.get(f"/api/evaluations/{key}/{evals[0]['id']}/log").status_code == 200
         clone = c.post(route + "/clone").json()["id"]
         route = "/api/runs/" + clone
         c.post(route + "/start")
         wait(c, route, ["RUNNING"])
+        assert c.delete(route).status_code == 409
         c.post(route + "/stop")
         wait(c, route, ["STOPPED"])
+        assert c.delete(route).status_code == 200
+        assert c.get(route).status_code == 404

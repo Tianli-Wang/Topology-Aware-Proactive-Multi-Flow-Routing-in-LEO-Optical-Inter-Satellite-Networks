@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -97,13 +98,79 @@ def getrun(key):
     return describe(row)
 
 
+def latest_run_progress(folder, total_updates: int) -> dict:
+    """从实验目录尾部O(1)读取训练最新进度与检查点概要，避免扫描全量历史。"""
+    progress = {
+        "last_update": 0,
+        "total_updates": total_updates,
+        "environment_steps": 0,
+        "mean_reward": None,
+        "explained_variance": None,
+        "last_event": None,
+        "last_event_time": None,
+        "has_numbered_checkpoint": False,
+        "checkpoint_count": 0,
+        "best_info": None,
+    }
+    metrics_path = folder / "metrics.jsonl"
+    if metrics_path.is_file():
+        try:
+            with metrics_path.open("rb") as stream:
+                size = stream.seek(0, 2)
+                stream.seek(max(0, size - 65536))
+                if stream.tell():
+                    stream.readline()
+                tail_lines = [line for line in stream if line.endswith(b"\n")]
+            # 倒序扫描尾部行，分别捕获最新任意阶段事件和最新一轮 update_completed 指标。
+            found_update = False
+            for raw_line in reversed(tail_lines):
+                try:
+                    rec = json.loads(raw_line)
+                except ValueError:
+                    continue
+                if progress["last_event"] is None:
+                    progress["last_event"] = rec.get("event")
+                    progress["last_event_time"] = rec.get("timestamp")
+                if not found_update and rec.get("event") == "update_completed":
+                    m = rec.get("metrics") or {}
+                    progress["last_update"] = rec.get("update", 0)
+                    progress["environment_steps"] = rec.get("environment_steps", 0)
+                    progress["mean_reward"] = m.get("mean_reward")
+                    progress["explained_variance"] = m.get("explained_variance")
+                    found_update = True
+                if found_update and progress["last_event"] is not None:
+                    break
+        except OSError:
+            pass
+
+    checkpoint_dir = folder / "checkpoints"
+    if checkpoint_dir.is_dir():
+        numbered = list(checkpoint_dir.glob("update-*.pt"))
+        progress["checkpoint_count"] = len(numbered)
+        progress["has_numbered_checkpoint"] = len(numbered) > 0
+        best_record = checkpoint_dir / "best.json"
+        if best_record.is_file():
+            try:
+                best_data = json.loads(best_record.read_text(encoding="utf8"))
+                progress["best_info"] = {
+                    "checkpoint": best_data.get("checkpoint"),
+                    "score": best_data.get("score"),
+                    "evaluation": best_data.get("evaluation"),
+                }
+            except (OSError, ValueError):
+                pass
+    return progress
+
+
 def describe(row):
     """由规范化配置和实际文件补全实验摘要，避免复制可能失效的模型文件指针。"""
     spec = json.loads(row["config"])
     folder = DATA / row["id"]
     checkpoint_dir = folder / "checkpoints"
+    summary = latest_run_progress(folder, spec["training"]["updates"])
     return {
         **dict(row),
+        **summary,
         "config": spec,
         "algorithm": f"continuous_time_sequential_{spec['training']['arch']}_mappo",
         "output_directory": str(folder),
@@ -271,12 +338,19 @@ def health():
 @app.get("/api/config/templates")
 def templates():
     results = {}
-    for p in sorted((ROOT / "configs").glob("*.json")):
+    config_dir = ROOT / "configs"
+    # 仓库中的命令行场景也用于工作台评估，沿用原来的模板名与三个场景配置段。
+    for p in sorted(config_dir.glob("*.json")):
         d = json.loads(p.read_text(encoding="utf8"))
         if "training" in d:
             results[p.stem] = validated(
                 Experiment(**{k: d[k] for k in ("training", "environment", "scenario")})
             )
+    # 工作台专用模板可设置实验名、说明和资源参数，使用与创建实验相同的校验。
+    for p in sorted((config_dir / "webui").glob("*.json")):
+        results[p.stem] = validated(
+            Experiment.model_validate_json(p.read_text(encoding="utf8"))
+        )
     return results
 
 
@@ -352,21 +426,64 @@ def metrics(key: UUID):
 
 
 @app.get("/api/runs/{key}/logs")
-def logs(key: UUID):
+def logs(key: UUID, tail_bytes: int = 65536):
+    """读取训练进程标准输出尾部文本，默认 64 KiB，可通过 tail_bytes 调整窗口大小。"""
+    getrun(key)
     p = DATA / str(key) / "logs" / "train.log"
     if not p.exists():
         return ""
+    window = max(4096, min(tail_bytes, 1048576))
     with p.open("rb") as f:
-        f.seek(max(0, p.stat().st_size - 64000))
+        f.seek(max(0, p.stat().st_size - window))
         return f.read().decode("utf8", errors="replace")
+
+
+@app.get("/api/runs/{key}/logs/download")
+def download_logs(key: UUID):
+    """下载完整训练日志文件。"""
+    getrun(key)
+    p = DATA / str(key) / "logs" / "train.log"
+    if not p.is_file():
+        raise HTTPException(404, "训练日志文件不存在")
+    return FileResponse(p, filename=f"train-{key}.log")
 
 
 @app.get("/api/runs/{key}/checkpoints")
 def checkpoints(key: UUID):
-    return [
-        {"name": p.name, "bytes": p.stat().st_size}
-        for p in sorted((DATA / str(key) / "checkpoints").glob("*.pt"))
-    ]
+    """列出检查点文件，补充更新时间、轮次号及 latest/best 标记。"""
+    getrun(key)
+    checkpoint_dir = DATA / str(key) / "checkpoints"
+    if not checkpoint_dir.is_dir():
+        return []
+    best_target = None
+    best_score = None
+    best_record = checkpoint_dir / "best.json"
+    if best_record.is_file():
+        try:
+            best_data = json.loads(best_record.read_text(encoding="utf8"))
+            best_target = best_data.get("checkpoint")
+            best_score = best_data.get("score")
+        except (OSError, ValueError):
+            pass
+
+    items = []
+    for p in sorted(checkpoint_dir.glob("*.pt")):
+        st = p.stat()
+        match = re.fullmatch(r"update-(\d+)\.pt", p.name)
+        update_num = int(match[1]) if match else None
+        is_best = p.name == "best.pt" or (best_target is not None and p.name == best_target)
+        items.append(
+            {
+                "name": p.name,
+                "bytes": st.st_size,
+                "modified": st.st_mtime,
+                "update": update_num,
+                "is_latest": p.name == "latest.pt",
+                "is_best": is_best,
+                "best_score": best_score if is_best else None,
+            }
+        )
+    return items
 
 
 @app.post("/api/runs/{key}/{action}")
@@ -402,7 +519,8 @@ def control(key: UUID, action: str):
             "pause": (["RUNNING"], "status='PAUSING'"),
             "resume": (["PAUSED"], "status='RUNNING'"),
             "checkpoint": (["RUNNING", "PAUSED"], "save=1"),
-            "archive": (["STOPPED", "COMPLETED", "FAILED"], "archived=1"),
+            "archive": (["QUEUED", "STOPPED", "COMPLETED", "FAILED"], "archived=1"),
+            "unarchive": (["QUEUED", "STOPPED", "COMPLETED", "FAILED"], "archived=0"),
             "stop": (
                 ["QUEUED", "STARTING", "RUNNING", "PAUSING", "PAUSED", "STOPPING"],
                 (
@@ -429,6 +547,32 @@ def control(key: UUID, action: str):
             "update runs set " + changes[action][1] + " where id=?", (str(key),)
         )
     return getrun(key)
+
+
+@app.delete("/api/runs/{key}")
+def delete_run(key: UUID):
+    """删除非活跃实验的数据库记录及其本地工作目录。"""
+    key_str = str(key)
+    with db() as conn:
+        conn.execute("begin immediate")
+        row = conn.execute("select * from runs where id=?", (key_str,)).fetchone()
+        if not row:
+            raise HTTPException(404, "实验不存在")
+        if row["status"] in ACTIVE:
+            raise HTTPException(409, "运行中的实验不可删除，请先停止")
+        # 进程写入终态后可能正在退出清理，短暂等待后再校验是否仍存活，避免瞬时误报 409。
+        proc = process(row)
+        if proc is not None:
+            with suppress(psutil.Error):
+                proc.wait(timeout=2)
+            if process(row) is not None:
+                raise HTTPException(409, "训练进程仍在收尾退出，请稍后再试")
+        conn.execute("delete from runs where id=?", (key_str,))
+    folder = (DATA / key_str).resolve()
+    # 确保目标目录严格位于数据根目录之下后再清理磁盘文件。
+    if folder.is_relative_to(DATA.resolve()) and folder != DATA.resolve() and folder.exists():
+        shutil.rmtree(folder, ignore_errors=True)
+    return {"deleted": key_str}
 
 
 def gpu_stats():
@@ -638,19 +782,22 @@ def dispatch_evaluation():
 
 
 @app.get("/api/evaluations")
-def eval_list():
+def eval_list(run_id: UUID | None = None):
+    """查询评估任务列表；提供 run_id 时仅扫描对应实验目录以降低磁盘 IO。"""
     from hashlib import sha256
-    import re
 
+    pattern = f"{run_id}/evaluation/*/status.json" if run_id else "*/evaluation/*/status.json"
     results = []
     for p in sorted(
-        DATA.glob("*/evaluation/*/status.json"),
+        DATA.glob(pattern),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     ):
         report = p.parent / "main_perf_report.json"
+        status_data = json.loads(p.read_text(encoding="utf8"))
         # 用实际评估协议分组，避免跨场景、种子和评估窗口比较时延。
         comparison = {}
+        meta = {}
         try:
             request = json.loads((p.parent / "request.json").read_text(encoding="utf8"))
             checkpoint = re.fullmatch(r"update-(\d+)\.pt", request["checkpoint"])
@@ -672,6 +819,17 @@ def eval_list():
                         json.dumps(protocol, sort_keys=True).encode()
                     ).hexdigest(),
                 )
+            meta = dict(
+                checkpoint=request.get("checkpoint"),
+                seeds=request.get("seeds"),
+                steps=request.get("steps"),
+                traffic_scale=request.get("traffic_scale"),
+                baseline=request.get("baseline", True),
+                template=request.get("template"),
+                automatic=bool(request.get("automatic", False)),
+                scenario_kind=(request.get("scenario") or {}).get("kind"),
+                has_log=(p.parent / "eval.log").is_file(),
+            )
         except (OSError, ValueError, KeyError, TypeError):
             pass
         results.append(
@@ -679,17 +837,27 @@ def eval_list():
                 id=p.parent.name,
                 run_id=p.parents[2].name,
                 **comparison,
-                **json.loads(p.read_text(encoding="utf8")),
+                **meta,
+                **status_data,
                 summary=(
                     json.loads(report.read_text(encoding="utf8"))["summary"]
-                    if report.exists()
-                    and json.loads(p.read_text(encoding="utf8"))["status"]
-                    == "COMPLETED"
+                    if report.exists() and status_data.get("status") == "COMPLETED"
                     else None
                 ),
             )
         )
     return results
+
+
+@app.get("/api/evaluations/{key}/{job}/log")
+def evaluation_log(key: UUID, job: UUID):
+    """读取指定评估任务的 eval.log 尾部 64 KiB 输出，便于排查异常。"""
+    p = DATA / str(key) / "evaluation" / str(job) / "eval.log"
+    if not p.is_file():
+        return ""
+    with p.open("rb") as f:
+        f.seek(max(0, p.stat().st_size - 65536))
+        return f.read().decode("utf8", errors="replace")
 
 
 @app.get("/api/evaluations/{key}/{job}/{filename}")

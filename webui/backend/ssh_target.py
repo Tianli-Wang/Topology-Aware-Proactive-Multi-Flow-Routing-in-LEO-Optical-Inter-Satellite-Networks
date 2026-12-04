@@ -118,7 +118,7 @@ async def status():
         return {"target": HOST, "connected": False}
 
 
-@router.api_route("/api/ssh/remote/{path:path}", methods=["GET", "POST"])
+@router.api_route("/api/ssh/remote/{path:path}", methods=["GET", "POST", "DELETE"])
 async def relay(path: str, request: Request):
     """转发平台业务 API，不转发认证头、浏览器 Cookie 或客户端指定的地址。"""
     if (

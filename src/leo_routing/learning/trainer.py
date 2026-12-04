@@ -68,6 +68,21 @@ class TrainConfig:
     clip_mode: str = "per_flow"
     device: str = "cpu"
     compact_graph: bool | None = None
+    # 可选 BTRDR-Rand 训练预热物理时长（秒）；>0 时跳过空网 0→稳态爬坡期，避免失真 Critic 估值
+    warmup_seconds: float = 0.0
+    # 每个 PPO epoch 内将采集批次随机划分为多少个 minibatch 分别执行梯度裁剪与参数更新（默认 1 保持与全批更新完全兼容）
+    num_minibatches: int = 1
+    # BTRDR-Rand 行为克隆（BC）预热采集的决策轮数（0 表示关闭；>0 时在 PPO 前先对齐专家基础守恒行为）
+    bc_warmup_steps: int = 0
+    # 行为克隆预热的优化轮数与学习率
+    bc_epochs: int = 8
+    bc_learning_rate: float = 2e-3
+    # 前若干次 PPO update 冻结 Actor 仅训练 Critic，防止初期高方差估值冲散 BC 策略
+    critic_warmup_updates: int = 0
+    # 诊断默认关闭；两个 R3 分块上限为空时沿用设备自适应规则。
+    profile_collect: bool = False
+    r3_chunk_size: int | None = None
+    r3_max_demands_per_chunk: int | None = None
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -80,15 +95,43 @@ class TrainConfig:
             raise ValueError("device 必须是 cpu、cuda 或 auto")
         if not math.isfinite(self.discount_rate) or self.discount_rate <= 0:
             raise ValueError("discount_rate 必须为有限正数")
-        for name in ("rollout_steps", "updates", "epochs", "hidden_dim", "torch_num_threads"):
+        for name in (
+            "rollout_steps",
+            "updates",
+            "epochs",
+            "hidden_dim",
+            "torch_num_threads",
+            "num_minibatches",
+            "bc_epochs",
+        ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} 必须是正整数")
+        if (
+            isinstance(self.bc_warmup_steps, bool)
+            or not isinstance(self.bc_warmup_steps, int)
+            or self.bc_warmup_steps < 0
+        ):
+            raise ValueError("bc_warmup_steps 必须是非负整数")
+        if (
+            isinstance(self.critic_warmup_updates, bool)
+            or not isinstance(self.critic_warmup_updates, int)
+            or self.critic_warmup_updates < 0
+        ):
+            raise ValueError("critic_warmup_updates 必须是非负整数")
+        for name in ("r3_chunk_size", "r3_max_demands_per_chunk"):
+            value = getattr(self, name)
+            if value is not None and (
+                self.arch != "r3_hetero" or type(value) is not int or value <= 0
+            ):
+                raise ValueError(f"{name} 仅支持 R3，且必须是正整数或 None")
         if not 0 <= self.gae_lambda <= 1 or not 0 < self.clip_epsilon < 1:
             raise ValueError("gae_lambda 或 clip_epsilon 超出有效范围")
-        for name in ("learning_rate", "max_grad_norm"):
+        for name in ("learning_rate", "max_grad_norm", "bc_learning_rate"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} 必须是有限正数")
+        if not math.isfinite(self.warmup_seconds) or self.warmup_seconds < 0.0:
+            raise ValueError("warmup_seconds 必须是非负有限数")
         if self.critic_learning_rate is not None and (
             not math.isfinite(self.critic_learning_rate) or self.critic_learning_rate <= 0
         ):
@@ -158,6 +201,7 @@ def sample_round(
     compact_edges: bool | None = None,
     readiness_cache: dict | None = None,
     round_cache: RoundGraphCache | None = None,
+    save_forced_graph: bool = True,
 ):
     """按给定轮内顺位逐流生成动作，每步后立即刷新临时资源记录与图消息。"""
     del arch
@@ -181,11 +225,11 @@ def sample_round(
     can_preview = getattr(env, "can_preview_action", None)
     actions, samples = {}, []
     for fid in order:
-        # 训练时集中 Critic 已使用相同轮首快照构图，首个 Actor 可直接读取。
-        if not actions and round_cache.base is not None:
-            graph = round_cache.base
-        else:
-            graph = build_hetero_graph(
+        # 首个 Actor 可以复用 Critic 的轮首图。尚未行动的流的候选槽位
+        # 也可以从轮首图读取，前序动作对物理可行性的影响由当前快照的掩码体现。
+        initial_graph = round_cache.base
+        if initial_graph is None:
+            initial_graph = build_hetero_graph(
                 snapshot,
                 allow_cancel=True,
                 use_lookahead=use_lookahead,
@@ -194,8 +238,8 @@ def sample_round(
                 readiness_cache=local_readiness_cache,
                 round_cache=round_cache,
             )
-        index = graph.flow_ids.index(fid)
-        options = graph.actions[index]
+        index = initial_graph.flow_ids.index(fid)
+        options = initial_graph.actions[index]
         # 掩码构建阶段优先使用轻量物理校验，仅对最终选中动作生成下一轮内快照
         if can_preview is not None:
             previews = None
@@ -204,9 +248,33 @@ def sample_round(
             previews = [env.preview_action(snapshot, fid, option) for option in options]
             valid_flags = [preview is not None for preview in previews]
         mask = torch.tensor(valid_flags, dtype=torch.bool)
-        distribution = model.masked_distribution(graph, index, mask)
-        choice = distribution.probs.argmax() if deterministic else distribution.sample()
-        action_index = int(choice)
+        num_valid = sum(valid_flags)
+        forced = deterministic and num_valid == 1
+        graph = initial_graph
+        if actions:
+            if forced and not save_forced_graph:
+                # 确定性评测只读取诊断量。唯一合法动作的概率恒为 1，
+                # 因此可直接提交该动作，省去这一步的整图组装与编码。
+                graph = None
+            else:
+                graph = build_hetero_graph(
+                    snapshot,
+                    allow_cancel=True,
+                    use_lookahead=use_lookahead,
+                    compact_edges=use_compact,
+                    endpoint_avail_ratios=ep_ratios,
+                    readiness_cache=local_readiness_cache,
+                    round_cache=round_cache,
+                )
+        if forced:
+            action_index = valid_flags.index(True)
+            old_log_prob = 0.0
+        else:
+            # 随机采样保留原先的随机数消耗，包括只有一个合法动作的情况。
+            distribution = model.masked_distribution(graph, index, mask)
+            choice = distribution.probs.argmax() if deterministic else distribution.sample()
+            action_index = int(choice)
+            old_log_prob = float(distribution.log_prob(choice))
 
         total_cand = sum(1 for opt in options if opt.kind == ActionKind.ROUTE)
         masked_cand = sum(
@@ -219,7 +287,7 @@ def sample_round(
             if opt.kind == ActionKind.ROUTE and opt.path
         })
         only_keep = (
-            sum(1 for ok in valid_flags if ok) == 1
+            num_valid == 1
             and bool(options)
             and options[0].kind == ActionKind.KEEP
             and valid_flags[0]
@@ -234,7 +302,7 @@ def sample_round(
                 flow_index=index,
                 mask=mask,
                 action_index=action_index,
-                old_log_prob=float(distribution.log_prob(choice)),
+                old_log_prob=old_log_prob,
                 only_keep=only_keep,
                 only_keep_or_cancel=only_keep_or_cancel,
                 masked_candidates=masked_cand,
@@ -258,7 +326,7 @@ def sample_round(
     return order, actions, samples
 
 
-def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rollout:
+def collect_rollout(env, model, length: int, config=None, order_rng=None, *, timings: dict | None = None) -> Rollout:
     """从当前物理状态继续采样；不 reset，也不因单流完成而截断网络过程。"""
     rollout = Rollout()
     cfg = config or TrainConfig()
@@ -266,7 +334,11 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
         order_rng = random.Random(cfg.order_seed)
     with torch.no_grad():
         # 直接接力 env.step() 返回的 result.snapshot，消除每步重复调用 env.observe()
+        started = perf_counter() if timings is not None else 0.0
         snapshot = env.observe()
+        if timings is not None:
+            timings.update(observe_s=perf_counter()-started, round_graph_s=0.0,
+                           sample_critic_s=0.0, env_step_s=0.0)
         for _ in range(length):
             if cfg.btrdr_candidates:
                 t_cand = perf_counter()
@@ -280,6 +352,7 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 rollout.candidate_gen_ms.append((perf_counter() - t_cand) * 1000.0)
             else:
                 rollout.candidate_gen_ms.append(0.0)
+            started = perf_counter() if timings is not None else 0.0
             use_compact = (
                 (len(snapshot.links) > 500)
                 if cfg.compact_graph is None
@@ -295,9 +368,15 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 readiness_cache=step_readiness_cache,
                 round_cache=round_cache,
             )
+            if timings is not None:
+                now = perf_counter()
+                timings["round_graph_s"] += now - started
+                started = now
             # 集中 Critic 在抽取排列前读取轮首全网图，自然对均匀排列取期望。
             rollout.values.append(float(model.value(graph)))
             t_start = perf_counter()
+            if timings is not None:
+                timings["sample_critic_s"] += t_start - started
             order, actions, samples = sample_round(
                 env,
                 model,
@@ -311,7 +390,10 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 round_cache=round_cache,
             )
             rollout.round_decode_ms.append((perf_counter() - t_start) * 1000.0)
+            started = perf_counter() if timings is not None else 0.0
             result = env.step(actions, order=order, discount_rate=cfg.discount_rate)
+            if timings is not None:
+                timings["env_step_s"] += perf_counter() - started
             rollout.flow_samples.append(samples)
             rollout.rewards.append(result.discounted_reward)
             rollout.durations.append(result.duration_s)
@@ -322,6 +404,8 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
             next_snapshot = getattr(result, "snapshot", None)
             snapshot = next_snapshot if next_snapshot is not None else env.observe()
         # 片段截断时利用末端真实下一状态的 Critic 估值补全后续回报（Bootstrap）。
+        # Bootstrap 独立计量，避免掺入逐事件候选生成和轮首图时间。
+        started = perf_counter() if timings is not None else 0.0
         last_snapshot = snapshot
         if cfg.btrdr_candidates:
             last_snapshot = btrdr_candidate_snapshot(
@@ -343,6 +427,12 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
             compact_edges=use_compact,
         )
         rollout.bootstrap_value = float(model.value(last_graph))
+        if timings is not None:
+            timings["bootstrap_s"] = perf_counter() - started
+            timings["btrdr_s"] = sum(rollout.candidate_gen_ms) / 1000.0
+            timings["sample_round_s"] = sum(rollout.round_decode_ms) / 1000.0
+            timings["sum_k"] = sum(len(samples) for samples in rollout.flow_samples)
+            timings["sum_k2"] = sum(len(samples)**2 for samples in rollout.flow_samples)
     return rollout
 
 
@@ -678,6 +768,7 @@ class LoadedPolicy:
                 arch=self.arch,
                 use_lookahead=self.use_lookahead,
                 compact_edges=(len(snapshot.links) > 500),
+                save_forced_graph=False,
             )
         self.last_round_stats = {
             "k_flows": len(samples),

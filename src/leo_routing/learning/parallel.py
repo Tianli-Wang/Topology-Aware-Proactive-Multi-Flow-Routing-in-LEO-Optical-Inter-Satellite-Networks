@@ -15,17 +15,18 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
 import csv
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 import hashlib
 import json
 import math
 import multiprocessing
 from multiprocessing import connection as mp_connection
+from multiprocessing.reduction import ForkingPickler
 import os
 from pathlib import Path
 import random
 from statistics import mean, stdev
-from time import perf_counter
+from time import perf_counter, process_time
 from typing import Any
 
 import torch
@@ -41,6 +42,7 @@ from .batching import (
     _batched_actor_logprobs_and_entropy,
     _batched_critic_values,
     _forward_actor_chunk,
+    _forward_actor_chunk_masked_logits,
     _forward_critic_chunk,
     _move_actor_chunks,
     _move_critic_chunks,
@@ -51,15 +53,28 @@ from .batching import (
     pack_rollout_for_ipc,
     resolve_chunk_limits,
 )
+from .graph import RoundGraphCache, build_hetero_graph, compute_endpoint_avail_ratios
 from .hetero_model import build_actor_critic
 from .rollout import Rollout, continuous_time_gae
 from .trainer import (
+    FlowSample,
     TrainConfig,
     _resolve_device,
     collect_rollout,
     load_policy,
     split_actor_critic_params,
 )
+
+
+def _configured_chunk_limits(
+    config: TrainConfig, device: torch.device, *, arch: str | None = None,
+) -> tuple[int, int]:
+    """统一解析 learner 和 worker 预合批上限，显式配置优先于设备默认值。"""
+    actual_arch = config.arch if arch is None else arch
+    graph_limit, demand_limit = resolve_chunk_limits(actual_arch, device)
+    if actual_arch == "r3_hetero":
+        return config.r3_chunk_size or graph_limit, config.r3_max_demands_per_chunk or demand_limit
+    return graph_limit, demand_limit
 
 
 def _configure_worker_threads() -> None:
@@ -115,6 +130,335 @@ def build_env_from_raw(
     return env
 
 
+def _warmup_env_with_btrdr(
+    env: RoutingEnv,
+    warmup_seconds: float,
+    order_seed: int,
+    use_lookahead: bool,
+) -> None:
+    """使用 BTRDR-Rand 将训练环境预热至稳态活跃流密度，消除空网冷启单调爬坡对 Critic 估值的干扰。"""
+    if warmup_seconds <= 0.0:
+        return
+    from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
+
+    policy = BTRDRRandPolicy(
+        order_seed=order_seed,
+        use_lookahead=use_lookahead,
+        max_paths=env.config.max_paths,
+    )
+    target_t = env.time + float(warmup_seconds)
+    max_steps = max(200, int(warmup_seconds * 12))
+    snap = env.observe()
+    for _ in range(max_steps):
+        if env.time >= target_t - 1e-9:
+            break
+        order, actions = policy.decide(env, snap)
+        res = env.step(actions, order=order, until=target_t)
+        snap = res.snapshot
+
+
+def _evaluate_bc_actor_chunks(
+    model: torch.nn.Module,
+    actor_chunks: list[tuple],
+    chunk_meta: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+) -> tuple[float, float, float]:
+    """在 eval 模式下统计 Actor 分块的加权平均交叉熵损失，以及 KEEP / ROUTE Top-1 准确率。"""
+    was_training = model.training
+    model.eval()
+    w_loss_sum = 0.0
+    w_total = 0.0
+    keep_ok = keep_tot = route_ok = route_tot = 0
+    with torch.no_grad():
+        for chunk_data, (weights_t, is_route_t, acts_t) in zip(actor_chunks, chunk_meta):
+            masked_logits, _, _ = _forward_actor_chunk_masked_logits(model, chunk_data)
+            log_probs_all = masked_logits - masked_logits.logsumexp(dim=-1, keepdim=True)
+            lps = log_probs_all.gather(1, acts_t.unsqueeze(1)).squeeze(1)
+            preds = masked_logits.argmax(dim=-1)
+            correct = preds == acts_t
+            w_loss_sum += float((-(weights_t * lps)).sum())
+            w_total += float(weights_t.sum())
+            route_mask = is_route_t
+            keep_mask = ~is_route_t
+            if bool(keep_mask.any()):
+                keep_ok += int(correct[keep_mask].sum())
+                keep_tot += int(keep_mask.sum())
+            if bool(route_mask.any()):
+                route_ok += int(correct[route_mask].sum())
+                route_tot += int(route_mask.sum())
+    if was_training:
+        model.train()
+    mean_loss = (w_loss_sum / w_total) if w_total > 0.0 else 0.0
+    keep_acc = (keep_ok / keep_tot) if keep_tot > 0 else 1.0
+    route_acc = (route_ok / route_tot) if route_tot > 0 else 1.0
+    return mean_loss, keep_acc, route_acc
+
+
+def _bc_warmup_actor_from_btrdr(
+    model: torch.nn.Module,
+    actor_params: list[torch.nn.Parameter],
+    raw_config: dict,
+    config: TrainConfig,
+    device: torch.device,
+    *,
+    shared_table_spec: dict | None = None,
+) -> dict:
+    """用 BTRDR-Rand 专家轨迹对 Actor 做轻量行为克隆预热，消除初始盲目高频重路由切换风暴。"""
+    from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
+
+    t_start = perf_counter()
+    bc_seed = int(config.seed) + 7919
+    bc_order_seed = int(config.order_seed) + 7919
+    env = build_env_from_raw(bc_seed, raw_config, shared_table_spec=shared_table_spec)
+    try:
+        if config.warmup_seconds > 0.0:
+            _warmup_env_with_btrdr(
+                env, config.warmup_seconds, bc_order_seed, config.use_lookahead
+            )
+        expert = BTRDRRandPolicy(
+            order_seed=bc_order_seed,
+            use_lookahead=config.use_lookahead,
+            max_paths=env.config.max_paths,
+        )
+        order_rng = random.Random(bc_order_seed)
+        bc_samples: list[FlowSample] = []
+        is_route_flags: list[bool] = []
+
+        for _ in range(config.bc_warmup_steps):
+            snap = env.observe()
+            if config.btrdr_candidates and snap.flows:
+                snap = btrdr_candidate_snapshot(
+                    snap,
+                    processing_s=env.config.relay_processing_s,
+                    max_paths=env.config.max_paths,
+                    use_lookahead=config.use_lookahead,
+                    max_hops=env.config.max_hops,
+                )
+            flow_ids = sorted(snap.flows)
+            if not flow_ids:
+                env.step({}, order=(), discount_rate=config.discount_rate)
+                continue
+            if config.order_mode == "random":
+                order = tuple(order_rng.sample(flow_ids, len(flow_ids)))
+            else:
+                order = tuple(
+                    sorted(
+                        flow_ids,
+                        key=lambda fid: (snap.flows[fid].arrival_time, fid),
+                        reverse=(config.order_mode == "reverse"),
+                    )
+                )
+            use_compact = (
+                (len(snap.links) > 500) if config.compact_graph is None else config.compact_graph
+            )
+            ep_ratios = compute_endpoint_avail_ratios(snap) if use_compact else None
+            readiness_cache: dict = {}
+            round_cache = RoundGraphCache(snap)
+            can_preview = getattr(env, "can_preview_action", None)
+            actions: dict[int, Action] = {}
+
+            for fid in order:
+                graph = round_cache.base
+                if graph is None or actions:
+                    graph = build_hetero_graph(
+                        snap,
+                        allow_cancel=True,
+                        use_lookahead=config.use_lookahead,
+                        compact_edges=use_compact,
+                        endpoint_avail_ratios=ep_ratios,
+                        readiness_cache=readiness_cache,
+                        round_cache=round_cache,
+                    )
+                index = graph.flow_ids.index(fid)
+                options = graph.actions[index]
+                if can_preview is not None:
+                    previews = None
+                    valid_flags = [can_preview(snap, fid, opt) for opt in options]
+                else:
+                    previews = [env.preview_action(snap, fid, opt) for opt in options]
+                    valid_flags = [pv is not None for pv in previews]
+                mask = torch.tensor(valid_flags, dtype=torch.bool)
+
+                # 按 BTRDRRandPolicy 规则确定专家动作索引：在建目标或寿命充足的在服流 KEEP，其余优先选首个可行 ROUTE
+                flow = snap.flows[fid]
+                keep_idx = 0
+                first_route_idx = next(
+                    (
+                        idx
+                        for idx, (opt, ok) in enumerate(zip(options, valid_flags))
+                        if ok and opt.kind == ActionKind.ROUTE
+                    ),
+                    None,
+                )
+                if flow.target_path is not None:
+                    expert_idx = keep_idx
+                elif flow.service_path is not None and config.use_lookahead:
+                    min_life = min(
+                        (snap.future_lifetime.get(e, 0.0) for e in flow.service_path),
+                        default=0.0,
+                    )
+                    rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+                    if min_life > expert.proactive_trigger_s or rem_tx <= min_life:
+                        expert_idx = keep_idx
+                    elif first_route_idx is not None:
+                        expert_idx = first_route_idx
+                    else:
+                        expert_idx = keep_idx
+                elif first_route_idx is not None:
+                    expert_idx = first_route_idx
+                else:
+                    expert_idx = keep_idx
+
+                if sum(valid_flags) > 1:
+                    chosen_kind = options[expert_idx].kind
+                    bc_samples.append(
+                        FlowSample(
+                            flow_id=fid,
+                            graph=graph,
+                            flow_index=index,
+                            mask=mask,
+                            action_index=expert_idx,
+                            old_log_prob=0.0,
+                        )
+                    )
+                    is_route_flags.append(chosen_kind == ActionKind.ROUTE)
+
+                chosen = options[expert_idx]
+                actions[fid] = chosen
+                if chosen.kind != ActionKind.KEEP:
+                    next_snap = (
+                        previews[expert_idx]
+                        if previews is not None
+                        else env.preview_action(snap, fid, chosen)
+                    )
+                    if next_snap is not None:
+                        round_cache.advance(snap, next_snap, fid)
+                        snap = replace(
+                            next_snap,
+                            candidates={k: v for k, v in snap.candidates.items() if k != fid},
+                        )
+
+            env.step(actions, order=order, discount_rate=config.discount_rate)
+    finally:
+        if hasattr(env.geometry, "close"):
+            env.geometry.close()
+
+    if not bc_samples:
+        return {
+            "n_samples": 0,
+            "n_keep": 0,
+            "n_route": 0,
+            "route_weight": 1.0,
+            "init_bc_loss": 0.0,
+            "final_bc_loss": 0.0,
+            "keep_acc": 1.0,
+            "route_acc": 1.0,
+            "bc_seconds": perf_counter() - t_start,
+        }
+
+    n_route = sum(1 for r in is_route_flags if r)
+    n_keep = len(bc_samples) - n_route
+    # 稳态下约 9 成样本为 KEEP，按样本比例上调 ROUTE 权重防止交叉熵被多数类淹没
+    route_weight = min(8.0, n_keep / max(1, n_route)) if n_route > 0 else 1.0
+    sample_weights = [route_weight if r else 1.0 for r in is_route_flags]
+
+    bc_optimizer = torch.optim.Adam(actor_params, lr=config.bc_learning_rate)
+    n_mb_target = max(4, int(config.num_minibatches))
+
+    if model.arch in _BATCHED_ARCHES:
+        default_chunk_size, max_demands = _configured_chunk_limits(config, device, arch=model.arch)
+        bc_chunk_size = min(default_chunk_size, max(1, len(bc_samples) // n_mb_target))
+        sample_graphs = [s.graph for s in bc_samples]
+        spans = _split_graph_indices(
+            sample_graphs, chunk_size=bc_chunk_size, max_demands_per_chunk=max_demands
+        )
+        actor_chunks = _prepare_actor_chunks(
+            bc_samples,
+            device,
+            chunk_size=bc_chunk_size,
+            max_demands_per_chunk=max_demands,
+            spans=spans,
+        )
+        chunk_meta: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        for s_start, s_end in spans:
+            w_t = torch.tensor(sample_weights[s_start:s_end], dtype=torch.float32, device=device)
+            r_t = torch.tensor(is_route_flags[s_start:s_end], dtype=torch.bool, device=device)
+            a_t = torch.tensor(
+                [s.action_index for s in bc_samples[s_start:s_end]], dtype=torch.long, device=device
+            )
+            chunk_meta.append((w_t, r_t, a_t))
+
+        init_bc_loss, _, _ = _evaluate_bc_actor_chunks(model, actor_chunks, chunk_meta)
+        model.train()
+        for _ in range(config.bc_epochs):
+            for mb_indices in _partition_chunk_indices(len(actor_chunks), n_mb_target):
+                bc_optimizer.zero_grad()
+                mb_w_sum = sum(float(chunk_meta[idx][0].sum()) for idx in mb_indices)
+                mb_loss_val = 0.0
+                for idx in mb_indices:
+                    w_t = chunk_meta[idx][0]
+                    lps, _ = _forward_actor_chunk(model, actor_chunks[idx])
+                    chunk_loss = -(w_t * lps).sum() / max(mb_w_sum, 1e-8)
+                    chunk_loss.backward()
+                    mb_loss_val += float(chunk_loss.detach())
+                if not math.isfinite(mb_loss_val):
+                    raise FloatingPointError("行为克隆预热损失出现非有限值")
+                torch.nn.utils.clip_grad_norm_(
+                    actor_params, config.max_grad_norm, error_if_nonfinite=True
+                )
+                bc_optimizer.step()
+
+        final_bc_loss, keep_acc, route_acc = _evaluate_bc_actor_chunks(
+            model, actor_chunks, chunk_meta
+        )
+    else:
+        init_bc_loss = 0.0
+        final_bc_loss = 0.0
+        keep_acc = 1.0
+        route_acc = 1.0
+        model.train()
+        for ep in range(config.bc_epochs):
+            bc_optimizer.zero_grad()
+            w_sum = sum(sample_weights)
+            losses = []
+            keep_ok = keep_tot = route_ok = route_tot = 0
+            for s, w, is_r in zip(bc_samples, sample_weights, is_route_flags):
+                dist = model.masked_distribution(s.graph, s.flow_index, s.mask)
+                act_t = torch.tensor(s.action_index, dtype=torch.long, device=dist.logits.device)
+                lp = dist.log_prob(act_t)
+                losses.append(-w * lp)
+                if ep in (0, config.bc_epochs - 1):
+                    ok = int(dist.probs.argmax()) == s.action_index
+                    if is_r:
+                        route_tot += 1
+                        route_ok += int(ok)
+                    else:
+                        keep_tot += 1
+                        keep_ok += int(ok)
+            total_loss = torch.stack(losses).sum() / max(w_sum, 1e-8)
+            if ep == 0:
+                init_bc_loss = float(total_loss.detach())
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                actor_params, config.max_grad_norm, error_if_nonfinite=True
+            )
+            bc_optimizer.step()
+            final_bc_loss = float(total_loss.detach())
+            keep_acc = (keep_ok / keep_tot) if keep_tot > 0 else 1.0
+            route_acc = (route_ok / route_tot) if route_tot > 0 else 1.0
+
+    return {
+        "n_samples": len(bc_samples),
+        "n_keep": n_keep,
+        "n_route": n_route,
+        "route_weight": float(route_weight),
+        "init_bc_loss": float(init_bc_loss),
+        "final_bc_loss": float(final_bc_loss),
+        "keep_acc": float(keep_acc),
+        "route_acc": float(route_acc),
+        "bc_seconds": perf_counter() - t_start,
+    }
+
+
 def _rollout_worker_loop(
     conn,
     raw_config: dict,
@@ -144,6 +488,7 @@ def _rollout_worker_loop(
         )
         if not env.config.event_driven:
             raise ValueError("逐流异构图 MAPPO 并行训练需要启用 event_driven")
+        _warmup_env_with_btrdr(env, cfg.warmup_seconds, worker_order_seed, cfg.use_lookahead)
         model = build_actor_critic(
             arch=cfg.arch,
             hidden_dim=cfg.hidden_dim,
@@ -155,14 +500,24 @@ def _rollout_worker_loop(
         conn.send(("ready", worker_id))
 
         while True:
+            if cfg.profile_collect:
+                # 等待派发属于空闲时间；消息可读后才计权重接收与反序列化。
+                conn.poll(None)
+                receive_start, cpu_start = perf_counter(), process_time()
             msg = conn.recv()
             if msg is None:
                 break
             state_dict_cpu, rollout_steps = msg
+            # perf_counter 跨同一台主机的进程共享时钟，可对齐派发、发送和收齐时间。
+            timing = {} if cfg.profile_collect else None
+            received = perf_counter() if timing is not None else 0.0
             model.load_state_dict(state_dict_cpu)
             collect_start = perf_counter()
-            rollout = collect_rollout(env, model, rollout_steps, cfg, order_rng)
-            collect_seconds = perf_counter() - collect_start
+            rollout = collect_rollout(
+                env, model, rollout_steps, cfg, order_rng, timings=timing,
+            )
+            pack_start = perf_counter()
+            collect_seconds = pack_start - collect_start
             # 合批架构在 worker 侧预合并分块并剥离无用字段，避免主进程 Pipe 单线程反序列化数十万零散对象
             payload = (
                 pack_rollout_for_ipc(
@@ -175,6 +530,14 @@ def _rollout_worker_loop(
                 if cfg.arch in _BATCHED_ARCHES
                 else rollout
             )
+            if timing is not None:
+                timing.update(receive_started_at=receive_start, received_at=received,
+                              weight_receive_s=received-receive_start,
+                              weight_load_s=collect_start-received, pack_s=perf_counter()-pack_start)
+                busy_parts = ("observe_s", "round_graph_s", "sample_critic_s", "env_step_s",
+                              "bootstrap_s", "btrdr_s", "sample_round_s")
+                timing["worker_unattributed_s"] = collect_seconds - sum(timing[k] for k in busy_parts)
+                send_start = perf_counter()
             conn.send(
                 (
                     "ok",
@@ -188,6 +551,12 @@ def _rollout_worker_loop(
                     },
                 )
             )
+            if timing is not None:
+                sent = perf_counter()
+                # 实际 payload 已发送完毕，此时才知道 send 的序列化与阻塞时间。
+                timing.update(ipc_send_s=sent-send_start, sent_at=sent, busy_s=sent-receive_start,
+                              busy_cpu_s=process_time()-cpu_start)
+                conn.send(timing)
     except BaseException as exc:  # pragma: no cover - 仅在子进程异常时将堆栈传回主进程
         conn.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
@@ -219,24 +588,31 @@ class ParallelRolloutPool:
         self._single_env: RoutingEnv | None = None
         self._single_model = None
         self._single_order_rng = None
+        self.last_collect_profile: dict | None = None
 
         if self.num_workers == 1:
             self._single_env = build_env_from_raw(config.seed, self.raw_config)
             if not self._single_env.config.event_driven:
                 raise ValueError("逐流异构图 MAPPO 训练需要启用 event_driven")
+            _warmup_env_with_btrdr(
+                self._single_env, config.warmup_seconds, config.order_seed, config.use_lookahead
+            )
             self._single_order_rng = random.Random(config.order_seed)
         else:
             from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable
 
             self._shared_table = SharedWalkerGeometryTable(
                 self.raw_config,
-                max_start_offset_s=max(0, self.num_workers - 1) * max(0.0, self.phase_stride_s),
+                max_start_offset_s=(
+                    max(0, self.num_workers - 1) * max(0.0, self.phase_stride_s)
+                    + max(0.0, float(config.warmup_seconds))
+                ),
                 enabled=True,
             )
             ctx = multiprocessing.get_context("spawn")
             cfg_dict = asdict(config)
-            pack_chunk_size, pack_max_demands = resolve_chunk_limits(
-                config.arch, _resolve_device(config.device)
+            pack_chunk_size, pack_max_demands = _configured_chunk_limits(
+                config, _resolve_device(config.device)
             )
             try:
                 for wid in range(self.num_workers):
@@ -270,9 +646,18 @@ class ParallelRolloutPool:
                 raise
 
     def collect(
-        self, model: torch.nn.Module, rollout_steps: int
-    ) -> tuple[list[Rollout], list[dict]]:
-        """将当前权重同步到各采样环境并收集 num_workers 条独立串行轨迹。"""
+        self, model: torch.nn.Module, rollout_steps: int | list[int]
+    ) -> tuple[list[Rollout | PackedRollout], list[dict]]:
+        """同步权重并采集独立轨迹；传列表时可为每条轨迹指定不同事件数。"""
+        steps = ([rollout_steps] * self.num_workers if isinstance(rollout_steps, int)
+                 else rollout_steps)
+        if len(steps) != self.num_workers or any(type(n) is not int or n <= 0 for n in steps):
+            raise ValueError("每个 worker 必须有一个正的片段长度")
+        profiling = self.config.profile_collect
+        started = perf_counter() if profiling else 0.0
+        if profiling and self.num_workers == 1:
+            # 进程内路径没有 IPC，当前诊断只对多进程采样定义。
+            raise ValueError("profile_collect 需要至少两个 worker")
         if self.num_workers == 1:
             assert self._single_env is not None and self._single_order_rng is not None
             # 单进程下若主模型在 CUDA，为消除小图单步跨 PCIe 开销且与多进程严格一致，保留 CPU 影子模型采样
@@ -296,7 +681,7 @@ class ParallelRolloutPool:
             rollout = collect_rollout(
                 self._single_env,
                 sample_model,
-                rollout_steps,
+                steps[0],
                 self.config,
                 self._single_order_rng,
             )
@@ -310,20 +695,52 @@ class ParallelRolloutPool:
             return [rollout], [stats]
 
         state_cpu = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-        for conn in self._conns:
-            conn.send((state_cpu, rollout_steps))
+        dispatch_starts = []
+        for conn, length in zip(self._conns, steps):
+            if profiling:
+                dispatch_starts.append(perf_counter())
+            conn.send((state_cpu, length))
+        dispatched = perf_counter() if profiling else 0.0
         # 按先到先收顺序读取 Pipe，收齐后按 wid 还原确定性顺序
         pending = {conn: wid for wid, conn in enumerate(self._conns)}
         rollouts: list = [None] * self.num_workers
         worker_stats: list[dict] = [{} for _ in range(self.num_workers)]
+        wait_s = receive_s = deserialize_s = profile_receive_s = 0.0
         while pending:
-            for conn in mp_connection.wait(pending.keys()):
+            wait_start = perf_counter() if profiling else 0.0
+            ready = mp_connection.wait(pending.keys())
+            if profiling:
+                wait_s += perf_counter() - wait_start
+            for conn in ready:
                 wid = pending.pop(conn)
-                reply = conn.recv()
+                if profiling:
+                    recv_start = perf_counter()
+                    data = conn.recv_bytes()
+                    deserialize_start = perf_counter()
+                    reply = ForkingPickler.loads(data)
+                    received = perf_counter()
+                    del data
+                    receive_s += deserialize_start - recv_start
+                    deserialize_s += received - deserialize_start
+                else:
+                    reply = conn.recv()
                 if not isinstance(reply, tuple) or reply[0] != "ok":
                     raise RuntimeError(f"采样进程 {wid} 运行失败：{reply}")
                 rollouts[wid] = reply[1]
                 worker_stats[wid] = reply[2]
+                if profiling:
+                    timing = conn.recv()
+                    profile_receive_s += perf_counter() - received
+                    timing.update(dispatch_started_at=dispatch_starts[wid], parent_received_at=received)
+                    worker_stats[wid]["profile"] = timing
+        if profiling:
+            wall = perf_counter() - started
+            phases = dict(weight_dispatch_s=dispatched-started, wait_ready_s=wait_s,
+                          receive_bytes_s=receive_s, deserialize_s=deserialize_s,
+                          profile_receive_s=profile_receive_s)
+            self.last_collect_profile = dict(
+                collect_wall_s=wall, **phases,
+                parent_unattributed_s=wall-sum(phases.values()))
         return rollouts, worker_stats
 
     def primary_env_summary(self) -> dict | None:
@@ -371,6 +788,18 @@ class ParallelRolloutPool:
         self.close()
 
 
+def _partition_chunk_indices(n_chunks: int, num_minibatches: int) -> list[list[int]]:
+    """将分块索引均匀随机切分为不超过可用块数的 minibatch 索引列表。"""
+    if n_chunks <= 0:
+        return []
+    # num_minibatches <= 1 时跳过 randperm，保持与全批更新完全一致的随机流与顺序
+    if num_minibatches <= 1:
+        return [list(range(n_chunks))]
+    n_mb = min(int(num_minibatches), n_chunks)
+    perm = torch.randperm(n_chunks).tolist()
+    return [perm[i::n_mb] for i in range(n_mb)]
+
+
 def update_mappo_from_rollouts(
     model,
     actor_optimizer: torch.optim.Optimizer,
@@ -383,9 +812,15 @@ def update_mappo_from_rollouts(
     normalize_per_env: bool = True,
     chunk_size: int | None = None,
     epoch_callback=None,
+    update_actor: bool = True,
+    actor_cuda_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] | None = None,
 ) -> dict:
     """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
     device = next(model.parameters()).device
+    if actor_cuda_events is not None and (
+        device.type != "cuda" or model.arch not in _BATCHED_ARCHES or not update_actor
+    ):
+        raise ValueError("Actor CUDA 计时需要 CUDA 合批 Actor 更新")
     packed_flags = [isinstance(r, PackedRollout) for r in rollouts]
     is_packed = bool(rollouts) and all(packed_flags)
     if any(packed_flags) and not is_packed:
@@ -475,7 +910,7 @@ def update_mappo_from_rollouts(
         total_flows = len(flat_samples)
 
     # 按架构与设备显存自适应选择分块粒度；显式传入 chunk_size 时优先尊重调用方指定值
-    default_chunk_size, max_demands = resolve_chunk_limits(model.arch, device)
+    default_chunk_size, max_demands = _configured_chunk_limits(config, device, arch=model.arch)
     eff_chunk_size = default_chunk_size if chunk_size is None else int(chunk_size)
     num_events = len(rewards_all)
     non_empty_ev_ids = [idx for idx, (s, e) in enumerate(event_sample_ranges) if e > s]
@@ -497,27 +932,43 @@ def update_mappo_from_rollouts(
                 sample_old_lps.extend(r.sample_old_lps)
                 flow_offset += r.total_flows
         else:
+            # 启用多 minibatch 时收紧未打包分块粒度，确保单进程/小批量场景也可切分出足够的块
+            critic_chunk_size = (
+                min(eff_chunk_size, max(1, len(env_graphs) // config.num_minibatches))
+                if config.num_minibatches > 1 and env_graphs
+                else eff_chunk_size
+            )
             critic_chunks = _prepare_critic_chunks(
-                env_graphs, device, chunk_size=eff_chunk_size, max_demands_per_chunk=max_demands
+                env_graphs,
+                device,
+                chunk_size=critic_chunk_size,
+                max_demands_per_chunk=max_demands,
             )
             sample_graphs = [s.graph for s in flat_samples]
             if flat_samples:
+                actor_chunk_size = (
+                    min(eff_chunk_size, max(1, len(flat_samples) // config.num_minibatches))
+                    if config.num_minibatches > 1
+                    else eff_chunk_size
+                )
                 actor_spans = (
                     _split_event_sample_spans(
                         sample_graphs,
                         event_sample_ranges,
-                        chunk_size=eff_chunk_size,
+                        chunk_size=actor_chunk_size,
                         max_demands_per_chunk=max_demands,
                     )
                     if config.clip_mode == "joint"
                     else _split_graph_indices(
-                        sample_graphs, chunk_size=eff_chunk_size, max_demands_per_chunk=max_demands
+                        sample_graphs,
+                        chunk_size=actor_chunk_size,
+                        max_demands_per_chunk=max_demands,
                     )
                 )
                 actor_chunks = _prepare_actor_chunks(
                     flat_samples,
                     device,
-                    chunk_size=eff_chunk_size,
+                    chunk_size=actor_chunk_size,
                     max_demands_per_chunk=max_demands,
                     spans=actor_spans,
                 )
@@ -525,6 +976,14 @@ def update_mappo_from_rollouts(
                 actor_spans = []
                 actor_chunks = []
             sample_old_lps = [float(s.old_log_prob) for s in flat_samples]
+
+        # 预计算各 Critic 分块对应的全局事件切片范围，供随机打乱 minibatch 时精确索引 targets
+        critic_chunk_slices: list[tuple[int, int]] = []
+        ev_cursor = 0
+        for chunk in critic_chunks:
+            n_sub = chunk[3]
+            critic_chunk_slices.append((ev_cursor, ev_cursor + n_sub))
+            ev_cursor += n_sub
 
         # 预先建立样本到事件/顺位流数/旧对数概率的映射，供分块梯度累积复用
         sample_event_idx = [0] * total_flows
@@ -536,10 +995,10 @@ def update_mappo_from_rollouts(
                 sample_k_flows[idx] = k_f
 
         actor_chunk_meta: list[dict] = []
-        clip_k_labels_cpu: list[int] = []
         for start, end in actor_spans:
             ev_idx_t = torch.tensor(sample_event_idx[start:end], dtype=torch.long, device=device)
             old_lp_t = torch.tensor(sample_old_lps[start:end], dtype=torch.float32, device=device)
+            n_flows_chunk = end - start
             if config.clip_mode == "joint":
                 unique_ev, local_ev_idx = torch.unique(ev_idx_t, sorted=True, return_inverse=True)
                 ev_adv_t = actor_advantages[unique_ev]
@@ -547,20 +1006,22 @@ def update_mappo_from_rollouts(
                     event_sample_ranges[e_id][1] - event_sample_ranges[e_id][0]
                     for e_id in unique_ev.tolist()
                 ]
-                clip_k_labels_cpu.extend(ev_k_cpu)
                 actor_chunk_meta.append({
                     "ev_idx": ev_idx_t,
                     "old_lp": old_lp_t,
                     "local_ev_idx": local_ev_idx,
                     "n_ev": len(ev_k_cpu),
                     "ev_adv": ev_adv_t,
+                    "n_flows": n_flows_chunk,
+                    "clip_k_labels": ev_k_cpu,
                 })
             else:
-                clip_k_labels_cpu.extend(sample_k_flows[start:end])
                 actor_chunk_meta.append({
                     "ev_idx": ev_idx_t,
                     "old_lp": old_lp_t,
                     "adv": actor_advantages[ev_idx_t],
+                    "n_flows": n_flows_chunk,
+                    "clip_k_labels": sample_k_flows[start:end],
                 })
         non_empty_ev_t = torch.tensor(non_empty_ev_ids, dtype=torch.long, device=device)
 
@@ -571,63 +1032,128 @@ def update_mappo_from_rollouts(
         last_diag: dict = {}
         denom_clip = total_flows if config.clip_mode == "per_flow" else non_empty_events
         for epoch_index in range(config.epochs):
-            actor_optimizer.zero_grad()
-            critic_optimizer.zero_grad()
-
-            # 1) Critic 逐分块前向并立即反传累积梯度，显存仅随单块规模增长
+            # 1) Critic 按 minibatch 随机打乱分块并分别执行梯度裁剪与参数更新
+            critic_mb_groups = _partition_chunk_indices(len(critic_chunks), config.num_minibatches)
             v_sq_terms: list[torch.Tensor] = []
-            ev_offset = 0
-            for chunk in critic_chunks:
-                n_sub = chunk[3]
-                v_chunk = _forward_critic_chunk(model, chunk)
-                v_sq = (v_chunk - targets[ev_offset : ev_offset + n_sub]).square().sum()
-                (config.value_coefficient * v_sq / num_events).backward()
-                v_sq_terms.append(v_sq.detach())
-                ev_offset += n_sub
+            critic_norms: list[float] = []
+            for mb_indices in critic_mb_groups:
+                critic_optimizer.zero_grad()
+                mb_events = sum(
+                    critic_chunk_slices[idx][1] - critic_chunk_slices[idx][0]
+                    for idx in mb_indices
+                )
+                mb_v_sq: list[torch.Tensor] = []
+                for idx in mb_indices:
+                    chunk = critic_chunks[idx]
+                    ev_s, ev_e = critic_chunk_slices[idx]
+                    v_chunk = _forward_critic_chunk(model, chunk)
+                    v_sq = (v_chunk - targets[ev_s:ev_e]).square().sum()
+                    (config.value_coefficient * v_sq / mb_events).backward()
+                    mb_v_sq.append(v_sq.detach())
+                    v_sq_terms.append(v_sq.detach())
+                mb_v_loss = float(torch.stack(mb_v_sq).sum()) / mb_events
+                if not math.isfinite(mb_v_loss):
+                    raise FloatingPointError("并行 MAPPO Critic 损失出现非有限值")
+                critic_norms.append(
+                    float(
+                        torch.nn.utils.clip_grad_norm_(
+                            critic_params, config.max_grad_norm, error_if_nonfinite=True
+                        )
+                    )
+                )
+                critic_optimizer.step()
 
-            # 2) Actor 逐分块向量化前向并立即反传累积梯度，消除循环内 CUDA 同步
+            # 2) Actor 按 minibatch 随机打乱分块并保持梯度均值尺度与全批等价（Critic 独立预热期跳过 Actor 更新）
             actor_obj_terms: list[torch.Tensor] = []
             ent_terms: list[torch.Tensor] = []
             kl_terms: list[torch.Tensor] = []
             clip_flags_list: list[torch.Tensor] = []
+            epoch_clip_k_labels: list[int] = []
+            actor_norms: list[float] = []
             event_log_diff_acc = torch.zeros((num_events,), dtype=torch.float32, device=device)
 
-            for chunk_data, meta in zip(actor_chunks, actor_chunk_meta):
-                new_lps, ents = _forward_actor_chunk(model, chunk_data)
-                log_diff = new_lps - meta["old_lp"]
-                ratio = log_diff.exp()
-                ent_sum = ents.sum()
-                with torch.no_grad():
-                    event_log_diff_acc.index_add_(0, meta["ev_idx"], log_diff.detach())
-                    kl_terms.append(((ratio.detach() - 1.0) - log_diff.detach()).sum())
+            if update_actor:
+                if actor_cuda_events is not None:
+                    # 诊断事件覆盖整个 Actor 区间，调用方在更新结束后统一同步。
+                    actor_start = torch.cuda.Event(enable_timing=True)
+                    actor_start.record()
+                actor_mb_groups = _partition_chunk_indices(len(actor_chunks), config.num_minibatches)
+                for mb_indices in actor_mb_groups:
+                    actor_optimizer.zero_grad()
+                    # 按 minibatch 所含流数/非空事件占比缩放全局事件分母，使梯度期望与全批完全同尺度
+                    if config.clip_mode == "per_flow":
+                        mb_flows = sum(actor_chunk_meta[idx]["n_flows"] for idx in mb_indices)
+                        mb_denom = num_events * (mb_flows / total_flows)
+                    else:
+                        mb_ev_cnt = sum(actor_chunk_meta[idx]["n_ev"] for idx in mb_indices)
+                        mb_denom = num_events * (mb_ev_cnt / non_empty_events)
+                    mb_actor_obj: list[torch.Tensor] = []
+                    mb_ent: list[torch.Tensor] = []
 
-                if config.clip_mode == "per_flow":
-                    adv = meta["adv"]
-                    clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
-                    actor_obj = torch.minimum(ratio * adv, clipped * adv).sum()
-                    with torch.no_grad():
-                        clip_flags_list.append((ratio.detach() - 1.0).abs() > config.clip_epsilon)
-                else:
-                    ev_log_diff = log_diff.new_zeros((meta["n_ev"],)).index_add(
-                        0, meta["local_ev_idx"], log_diff
-                    )
-                    joint_ratio = ev_log_diff.exp()
-                    adv = meta["ev_adv"]
-                    clipped_j = joint_ratio.clamp(
-                        1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon
-                    )
-                    actor_obj = torch.minimum(joint_ratio * adv, clipped_j * adv).sum()
-                    with torch.no_grad():
-                        clip_flags_list.append(
-                            (joint_ratio.detach() - 1.0).abs() > config.clip_epsilon
+                    for idx in mb_indices:
+                        chunk_data = actor_chunks[idx]
+                        meta = actor_chunk_meta[idx]
+                        epoch_clip_k_labels.extend(meta["clip_k_labels"])
+                        new_lps, ents = _forward_actor_chunk(model, chunk_data)
+                        log_diff = new_lps - meta["old_lp"]
+                        ratio = log_diff.exp()
+                        ent_sum = ents.sum()
+                        with torch.no_grad():
+                            event_log_diff_acc.index_add_(0, meta["ev_idx"], log_diff.detach())
+                            kl_terms.append(((ratio.detach() - 1.0) - log_diff.detach()).sum())
+
+                        if config.clip_mode == "per_flow":
+                            adv = meta["adv"]
+                            clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
+                            actor_obj = torch.minimum(ratio * adv, clipped * adv).sum()
+                            with torch.no_grad():
+                                clip_flags_list.append(
+                                    (ratio.detach() - 1.0).abs() > config.clip_epsilon
+                                )
+                        else:
+                            ev_log_diff = log_diff.new_zeros((meta["n_ev"],)).index_add(
+                                0, meta["local_ev_idx"], log_diff
+                            )
+                            joint_ratio = ev_log_diff.exp()
+                            adv = meta["ev_adv"]
+                            clipped_j = joint_ratio.clamp(
+                                1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon
+                            )
+                            actor_obj = torch.minimum(joint_ratio * adv, clipped_j * adv).sum()
+                            with torch.no_grad():
+                                clip_flags_list.append(
+                                    (joint_ratio.detach() - 1.0).abs() > config.clip_epsilon
+                                )
+
+                        ((-actor_obj - config.entropy_coefficient * ent_sum) / mb_denom).backward()
+                        detached_obj = actor_obj.detach()
+                        detached_ent = ent_sum.detach()
+                        mb_actor_obj.append(detached_obj)
+                        mb_ent.append(detached_ent)
+                        actor_obj_terms.append(detached_obj)
+                        ent_terms.append(detached_ent)
+
+                    mb_actor_loss = -float(torch.stack(mb_actor_obj).sum()) / mb_denom
+                    mb_ent_loss = float(torch.stack(mb_ent).sum()) / mb_denom
+                    if not math.isfinite(mb_actor_loss) or not math.isfinite(mb_ent_loss):
+                        raise FloatingPointError("并行 MAPPO Actor 损失出现非有限值")
+                    actor_norms.append(
+                        float(
+                            torch.nn.utils.clip_grad_norm_(
+                                actor_params, config.max_grad_norm, error_if_nonfinite=True
+                            )
                         )
+                    )
+                    actor_optimizer.step()
+                if actor_cuda_events is not None:
+                    actor_end = torch.cuda.Event(enable_timing=True)
+                    actor_end.record()
+                    actor_cuda_events.append((actor_start, actor_end))
 
-                ((-actor_obj - config.entropy_coefficient * ent_sum) / num_events).backward()
-                actor_obj_terms.append(actor_obj.detach())
-                ent_terms.append(ent_sum.detach())
-
-            # 每个 epoch 仅在末尾统一同步标量与裁剪统计，避免打断 GPU 流水线
-            value_loss_val = float(torch.stack(v_sq_terms).sum()) / num_events
+            # 每个 epoch 在末尾汇总全局等价损失、平均梯度范数与裁剪诊断指标
+            value_loss_val = (
+                float(torch.stack(v_sq_terms).sum()) / num_events if v_sq_terms else 0.0
+            )
             actor_loss_val = (
                 -float(torch.stack(actor_obj_terms).sum()) / num_events
                 if actor_obj_terms
@@ -644,14 +1170,8 @@ def update_mappo_from_rollouts(
             if not math.isfinite(loss_val):
                 raise FloatingPointError("并行 MAPPO 损失出现非有限值")
 
-            actor_norm = torch.nn.utils.clip_grad_norm_(
-                actor_params, config.max_grad_norm, error_if_nonfinite=True
-            )
-            critic_norm = torch.nn.utils.clip_grad_norm_(
-                critic_params, config.max_grad_norm, error_if_nonfinite=True
-            )
-            actor_optimizer.step()
-            critic_optimizer.step()
+            actor_norm = mean(actor_norms) if actor_norms else 0.0
+            critic_norm = mean(critic_norms) if critic_norms else 0.0
 
             approx_kl_sum = float(torch.stack(kl_terms).sum()) if kl_terms else 0.0
             joint_abs_log_ratio_sum = (
@@ -663,7 +1183,7 @@ def update_mappo_from_rollouts(
             clipped_flows = 0
             if clip_flags_list:
                 flags_cpu = torch.cat(clip_flags_list, dim=0).cpu().tolist()
-                for is_c, k_val in zip(flags_cpu, clip_k_labels_cpu):
+                for is_c, k_val in zip(flags_cpu, epoch_clip_k_labels):
                     inc = 1 if is_c else 0
                     clipped_flows += inc
                     slot = clipped_by_k[str(k_val)]
@@ -690,6 +1210,8 @@ def update_mappo_from_rollouts(
                 "joint_log_ratio_abs_mean": (
                     joint_abs_log_ratio_sum / non_empty_events if non_empty_events > 0 else 0.0
                 ),
+                "num_minibatches": int(config.num_minibatches),
+                "actor_updated": bool(update_actor),
             }
             if epoch_callback:
                 epoch_callback(epoch_index + 1)
@@ -708,72 +1230,87 @@ def update_mappo_from_rollouts(
                 max_demands_per_chunk=max_demands,
                 prepared_chunks=None,
             )
-            new_lps_all, ent_all = _batched_actor_logprobs_and_entropy(
-                model,
-                flat_samples,
-                chunk_size=eff_chunk_size,
-                max_demands_per_chunk=max_demands,
-                prepared_chunks=None,
-            )
-            actor_sum = values.new_zeros(())
-            entropy_sum = ent_all.sum() if ent_all.numel() > 0 else values.new_zeros(())
+            value_loss = (values - targets).square().mean()
             clipped_flows = 0
             clipped_by_k = defaultdict(lambda: [0, 0])
             approx_kl_sum = 0.0
             joint_abs_log_ratio_sum = 0.0
 
-            for (s_start, s_end), adv in zip(event_sample_ranges, actor_advantages):
-                k_flows = s_end - s_start
-                if k_flows <= 0:
-                    continue
-                event_log_diff = values.new_zeros(())
-                for idx in range(s_start, s_end):
-                    sample = flat_samples[idx]
-                    new_lp = new_lps_all[idx]
-                    log_diff = new_lp - sample.old_log_prob
-                    ratio = log_diff.exp()
-                    event_log_diff = event_log_diff + log_diff
-                    if config.clip_mode == "per_flow":
-                        clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
-                        actor_sum = actor_sum + torch.minimum(ratio * adv, clipped * adv)
-                        is_clipped = int(abs(float(ratio.detach()) - 1.0) > config.clip_epsilon)
+            if update_actor:
+                new_lps_all, ent_all = _batched_actor_logprobs_and_entropy(
+                    model,
+                    flat_samples,
+                    chunk_size=eff_chunk_size,
+                    max_demands_per_chunk=max_demands,
+                    prepared_chunks=None,
+                )
+                actor_sum = values.new_zeros(())
+                entropy_sum = ent_all.sum() if ent_all.numel() > 0 else values.new_zeros(())
+
+                for (s_start, s_end), adv in zip(event_sample_ranges, actor_advantages):
+                    k_flows = s_end - s_start
+                    if k_flows <= 0:
+                        continue
+                    event_log_diff = values.new_zeros(())
+                    for idx in range(s_start, s_end):
+                        sample = flat_samples[idx]
+                        new_lp = new_lps_all[idx]
+                        log_diff = new_lp - sample.old_log_prob
+                        ratio = log_diff.exp()
+                        event_log_diff = event_log_diff + log_diff
+                        if config.clip_mode == "per_flow":
+                            clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
+                            actor_sum = actor_sum + torch.minimum(ratio * adv, clipped * adv)
+                            is_clipped = int(abs(float(ratio.detach()) - 1.0) > config.clip_epsilon)
+                            clipped_flows += is_clipped
+                            clipped_by_k[str(k_flows)][0] += is_clipped
+                            clipped_by_k[str(k_flows)][1] += 1
+                        approx_kl_sum += float(((ratio - 1.0) - log_diff).detach())
+                    joint_abs_log_ratio_sum += abs(float(event_log_diff.detach()))
+                    if config.clip_mode == "joint":
+                        joint_ratio = event_log_diff.exp()
+                        clipped_j = joint_ratio.clamp(
+                            1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon
+                        )
+                        actor_sum = actor_sum + torch.minimum(joint_ratio * adv, clipped_j * adv)
+                        is_clipped = int(abs(float(joint_ratio.detach()) - 1.0) > config.clip_epsilon)
                         clipped_flows += is_clipped
                         clipped_by_k[str(k_flows)][0] += is_clipped
                         clipped_by_k[str(k_flows)][1] += 1
-                    approx_kl_sum += float(((ratio - 1.0) - log_diff).detach())
-                joint_abs_log_ratio_sum += abs(float(event_log_diff.detach()))
-                if config.clip_mode == "joint":
-                    joint_ratio = event_log_diff.exp()
-                    clipped_j = joint_ratio.clamp(
-                        1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon
-                    )
-                    actor_sum = actor_sum + torch.minimum(joint_ratio * adv, clipped_j * adv)
-                    is_clipped = int(abs(float(joint_ratio.detach()) - 1.0) > config.clip_epsilon)
-                    clipped_flows += is_clipped
-                    clipped_by_k[str(k_flows)][0] += is_clipped
-                    clipped_by_k[str(k_flows)][1] += 1
 
-            actor_loss = -actor_sum / len(rewards_all)
-            entropy = entropy_sum / len(rewards_all)
-            value_loss = (values - targets).square().mean()
-            loss = (
-                actor_loss
-                + config.value_coefficient * value_loss
-                - config.entropy_coefficient * entropy
-            )
-            if not torch.isfinite(loss):
-                raise FloatingPointError("并行 MAPPO 损失出现非有限值")
-            actor_optimizer.zero_grad()
-            critic_optimizer.zero_grad()
-            loss.backward()
-            actor_norm = torch.nn.utils.clip_grad_norm_(
-                actor_params, config.max_grad_norm, error_if_nonfinite=True
-            )
-            critic_norm = torch.nn.utils.clip_grad_norm_(
-                critic_params, config.max_grad_norm, error_if_nonfinite=True
-            )
-            actor_optimizer.step()
-            critic_optimizer.step()
+                actor_loss = -actor_sum / len(rewards_all)
+                entropy = entropy_sum / len(rewards_all)
+                loss = (
+                    actor_loss
+                    + config.value_coefficient * value_loss
+                    - config.entropy_coefficient * entropy
+                )
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("并行 MAPPO 损失出现非有限值")
+                actor_optimizer.zero_grad()
+                critic_optimizer.zero_grad()
+                loss.backward()
+                actor_norm = torch.nn.utils.clip_grad_norm_(
+                    actor_params, config.max_grad_norm, error_if_nonfinite=True
+                )
+                critic_norm = torch.nn.utils.clip_grad_norm_(
+                    critic_params, config.max_grad_norm, error_if_nonfinite=True
+                )
+                actor_optimizer.step()
+                critic_optimizer.step()
+            else:
+                actor_loss = values.new_zeros(())
+                entropy = values.new_zeros(())
+                loss = config.value_coefficient * value_loss
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("并行 MAPPO Critic 损失出现非有限值")
+                critic_optimizer.zero_grad()
+                loss.backward()
+                actor_norm = 0.0
+                critic_norm = torch.nn.utils.clip_grad_norm_(
+                    critic_params, config.max_grad_norm, error_if_nonfinite=True
+                )
+                critic_optimizer.step()
 
             denom_clip = total_flows if config.clip_mode == "per_flow" else non_empty_events
             last_diag = {
@@ -796,6 +1333,7 @@ def update_mappo_from_rollouts(
                 "joint_log_ratio_abs_mean": (
                     joint_abs_log_ratio_sum / non_empty_events if non_empty_events > 0 else 0.0
                 ),
+                "actor_updated": bool(update_actor),
             }
 
             if epoch_callback:
@@ -917,6 +1455,29 @@ def train_parallel_mappo(
         ) as pbar:
             env_config_dict, scenario_config_dict = pool.primary_env_configs()
             allow_rej = bool(env_config_dict.get("allow_rejection", False))
+            bc_warmup_stats: dict | None = None
+            if config.bc_warmup_steps > 0:
+                shared_spec = (
+                    pool._shared_table.spec if pool._shared_table is not None else None
+                )
+                bc_warmup_stats = _bc_warmup_actor_from_btrdr(
+                    model,
+                    actor_params,
+                    raw_config,
+                    config,
+                    device,
+                    shared_table_spec=shared_spec,
+                )
+                print(
+                    "[bc_warmup] "
+                    f"samples={bc_warmup_stats['n_samples']} "
+                    f"(keep={bc_warmup_stats['n_keep']}, route={bc_warmup_stats['n_route']}, "
+                    f"w={bc_warmup_stats['route_weight']:.2f}) "
+                    f"loss={bc_warmup_stats['init_bc_loss']:.3f}->{bc_warmup_stats['final_bc_loss']:.3f} "
+                    f"acc=(keep={bc_warmup_stats['keep_acc']:.3f}, route={bc_warmup_stats['route_acc']:.3f}) "
+                    f"time={bc_warmup_stats['bc_seconds']:.2f}s",
+                    flush=True,
+                )
             for update_index in range(config.updates):
                 # 工作台通过可选观察器记录采样阶段。命令行调用默认跳过全部回调。
                 if observer:
@@ -939,6 +1500,7 @@ def train_parallel_mappo(
                     normalize_per_env=normalize_per_env,
                     epoch_callback=(lambda epoch: observer.phase("epoch_completed", update_index + 1,
                                     {"epoch":epoch})) if observer else None,
+                    update_actor=(update_index >= config.critic_warmup_updates),
                 )
                 t_update = perf_counter() - t1
                 metrics.update(
@@ -987,6 +1549,8 @@ def train_parallel_mappo(
             "actor_parameter_l2_change": float((final_actor - initial_actor).norm().cpu()),
             "last_update": history[-1],
         }
+        if bc_warmup_stats is not None:
+            summary["bc_warmup"] = bc_warmup_stats
         if env_sum is not None:
             summary["environment"] = env_sum
         summary["environment_config"] = env_config_dict

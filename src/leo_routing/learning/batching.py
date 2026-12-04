@@ -467,11 +467,11 @@ def _forward_critic_chunk(
     return model.critic_head(v_in).squeeze(-1)
 
 
-def _forward_actor_chunk(
+def _forward_actor_chunk_masked_logits(
     model: HeteroFlowActorCritic,
     chunk: tuple,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """对单个预迁移 Actor 分块超图向量化前向计算全部样本的 log_prob 与条件熵。"""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """对单个预迁移 Actor 分块超图向量化前向计算 (masked_logits, acts_t, masks_pad)。"""
     (
         bg,
         n_sub,
@@ -502,6 +502,15 @@ def _forward_actor_chunk(
         logits[path_dst_sample, path_dst_slot] = path_scores_all[path_src_idx]
 
     masked_logits = logits.masked_fill(~masks_pad, -torch.inf)
+    return masked_logits, acts_t, masks_pad
+
+
+def _forward_actor_chunk(
+    model: HeteroFlowActorCritic,
+    chunk: tuple,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """对单个预迁移 Actor 分块超图向量化前向计算全部样本的 log_prob 与条件熵。"""
+    masked_logits, acts_t, masks_pad = _forward_actor_chunk_masked_logits(model, chunk)
     log_probs_all = masked_logits - masked_logits.logsumexp(dim=-1, keepdim=True)
     lps = log_probs_all.gather(1, acts_t.unsqueeze(1)).squeeze(1)
     probs_all = log_probs_all.exp()

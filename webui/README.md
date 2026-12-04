@@ -1,6 +1,6 @@
 # RL Training Studio
 
-LEO Optical Network Research Platform 使用项目已有的连续时间逐流 MAPPO 训练器。默认模板是 Gate 2 双流 CPU 实验。大型场景需要显式选模板并启动。
+LEO Optical Network Research Platform 使用项目已有的连续时间逐流 MAPPO 训练器。进入 **New Experiment** 会载入 1,584 星的 `medium` 模板。启动前可直接编辑表单，也可切换到 Gate 2 双流等其他模板。
 
 ## 安装与启动
 
@@ -21,6 +21,13 @@ Linux 开发时执行 `bash webui/start.sh development`，打开 [Vite 开发地
 systemd 模板见 rl-training-studio.service，安装前修改 User、WorkingDirectory、虚拟环境和 StateDirectory。服务器仅监听 loopback。远程通过已有 Tailscale ACL 允许的 SSH 主机连接，在客户端执行 `ssh -N -L 8000:127.0.0.1:8000 user@tailscale-host`，浏览器仍访问本机 8000。服务本身未实现多用户身份与角色管理。
 
 ## 使用
+
+### 启动 medium 流量实验
+
+1. 在顶部选择运行目标，打开 **New Experiment**。默认选中的 `medium` 来自 `configs/webui/medium.json`，采用 1,584 星、24 个地面站和 36 组 OD，流量倍率为 1.0。
+2. 在 **scenario** 中编辑 `traffic_scale`（统一缩放 36 组 OD 的到达率），在 **Training** 中编辑 `updates`、`rollout_steps` 和 `device`。初始配置为 55 个 Update、单 Worker 和 CPU。使用服务器 GPU 时将 `device` 设为 `cuda`，并按需要填写 `gpu_devices` 与 `num_workers`。
+3. 点击 **创建并启动实验**。调优模板含 BTRDR 环境预热和行为克隆，首轮采样前会执行预热。若只想快速确认能否跑通，可将 `updates` 设为 1，将 **PPO** 中的 `warmup_seconds`、`bc_warmup_steps`、`critic_warmup_updates` 设为 0。
+4. 想复用修改后的配置，先填写 `experiment_name`，再点击 **保存浏览器模板**，也可用 **导出配置** 保存 JSON。
 
 ### 从本机控制 asus-server
 

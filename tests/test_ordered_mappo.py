@@ -239,3 +239,282 @@ def test_can_preview_action_matches_preview_action_and_execute_ordered():
     res = env.step({0: Action.route((edge,)), 1: Action.route((alt,))}, order=(0, 1))
     assert res.events["pat_starts"] == 2
     assert res.events["invalid"] == 0
+
+
+@pytest.mark.parametrize("clip_mode", ["per_flow", "joint"])
+@pytest.mark.parametrize("use_packed", [False, True])
+def test_minibatch_ppo_update_in_parallel(clip_mode, use_packed):
+    """验证并行引擎支持 per_flow/joint 与未打包/打包路径的多 minibatch PPO 更新及边界截断。"""
+    import math
+    from copy import deepcopy
+    from leo_routing.learning.batching import pack_rollout_for_ipc
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import update_mappo_from_rollouts
+    from leo_routing.learning.trainer import TrainConfig, collect_rollout, split_actor_critic_params
+
+    for bad_mb in (0, -2, True):
+        with pytest.raises(ValueError, match="num_minibatches"):
+            TrainConfig(num_minibatches=bad_mb)
+
+    edge = Edge(0, 0, 1, 0)
+    alt = Edge(0, 1, 1, 1)
+    env0 = make_round_env({edge: 8, alt: 9}, flows=[task(0), task(1)], heartbeat=1)
+    env1 = make_round_env({edge: 8, alt: 9}, flows=[task(0), task(1)], heartbeat=2)
+
+    torch.manual_seed(17)
+    model = build_actor_critic(arch="r3_hetero", hidden_dim=16)
+    init_state = deepcopy({k: v.clone() for k, v in model.state_dict().items()})
+
+    cfg = TrainConfig(
+        rollout_steps=6,
+        updates=1,
+        epochs=2,
+        hidden_dim=16,
+        order_mode="random",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        clip_mode=clip_mode,
+        num_minibatches=4,
+        device="cpu",
+    )
+    r0 = collect_rollout(env0, model, 6, cfg, random.Random(3))
+    r1 = collect_rollout(env1, model, 6, cfg, random.Random(5))
+    inputs = (
+        [pack_rollout_for_ipc(r, arch=cfg.arch, clip_mode=cfg.clip_mode, chunk_size=2) for r in (r0, r1)]
+        if use_packed
+        else [r0, r1]
+    )
+
+    ap, cp = split_actor_critic_params(model)
+    ao = torch.optim.Adam(ap, lr=cfg.learning_rate)
+    co = torch.optim.Adam(cp, lr=cfg.learning_rate)
+    diag = update_mappo_from_rollouts(model, ao, co, ap, cp, inputs, cfg, chunk_size=2)
+
+    assert diag["num_minibatches"] == 4
+    for key in (
+        "loss",
+        "actor_loss",
+        "value_loss",
+        "entropy",
+        "actor_gradient_norm",
+        "critic_gradient_norm",
+        "clip_fraction",
+        "approx_kl",
+        "joint_log_ratio_abs_mean",
+    ):
+        assert math.isfinite(diag[key]), key
+    assert 0.0 <= diag["clip_fraction"] <= 1.0
+    assert diag["clip_fraction_by_k"]
+
+    actor_steps = int(ao.state[ap[0]]["step"])
+    critic_steps = int(co.state[cp[0]]["step"])
+    assert actor_steps == cfg.epochs * 4
+    assert critic_steps == cfg.epochs * 4
+    assert any(
+        not torch.equal(init_state[k], v) for k, v in model.state_dict().items()
+    )
+
+    # num_minibatches 超过实际分块数时应自动截断为可用块数并保持指标有限
+    cfg_over = TrainConfig(
+        rollout_steps=6,
+        updates=1,
+        epochs=1,
+        hidden_dim=16,
+        order_mode="random",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        clip_mode=clip_mode,
+        num_minibatches=99,
+        device="cpu",
+    )
+    diag_over = update_mappo_from_rollouts(model, ao, co, ap, cp, inputs, cfg_over, chunk_size=2)
+    assert diag_over["num_minibatches"] == 99
+    assert math.isfinite(diag_over["loss"])
+    assert int(ao.state[ap[0]]["step"]) > actor_steps
+    assert int(co.state[cp[0]]["step"]) > critic_steps
+
+
+def test_bc_warmup_actor_from_btrdr(tmp_path):
+    """验证 BTRDR-Rand 行为克隆热启字段校验、loss 下降与 train_parallel_mappo 集成。"""
+    import math
+    from leo_routing.learning.parallel import train_parallel_mappo
+    from leo_routing.learning.trainer import TrainConfig
+
+    for bad_val, field in ((-1, "bc_warmup_steps"), (True, "bc_warmup_steps"), (0, "bc_epochs"), (0.0, "bc_learning_rate")):
+        with pytest.raises(ValueError, match=field):
+            TrainConfig(**{field: bad_val})
+
+    raw_config = {
+        "scenario": {
+            "kind": "small_constellation",
+        },
+        "environment": {
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "lookahead": 20.0,
+            "max_paths": 4,
+            "max_hops": 6,
+            "switch_protocol": "make_before_break",
+            "allow_rejection": False,
+            "event_driven": True,
+            "channel_slots": 4,
+            "weights": {
+                "waiting": 1.0,
+                "interruption": 2.0,
+                "latency": 0.1,
+                "rejection": 0.0,
+                "switch": 0.1,
+                "pat_start": 0.05,
+                "invalid": 0.0,
+            },
+        },
+    }
+    cfg = TrainConfig(
+        rollout_steps=4,
+        updates=1,
+        epochs=1,
+        num_minibatches=2,
+        hidden_dim=16,
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        bc_warmup_steps=6,
+        bc_epochs=6,
+        bc_learning_rate=5e-3,
+        device="cpu",
+    )
+    summary = train_parallel_mappo(raw_config, cfg, tmp_path / "bc_run", num_workers=1)
+    assert "bc_warmup" in summary
+    bc = summary["bc_warmup"]
+    for key in (
+        "n_samples",
+        "n_keep",
+        "n_route",
+        "route_weight",
+        "init_bc_loss",
+        "final_bc_loss",
+        "keep_acc",
+        "route_acc",
+        "bc_seconds",
+    ):
+        assert key in bc
+        assert math.isfinite(bc[key]), key
+    assert bc["n_samples"] > 0
+    assert bc["final_bc_loss"] < bc["init_bc_loss"]
+    assert summary["actor_parameter_l2_change"] > 0.0
+
+
+def test_critic_warmup_freezes_actor_updates():
+    """验证 critic_warmup_updates 校验，且 update_actor=False 时严格冻结 Actor 仅更新 Critic。"""
+    import math
+    from copy import deepcopy
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import update_mappo_from_rollouts
+    from leo_routing.learning.trainer import TrainConfig, collect_rollout, split_actor_critic_params
+
+    for bad_val in (-1, True):
+        with pytest.raises(ValueError, match="critic_warmup_updates"):
+            TrainConfig(critic_warmup_updates=bad_val)
+
+    edge = Edge(0, 0, 1, 0)
+    alt = Edge(0, 1, 1, 1)
+    env = make_round_env({edge: 8, alt: 9}, flows=[task(0), task(1)], heartbeat=1)
+
+    torch.manual_seed(23)
+    model = build_actor_critic(arch="r3_hetero", hidden_dim=16)
+    init_actor = {n: p.detach().clone() for n, p in model.named_parameters() if n.startswith("actor_")}
+    init_critic = {n: p.detach().clone() for n, p in model.named_parameters() if n.startswith("critic_")}
+
+    cfg = TrainConfig(
+        rollout_steps=6,
+        updates=1,
+        epochs=2,
+        num_minibatches=2,
+        hidden_dim=16,
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        critic_warmup_updates=1,
+        device="cpu",
+    )
+    rollout = collect_rollout(env, model, 6, cfg, random.Random(3))
+    ap, cp = split_actor_critic_params(model)
+    ao = torch.optim.Adam(ap, lr=cfg.learning_rate)
+    co = torch.optim.Adam(cp, lr=cfg.learning_rate)
+
+    diag = update_mappo_from_rollouts(
+        model, ao, co, ap, cp, [rollout], cfg, chunk_size=2, update_actor=False
+    )
+    assert diag["actor_updated"] is False
+    assert diag["actor_gradient_norm"] == 0.0
+    assert math.isfinite(diag["value_loss"]) and diag["value_loss"] >= 0.0
+    assert len(ao.state) == 0
+    assert int(co.state[cp[0]]["step"]) > 0
+    for n, p in model.named_parameters():
+        if n.startswith("actor_"):
+            assert torch.equal(init_actor[n], p), n
+    assert any(not torch.equal(init_critic[n], p) for n, p in model.named_parameters() if n.startswith("critic_"))
+
+
+
+
+
+def test_deterministic_round_skips_graph_for_forced_keep():
+    """首流用完唯一槽位后，次流直接 KEEP，并保留动作掩码及诊断。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_round_env({edge: 2}, flows=[task(0), task(1)], heartbeat=1, slots=1)
+    snapshot = env.observe()
+    snapshot.candidates = {0: [(edge,)], 1: [(edge,)]}
+
+    class PreferRoute:
+        def masked_distribution(self, graph, index, mask):
+            # 唯一合法动作的流直接提交，模型只应收到首流。
+            assert graph.flow_ids[index] == 0
+            return torch.distributions.Categorical(logits=torch.tensor([0.0, 1.0]))
+
+    order, actions, samples = sample_round(
+        env, PreferRoute(), snapshot, random.Random(17), "arrival",
+        deterministic=True, save_forced_graph=False,
+    )
+
+    assert order == (0, 1)
+    assert actions == {0: Action.route((edge,)), 1: Action.keep()}
+    assert samples[1].graph is None
+    assert samples[1].mask.tolist() == [True, False]
+    assert samples[1].old_log_prob == 0.0
+    assert samples[1].only_keep and samples[1].masked_candidates == 1
+    assert env.step(actions, order=order).events["invalid"] == 0
+
+
+def test_parallel_collect_profile_and_r3_chunk_limits():
+    """真实 spawn/IPC 路径核对逐 worker 片段、计时开关与预合批配置。"""
+    from dataclasses import replace
+
+    from leo_routing.learning.parallel import ParallelRolloutPool
+
+    raw = {"scenario": {"kind": "two_flow"}, "environment": {"event_driven": True}}
+    model = HeteroFlowActorCritic(8, arch="r3_hetero")
+    base = TrainConfig(hidden_dim=8)
+    measured = replace(base, profile_collect=True, r3_chunk_size=2,
+                       r3_max_demands_per_chunk=1)
+    with ParallelRolloutPool(raw, base, num_workers=2) as normal:
+        expected, regular_stats = normal.collect(model, [4, 5])
+        assert normal.last_collect_profile is None
+        assert all("profile" not in row for row in regular_stats)
+
+    with ParallelRolloutPool(raw, measured, num_workers=2) as profiled:
+        actual, stats = profiled.collect(model, [4, 5])
+        assert profiled.last_collect_profile["collect_wall_s"] > 0
+        for source, packed, row in zip(expected, actual, stats):
+            assert packed.rewards == source.rewards
+            assert packed.sample_old_lps == source.sample_old_lps
+            assert packed.event_sample_ranges == source.event_sample_ranges
+            assert all(chunk[3] <= 2 for chunk in packed.critic_chunks_cpu)
+            for (start, end), chunk in zip(packed.actor_spans, packed.actor_chunks_cpu):
+                assert end - start <= 2
+                assert end - start == 1 or chunk[0].demand_flow_idx.numel() <= 1
+            timing = row["profile"]
+            assert timing["sum_k"] == packed.total_flows
+            assert timing["sum_k2"] == sum((end-start)**2 for start, end in packed.event_sample_ranges)
+            assert timing["busy_s"] > 0
+            assert timing["weight_receive_s"] >= 0
+            assert timing["worker_unattributed_s"] >= 0
+        assert any(packed.actor_chunks_cpu for packed in actual)
