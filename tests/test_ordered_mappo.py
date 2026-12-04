@@ -214,3 +214,28 @@ def test_packed_rollout_update_matches_unpacked(clip_mode):
     ):
         assert diag_pack[key] == pytest.approx(diag_ref[key], abs=1e-5, rel=1e-5), key
     assert diag_pack["clip_fraction_by_k"] == diag_ref["clip_fraction_by_k"]
+
+
+def test_can_preview_action_matches_preview_action_and_execute_ordered():
+    """验证 can_preview_action 对 KEEP/ROUTE/CANCEL 均与 preview_action is not None 严格一致。"""
+    edge = Edge(0, 0, 1, 0)
+    alt = Edge(0, 1, 1, 1)
+    bad = Edge(0, 0, 2, 0)
+    env = make_round_env({edge: 2, alt: 3}, flows=[task(0), task(1)], heartbeat=1, slots=1)
+    snap0 = env.observe()
+    for opt in (Action.keep(), Action.route((edge,)), Action.route((alt,)), Action.route((bad,))):
+        assert env.can_preview_action(snap0, 0, opt) is (env.preview_action(snap0, 0, opt) is not None)
+    assert env.can_preview_action(snap0, 0, Action.route((edge,))) is True
+    assert env.can_preview_action(snap0, 0, Action.route((bad,))) is False
+
+    # 流 0 占用 edge 后，流 1 对 edge 冲突而对 alt 可行
+    snap1 = env.preview_action(snap0, 0, Action.route((edge,)))
+    assert snap1 is not None
+    assert env.can_preview_action(snap1, 1, Action.route((edge,))) is False
+    assert env.can_preview_action(snap1, 1, Action.route((alt,))) is True
+    assert env.can_preview_action(snap1, 0, Action.cancel()) is True
+
+    # _execute_ordered 实际启动 PAT（pat_starts > 0）
+    res = env.step({0: Action.route((edge,)), 1: Action.route((alt,))}, order=(0, 1))
+    assert res.events["pat_starts"] == 2
+    assert res.events["invalid"] == 0

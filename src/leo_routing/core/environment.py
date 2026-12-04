@@ -609,74 +609,144 @@ class RoutingEnv:
             arrived = True
         return arrived
 
-    def preview_action(self, snapshot: Snapshot, fid: int, action: Action) -> Snapshot | None:
-        """在独立轮内快照核验单流动作；保留旧服务引用且不抽样 PAT。"""
-        flow = snapshot.flows[fid]
+    def _validate_preview_action(
+        self,
+        flow: Flow,
+        occupied_slots: dict[Edge, int] | Counter[Edge],
+        switch_protocol: str,
+        channel_slots: int | None,
+        action: Action,
+    ) -> tuple[bool, bool, Path | None, Path | None, Counter[Edge] | None]:
+        """纯物理合法性核验：返回 (是否合法, 是否状态不变, 新service_path, 新target_path, 新槽位计数)。"""
         if action.kind == ActionKind.KEEP:
-            return snapshot
+            return True, True, flow.service_path, flow.target_path, None
         if action.kind == ActionKind.CANCEL and flow.target_path is not None:
             service, target = flow.service_path, None
         elif action.kind == ActionKind.ROUTE and self._valid_path(flow, action.path):
-            if action.path == flow.target_path or (action.path == flow.service_path and flow.target_path is None):
-                return snapshot
-            service = flow.service_path if snapshot.switch_protocol == "make_before_break" else None
+            if action.path == flow.target_path or (
+                action.path == flow.service_path and flow.target_path is None
+            ):
+                return True, True, flow.service_path, flow.target_path, None
+            service = flow.service_path if switch_protocol == "make_before_break" else None
             target = action.path
         else:
-            return None
-        flows = dict(snapshot.flows)
-        flows[fid] = replace(flow, service_path=service, target_path=target)
+            return False, False, None, None, None
+
         # 按当前流引用的差集更新槽位。新旧路径重合时依旧只占一槽。
         old_edges = set((flow.service_path or ()) + (flow.target_path or ()))
         new_edges = set((service or ()) + (target or ()))
-        slots = Counter(snapshot.occupied_slots)
+        slots = Counter(occupied_slots)
         slots.subtract(old_edges - new_edges)
         slots.update(new_edges - old_edges)
         slots = +slots
-        if not self._fits(slots) or (snapshot.channel_slots is not None
-                                    and any(count > snapshot.channel_slots for count in slots.values())):
+        if not self._fits(slots) or (
+            channel_slots is not None and any(count > channel_slots for count in slots.values())
+        ):
+            return False, False, None, None, None
+        return True, False, service, target, slots
+
+    def can_preview_action(self, snapshot: Snapshot, fid: int, action: Action) -> bool:
+        """轻量物理可行性核验：仅校验几何、终端互斥与槽位上限，不拷贝万级链路快照。"""
+        valid, _, _, _, _ = self._validate_preview_action(
+            snapshot.flows[fid],
+            snapshot.occupied_slots,
+            snapshot.switch_protocol,
+            snapshot.channel_slots,
+            action,
+        )
+        return valid
+
+    def preview_action(self, snapshot: Snapshot, fid: int, action: Action) -> Snapshot | None:
+        """在独立轮内快照核验单流动作；保留旧服务引用且不抽样 PAT。"""
+        flow = snapshot.flows[fid]
+        valid, unchanged, service, target, slots = self._validate_preview_action(
+            flow,
+            snapshot.occupied_slots,
+            snapshot.switch_protocol,
+            snapshot.channel_slots,
+            action,
+        )
+        if not valid:
             return None
-        # 尚未提交的建链只显示名义 PAT 时间。轮内取消后重新引用同一边时，
-        # 本轮初态已有的物理连接仍可延用，因为物理时间尚未推进。
-        links = dict(snapshot.links)
-        for edge in snapshot.occupied_slots.keys() - slots.keys():
-            links[edge] = LinkState(edge)
-        for edge in slots.keys() - snapshot.occupied_slots.keys():
-            original = self.links[edge]
-            if original.status == LinkStatus.OFF:
-                links[edge] = LinkState(edge, LinkStatus.PAT, snapshot.pat_duration_s[edge])
-            else:
-                age = snapshot.pat_elapsed_s.get(edge, 0.0)
-                if self._fou_model is not None and edge in snapshot.pat_descriptors and original.status == LinkStatus.PAT:
-                    remaining = snapshot.pat_descriptors[edge].conditional_stats(age, snapshot.horizon)[1]
+        if unchanged:
+            return snapshot
+        assert slots is not None
+        flows = dict(snapshot.flows)
+        flows[fid] = replace(flow, service_path=service, target_path=target)
+        # 尚未提交的建链只显示名义 PAT 时间。仅当占用边集合发生变化时才拷贝 links 字典。
+        released = snapshot.occupied_slots.keys() - slots.keys()
+        added = slots.keys() - snapshot.occupied_slots.keys()
+        if released or added:
+            links = dict(snapshot.links)
+            for edge in released:
+                links[edge] = LinkState(edge)
+            for edge in added:
+                original = self.links[edge]
+                if original.status == LinkStatus.OFF:
+                    links[edge] = LinkState(edge, LinkStatus.PAT, snapshot.pat_duration_s[edge])
                 else:
-                    remaining = (max(0.0, snapshot.pat_duration_s[edge] - age)
-                                 if (self.sample_pat is not None or self._fou_model is not None) else original.remaining_pat)
-                links[edge] = LinkState(edge, original.status, remaining)
+                    age = snapshot.pat_elapsed_s.get(edge, 0.0)
+                    if (
+                        self._fou_model is not None
+                        and edge in snapshot.pat_descriptors
+                        and original.status == LinkStatus.PAT
+                    ):
+                        remaining = snapshot.pat_descriptors[edge].conditional_stats(
+                            age, snapshot.horizon
+                        )[1]
+                    else:
+                        remaining = (
+                            max(0.0, snapshot.pat_duration_s[edge] - age)
+                            if (self.sample_pat is not None or self._fou_model is not None)
+                            else original.remaining_pat
+                        )
+                    links[edge] = LinkState(edge, original.status, remaining)
+        else:
+            links = snapshot.links
         active = Counter(snapshot.active_slots)
         if service != flow.service_path:
             active.subtract(flow.service_path or ())
             active.update(service or ())
             active = +active
-        return replace(snapshot, flows=flows, links=links, occupied_slots=dict(slots),
-                       active_slots=dict(active))
+        return replace(
+            snapshot, flows=flows, links=links, occupied_slots=dict(slots), active_slots=dict(active)
+        )
 
     def _execute_ordered(self, actions, order) -> None:
-        """按采样顺序核验全批；按最终引用统一启动 PAT 和释放旧资源。"""
+        """按采样顺序核验全批；直接基于当前状态增量校验，避免重复构造万级观测快照。"""
         if len(order) != len(self.flows) or set(order) != self.flows.keys() or actions.keys() != set(order):
             raise ValueError("轮内顺序与动作须完整覆盖当轮所有流")
-        snapshot = self.observe()
+        slots = self._slot_counts()
+        planned_paths: dict[int, tuple[Path | None, Path | None]] = {}
         for fid in order:
-            snapshot = self.preview_action(snapshot, fid, actions[fid])
-            if snapshot is None:
+            flow = self.flows[fid]
+            valid, _, service, target, new_slots = self._validate_preview_action(
+                flow,
+                slots,
+                self.config.switch_protocol,
+                self.channel_slots,
+                actions[fid],
+            )
+            if not valid:
                 raise ValueError(f"流 {fid} 的逐流动作违反物理掩码")
-        attempts = {edge: self._sample_attempt(edge) for edge in sorted(snapshot.occupied_slots)
-                    if self.links[edge].status == LinkStatus.OFF}
+            planned_paths[fid] = (service, target)
+            if new_slots is not None:
+                slots = new_slots
+        attempts = {
+            edge: self._sample_attempt(edge)
+            for edge in sorted(slots)
+            if self.links[edge].status == LinkStatus.OFF
+        }
         for fid, old in self.flows.items():
-            new = snapshot.flows[fid]
-            if (actions[fid].kind == ActionKind.ROUTE and old.service_path is not None
-                    and new.target_path != old.target_path and new.target_path != old.service_path):
+            service, target = planned_paths[fid]
+            if (
+                actions[fid].kind == ActionKind.ROUTE
+                and old.service_path is not None
+                and target != old.target_path
+                and target != old.service_path
+            ):
                 self._count("switches")
-            old.service_path, old.target_path = new.service_path, new.target_path
+            old.service_path, old.target_path = service, target
         self._cleanup()
         for edge, (duration, success) in attempts.items():
             self._start_pat(edge, duration, success)

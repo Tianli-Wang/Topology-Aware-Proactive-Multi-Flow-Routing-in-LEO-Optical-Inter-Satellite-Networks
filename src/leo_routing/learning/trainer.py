@@ -178,6 +178,7 @@ def sample_round(
     local_readiness_cache = readiness_cache if readiness_cache is not None else {}
     if round_cache is None:
         round_cache = RoundGraphCache(snapshot)
+    can_preview = getattr(env, "can_preview_action", None)
     actions, samples = {}, []
     for fid in order:
         # 训练时集中 Critic 已使用相同轮首快照构图，首个 Actor 可直接读取。
@@ -195,8 +196,13 @@ def sample_round(
             )
         index = graph.flow_ids.index(fid)
         options = graph.actions[index]
-        previews = [env.preview_action(snapshot, fid, option) for option in options]
-        valid_flags = [preview is not None for preview in previews]
+        # 掩码构建阶段优先使用轻量物理校验，仅对最终选中动作生成下一轮内快照
+        if can_preview is not None:
+            previews = None
+            valid_flags = [can_preview(snapshot, fid, option) for option in options]
+        else:
+            previews = [env.preview_action(snapshot, fid, option) for option in options]
+            valid_flags = [preview is not None for preview in previews]
         mask = torch.tensor(valid_flags, dtype=torch.bool)
         distribution = model.masked_distribution(graph, index, mask)
         choice = distribution.probs.argmax() if deterministic else distribution.sample()
@@ -237,8 +243,13 @@ def sample_round(
             )
         )
         actions[fid] = options[action_index]
-        round_cache.advance(snapshot, previews[action_index], fid)
-        snapshot = previews[action_index]
+        next_snapshot = (
+            env.preview_action(snapshot, fid, options[action_index])
+            if previews is None
+            else previews[action_index]
+        )
+        round_cache.advance(snapshot, next_snapshot, fid)
+        snapshot = next_snapshot
         # 已行动流只保留本轮确定的占用引用，撤去其未选候选需求，防止干扰后续流。
         snapshot = replace(
             snapshot,

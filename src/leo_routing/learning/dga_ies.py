@@ -280,8 +280,13 @@ def _evaluate_dga_candidate_worker(args: tuple) -> dict:
                     )
                     f_idx = graph.flow_ids.index(fid)
                     options = graph.actions[f_idx]
-                    previews = [env.preview_action(work_snap, fid, o) for o in options]
-                    valid_flags = [pv is not None for pv in previews]
+                    can_preview = getattr(env, "can_preview_action", None)
+                    if can_preview is not None:
+                        previews = None
+                        valid_flags = [can_preview(work_snap, fid, o) for o in options]
+                    else:
+                        previews = [env.preview_action(work_snap, fid, o) for o in options]
+                        valid_flags = [pv is not None for pv in previews]
                     mask = torch.tensor(valid_flags, dtype=torch.bool)
                     total_cand += sum(1 for o in options if o.kind == ActionKind.ROUTE)
                     masked_cand += sum(
@@ -291,7 +296,11 @@ def _evaluate_dga_candidate_worker(args: tuple) -> dict:
                     choice = dist.probs.argmax() if cfg.deterministic_rollout else dist.sample()
                     act_idx = int(choice)
                     actions[fid] = options[act_idx]
-                    work_snap = previews[act_idx]
+                    work_snap = (
+                        env.preview_action(work_snap, fid, options[act_idx])
+                        if previews is None
+                        else previews[act_idx]
+                    )
                     work_snap = replace(
                         work_snap,
                         candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
@@ -604,8 +613,13 @@ class LoadedDGAIESPolicy:
                 )
                 f_idx = graph.flow_ids.index(fid)
                 options = graph.actions[f_idx]
-                previews = [env.preview_action(work_snap, fid, o) for o in options]
-                valid_flags = [pv is not None for pv in previews]
+                can_preview = getattr(env, "can_preview_action", None)
+                if can_preview is not None:
+                    previews = None
+                    valid_flags = [can_preview(work_snap, fid, o) for o in options]
+                else:
+                    previews = [env.preview_action(work_snap, fid, o) for o in options]
+                    valid_flags = [pv is not None for pv in previews]
                 mask = torch.tensor(valid_flags, dtype=torch.bool)
                 dist = self.policy.masked_distribution(graph, f_idx, mask)
                 choice = dist.probs.argmax() if self.deterministic else dist.sample()
@@ -628,7 +642,11 @@ class LoadedDGAIESPolicy:
                         only_keep_cnt += 1
 
                 actions[fid] = options[act_idx]
-                work_snap = previews[act_idx]
+                work_snap = (
+                    env.preview_action(work_snap, fid, options[act_idx])
+                    if previews is None
+                    else previews[act_idx]
+                )
                 work_snap = replace(
                     work_snap,
                     candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
