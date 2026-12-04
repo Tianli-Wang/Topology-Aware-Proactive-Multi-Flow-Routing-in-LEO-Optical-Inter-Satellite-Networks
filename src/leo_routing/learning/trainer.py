@@ -70,6 +70,8 @@ class TrainConfig:
     compact_graph: bool | None = None
     # 可选 BTRDR-Rand 训练预热物理时长（秒）；>0 时跳过空网 0→稳态爬坡期，避免失真 Critic 估值
     warmup_seconds: float = 0.0
+    # 每个 PPO epoch 内将采集批次随机划分为多少个 minibatch 分别执行梯度裁剪与参数更新（默认 1 保持与全批更新完全兼容）
+    num_minibatches: int = 1
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -82,7 +84,14 @@ class TrainConfig:
             raise ValueError("device 必须是 cpu、cuda 或 auto")
         if not math.isfinite(self.discount_rate) or self.discount_rate <= 0:
             raise ValueError("discount_rate 必须为有限正数")
-        for name in ("rollout_steps", "updates", "epochs", "hidden_dim", "torch_num_threads"):
+        for name in (
+            "rollout_steps",
+            "updates",
+            "epochs",
+            "hidden_dim",
+            "torch_num_threads",
+            "num_minibatches",
+        ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} 必须是正整数")

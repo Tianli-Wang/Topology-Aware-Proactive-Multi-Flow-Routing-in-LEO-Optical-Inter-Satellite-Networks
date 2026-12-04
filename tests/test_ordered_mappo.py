@@ -239,3 +239,97 @@ def test_can_preview_action_matches_preview_action_and_execute_ordered():
     res = env.step({0: Action.route((edge,)), 1: Action.route((alt,))}, order=(0, 1))
     assert res.events["pat_starts"] == 2
     assert res.events["invalid"] == 0
+
+
+@pytest.mark.parametrize("clip_mode", ["per_flow", "joint"])
+@pytest.mark.parametrize("use_packed", [False, True])
+def test_minibatch_ppo_update_in_parallel(clip_mode, use_packed):
+    """验证并行引擎支持 per_flow/joint 与未打包/打包路径的多 minibatch PPO 更新及边界截断。"""
+    import math
+    from copy import deepcopy
+    from leo_routing.learning.batching import pack_rollout_for_ipc
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import update_mappo_from_rollouts
+    from leo_routing.learning.trainer import TrainConfig, collect_rollout, split_actor_critic_params
+
+    for bad_mb in (0, -2, True):
+        with pytest.raises(ValueError, match="num_minibatches"):
+            TrainConfig(num_minibatches=bad_mb)
+
+    edge = Edge(0, 0, 1, 0)
+    alt = Edge(0, 1, 1, 1)
+    env0 = make_round_env({edge: 8, alt: 9}, flows=[task(0), task(1)], heartbeat=1)
+    env1 = make_round_env({edge: 8, alt: 9}, flows=[task(0), task(1)], heartbeat=2)
+
+    torch.manual_seed(17)
+    model = build_actor_critic(arch="r3_hetero", hidden_dim=16)
+    init_state = deepcopy({k: v.clone() for k, v in model.state_dict().items()})
+
+    cfg = TrainConfig(
+        rollout_steps=6,
+        updates=1,
+        epochs=2,
+        hidden_dim=16,
+        order_mode="random",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        clip_mode=clip_mode,
+        num_minibatches=4,
+        device="cpu",
+    )
+    r0 = collect_rollout(env0, model, 6, cfg, random.Random(3))
+    r1 = collect_rollout(env1, model, 6, cfg, random.Random(5))
+    inputs = (
+        [pack_rollout_for_ipc(r, arch=cfg.arch, clip_mode=cfg.clip_mode, chunk_size=2) for r in (r0, r1)]
+        if use_packed
+        else [r0, r1]
+    )
+
+    ap, cp = split_actor_critic_params(model)
+    ao = torch.optim.Adam(ap, lr=cfg.learning_rate)
+    co = torch.optim.Adam(cp, lr=cfg.learning_rate)
+    diag = update_mappo_from_rollouts(model, ao, co, ap, cp, inputs, cfg, chunk_size=2)
+
+    assert diag["num_minibatches"] == 4
+    for key in (
+        "loss",
+        "actor_loss",
+        "value_loss",
+        "entropy",
+        "actor_gradient_norm",
+        "critic_gradient_norm",
+        "clip_fraction",
+        "approx_kl",
+        "joint_log_ratio_abs_mean",
+    ):
+        assert math.isfinite(diag[key]), key
+    assert 0.0 <= diag["clip_fraction"] <= 1.0
+    assert diag["clip_fraction_by_k"]
+
+    actor_steps = int(ao.state[ap[0]]["step"])
+    critic_steps = int(co.state[cp[0]]["step"])
+    assert actor_steps == cfg.epochs * 4
+    assert critic_steps == cfg.epochs * 4
+    assert any(
+        not torch.equal(init_state[k], v) for k, v in model.state_dict().items()
+    )
+
+    # num_minibatches 超过实际分块数时应自动截断为可用块数并保持指标有限
+    cfg_over = TrainConfig(
+        rollout_steps=6,
+        updates=1,
+        epochs=1,
+        hidden_dim=16,
+        order_mode="random",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        clip_mode=clip_mode,
+        num_minibatches=99,
+        device="cpu",
+    )
+    diag_over = update_mappo_from_rollouts(model, ao, co, ap, cp, inputs, cfg_over, chunk_size=2)
+    assert diag_over["num_minibatches"] == 99
+    assert math.isfinite(diag_over["loss"])
+    assert int(ao.state[ap[0]]["step"]) > actor_steps
+    assert int(co.state[cp[0]]["step"]) > critic_steps
+

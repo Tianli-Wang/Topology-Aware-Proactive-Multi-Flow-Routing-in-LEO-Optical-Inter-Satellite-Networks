@@ -405,6 +405,18 @@ class ParallelRolloutPool:
         self.close()
 
 
+def _partition_chunk_indices(n_chunks: int, num_minibatches: int) -> list[list[int]]:
+    """将分块索引均匀随机切分为不超过可用块数的 minibatch 索引列表。"""
+    if n_chunks <= 0:
+        return []
+    # num_minibatches <= 1 时跳过 randperm，保持与全批更新完全一致的随机流与顺序
+    if num_minibatches <= 1:
+        return [list(range(n_chunks))]
+    n_mb = min(int(num_minibatches), n_chunks)
+    perm = torch.randperm(n_chunks).tolist()
+    return [perm[i::n_mb] for i in range(n_mb)]
+
+
 def update_mappo_from_rollouts(
     model,
     actor_optimizer: torch.optim.Optimizer,
@@ -531,27 +543,43 @@ def update_mappo_from_rollouts(
                 sample_old_lps.extend(r.sample_old_lps)
                 flow_offset += r.total_flows
         else:
+            # 启用多 minibatch 时收紧未打包分块粒度，确保单进程/小批量场景也可切分出足够的块
+            critic_chunk_size = (
+                min(eff_chunk_size, max(1, len(env_graphs) // config.num_minibatches))
+                if config.num_minibatches > 1 and env_graphs
+                else eff_chunk_size
+            )
             critic_chunks = _prepare_critic_chunks(
-                env_graphs, device, chunk_size=eff_chunk_size, max_demands_per_chunk=max_demands
+                env_graphs,
+                device,
+                chunk_size=critic_chunk_size,
+                max_demands_per_chunk=max_demands,
             )
             sample_graphs = [s.graph for s in flat_samples]
             if flat_samples:
+                actor_chunk_size = (
+                    min(eff_chunk_size, max(1, len(flat_samples) // config.num_minibatches))
+                    if config.num_minibatches > 1
+                    else eff_chunk_size
+                )
                 actor_spans = (
                     _split_event_sample_spans(
                         sample_graphs,
                         event_sample_ranges,
-                        chunk_size=eff_chunk_size,
+                        chunk_size=actor_chunk_size,
                         max_demands_per_chunk=max_demands,
                     )
                     if config.clip_mode == "joint"
                     else _split_graph_indices(
-                        sample_graphs, chunk_size=eff_chunk_size, max_demands_per_chunk=max_demands
+                        sample_graphs,
+                        chunk_size=actor_chunk_size,
+                        max_demands_per_chunk=max_demands,
                     )
                 )
                 actor_chunks = _prepare_actor_chunks(
                     flat_samples,
                     device,
-                    chunk_size=eff_chunk_size,
+                    chunk_size=actor_chunk_size,
                     max_demands_per_chunk=max_demands,
                     spans=actor_spans,
                 )
@@ -559,6 +587,14 @@ def update_mappo_from_rollouts(
                 actor_spans = []
                 actor_chunks = []
             sample_old_lps = [float(s.old_log_prob) for s in flat_samples]
+
+        # 预计算各 Critic 分块对应的全局事件切片范围，供随机打乱 minibatch 时精确索引 targets
+        critic_chunk_slices: list[tuple[int, int]] = []
+        ev_cursor = 0
+        for chunk in critic_chunks:
+            n_sub = chunk[3]
+            critic_chunk_slices.append((ev_cursor, ev_cursor + n_sub))
+            ev_cursor += n_sub
 
         # 预先建立样本到事件/顺位流数/旧对数概率的映射，供分块梯度累积复用
         sample_event_idx = [0] * total_flows
@@ -570,10 +606,10 @@ def update_mappo_from_rollouts(
                 sample_k_flows[idx] = k_f
 
         actor_chunk_meta: list[dict] = []
-        clip_k_labels_cpu: list[int] = []
         for start, end in actor_spans:
             ev_idx_t = torch.tensor(sample_event_idx[start:end], dtype=torch.long, device=device)
             old_lp_t = torch.tensor(sample_old_lps[start:end], dtype=torch.float32, device=device)
+            n_flows_chunk = end - start
             if config.clip_mode == "joint":
                 unique_ev, local_ev_idx = torch.unique(ev_idx_t, sorted=True, return_inverse=True)
                 ev_adv_t = actor_advantages[unique_ev]
@@ -581,20 +617,22 @@ def update_mappo_from_rollouts(
                     event_sample_ranges[e_id][1] - event_sample_ranges[e_id][0]
                     for e_id in unique_ev.tolist()
                 ]
-                clip_k_labels_cpu.extend(ev_k_cpu)
                 actor_chunk_meta.append({
                     "ev_idx": ev_idx_t,
                     "old_lp": old_lp_t,
                     "local_ev_idx": local_ev_idx,
                     "n_ev": len(ev_k_cpu),
                     "ev_adv": ev_adv_t,
+                    "n_flows": n_flows_chunk,
+                    "clip_k_labels": ev_k_cpu,
                 })
             else:
-                clip_k_labels_cpu.extend(sample_k_flows[start:end])
                 actor_chunk_meta.append({
                     "ev_idx": ev_idx_t,
                     "old_lp": old_lp_t,
                     "adv": actor_advantages[ev_idx_t],
+                    "n_flows": n_flows_chunk,
+                    "clip_k_labels": sample_k_flows[start:end],
                 })
         non_empty_ev_t = torch.tensor(non_empty_ev_ids, dtype=torch.long, device=device)
 
@@ -605,63 +643,119 @@ def update_mappo_from_rollouts(
         last_diag: dict = {}
         denom_clip = total_flows if config.clip_mode == "per_flow" else non_empty_events
         for epoch_index in range(config.epochs):
-            actor_optimizer.zero_grad()
-            critic_optimizer.zero_grad()
-
-            # 1) Critic 逐分块前向并立即反传累积梯度，显存仅随单块规模增长
+            # 1) Critic 按 minibatch 随机打乱分块并分别执行梯度裁剪与参数更新
+            critic_mb_groups = _partition_chunk_indices(len(critic_chunks), config.num_minibatches)
             v_sq_terms: list[torch.Tensor] = []
-            ev_offset = 0
-            for chunk in critic_chunks:
-                n_sub = chunk[3]
-                v_chunk = _forward_critic_chunk(model, chunk)
-                v_sq = (v_chunk - targets[ev_offset : ev_offset + n_sub]).square().sum()
-                (config.value_coefficient * v_sq / num_events).backward()
-                v_sq_terms.append(v_sq.detach())
-                ev_offset += n_sub
+            critic_norms: list[float] = []
+            for mb_indices in critic_mb_groups:
+                critic_optimizer.zero_grad()
+                mb_events = sum(
+                    critic_chunk_slices[idx][1] - critic_chunk_slices[idx][0]
+                    for idx in mb_indices
+                )
+                mb_v_sq: list[torch.Tensor] = []
+                for idx in mb_indices:
+                    chunk = critic_chunks[idx]
+                    ev_s, ev_e = critic_chunk_slices[idx]
+                    v_chunk = _forward_critic_chunk(model, chunk)
+                    v_sq = (v_chunk - targets[ev_s:ev_e]).square().sum()
+                    (config.value_coefficient * v_sq / mb_events).backward()
+                    mb_v_sq.append(v_sq.detach())
+                    v_sq_terms.append(v_sq.detach())
+                mb_v_loss = float(torch.stack(mb_v_sq).sum()) / mb_events
+                if not math.isfinite(mb_v_loss):
+                    raise FloatingPointError("并行 MAPPO Critic 损失出现非有限值")
+                critic_norms.append(
+                    float(
+                        torch.nn.utils.clip_grad_norm_(
+                            critic_params, config.max_grad_norm, error_if_nonfinite=True
+                        )
+                    )
+                )
+                critic_optimizer.step()
 
-            # 2) Actor 逐分块向量化前向并立即反传累积梯度，消除循环内 CUDA 同步
+            # 2) Actor 按 minibatch 随机打乱分块并保持梯度均值尺度与全批等价，支持 per_flow 与 joint
+            actor_mb_groups = _partition_chunk_indices(len(actor_chunks), config.num_minibatches)
             actor_obj_terms: list[torch.Tensor] = []
             ent_terms: list[torch.Tensor] = []
             kl_terms: list[torch.Tensor] = []
             clip_flags_list: list[torch.Tensor] = []
+            epoch_clip_k_labels: list[int] = []
+            actor_norms: list[float] = []
             event_log_diff_acc = torch.zeros((num_events,), dtype=torch.float32, device=device)
 
-            for chunk_data, meta in zip(actor_chunks, actor_chunk_meta):
-                new_lps, ents = _forward_actor_chunk(model, chunk_data)
-                log_diff = new_lps - meta["old_lp"]
-                ratio = log_diff.exp()
-                ent_sum = ents.sum()
-                with torch.no_grad():
-                    event_log_diff_acc.index_add_(0, meta["ev_idx"], log_diff.detach())
-                    kl_terms.append(((ratio.detach() - 1.0) - log_diff.detach()).sum())
-
+            for mb_indices in actor_mb_groups:
+                actor_optimizer.zero_grad()
+                # 按 minibatch 所含流数/非空事件占比缩放全局事件分母，使梯度期望与全批完全同尺度
                 if config.clip_mode == "per_flow":
-                    adv = meta["adv"]
-                    clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
-                    actor_obj = torch.minimum(ratio * adv, clipped * adv).sum()
-                    with torch.no_grad():
-                        clip_flags_list.append((ratio.detach() - 1.0).abs() > config.clip_epsilon)
+                    mb_flows = sum(actor_chunk_meta[idx]["n_flows"] for idx in mb_indices)
+                    mb_denom = num_events * (mb_flows / total_flows)
                 else:
-                    ev_log_diff = log_diff.new_zeros((meta["n_ev"],)).index_add(
-                        0, meta["local_ev_idx"], log_diff
-                    )
-                    joint_ratio = ev_log_diff.exp()
-                    adv = meta["ev_adv"]
-                    clipped_j = joint_ratio.clamp(
-                        1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon
-                    )
-                    actor_obj = torch.minimum(joint_ratio * adv, clipped_j * adv).sum()
+                    mb_ev_cnt = sum(actor_chunk_meta[idx]["n_ev"] for idx in mb_indices)
+                    mb_denom = num_events * (mb_ev_cnt / non_empty_events)
+                mb_actor_obj: list[torch.Tensor] = []
+                mb_ent: list[torch.Tensor] = []
+
+                for idx in mb_indices:
+                    chunk_data = actor_chunks[idx]
+                    meta = actor_chunk_meta[idx]
+                    epoch_clip_k_labels.extend(meta["clip_k_labels"])
+                    new_lps, ents = _forward_actor_chunk(model, chunk_data)
+                    log_diff = new_lps - meta["old_lp"]
+                    ratio = log_diff.exp()
+                    ent_sum = ents.sum()
                     with torch.no_grad():
-                        clip_flags_list.append(
-                            (joint_ratio.detach() - 1.0).abs() > config.clip_epsilon
+                        event_log_diff_acc.index_add_(0, meta["ev_idx"], log_diff.detach())
+                        kl_terms.append(((ratio.detach() - 1.0) - log_diff.detach()).sum())
+
+                    if config.clip_mode == "per_flow":
+                        adv = meta["adv"]
+                        clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
+                        actor_obj = torch.minimum(ratio * adv, clipped * adv).sum()
+                        with torch.no_grad():
+                            clip_flags_list.append(
+                                (ratio.detach() - 1.0).abs() > config.clip_epsilon
+                            )
+                    else:
+                        ev_log_diff = log_diff.new_zeros((meta["n_ev"],)).index_add(
+                            0, meta["local_ev_idx"], log_diff
                         )
+                        joint_ratio = ev_log_diff.exp()
+                        adv = meta["ev_adv"]
+                        clipped_j = joint_ratio.clamp(
+                            1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon
+                        )
+                        actor_obj = torch.minimum(joint_ratio * adv, clipped_j * adv).sum()
+                        with torch.no_grad():
+                            clip_flags_list.append(
+                                (joint_ratio.detach() - 1.0).abs() > config.clip_epsilon
+                            )
 
-                ((-actor_obj - config.entropy_coefficient * ent_sum) / num_events).backward()
-                actor_obj_terms.append(actor_obj.detach())
-                ent_terms.append(ent_sum.detach())
+                    ((-actor_obj - config.entropy_coefficient * ent_sum) / mb_denom).backward()
+                    detached_obj = actor_obj.detach()
+                    detached_ent = ent_sum.detach()
+                    mb_actor_obj.append(detached_obj)
+                    mb_ent.append(detached_ent)
+                    actor_obj_terms.append(detached_obj)
+                    ent_terms.append(detached_ent)
 
-            # 每个 epoch 仅在末尾统一同步标量与裁剪统计，避免打断 GPU 流水线
-            value_loss_val = float(torch.stack(v_sq_terms).sum()) / num_events
+                mb_actor_loss = -float(torch.stack(mb_actor_obj).sum()) / mb_denom
+                mb_ent_loss = float(torch.stack(mb_ent).sum()) / mb_denom
+                if not math.isfinite(mb_actor_loss) or not math.isfinite(mb_ent_loss):
+                    raise FloatingPointError("并行 MAPPO Actor 损失出现非有限值")
+                actor_norms.append(
+                    float(
+                        torch.nn.utils.clip_grad_norm_(
+                            actor_params, config.max_grad_norm, error_if_nonfinite=True
+                        )
+                    )
+                )
+                actor_optimizer.step()
+
+            # 每个 epoch 在末尾汇总全局等价损失、平均梯度范数与裁剪诊断指标
+            value_loss_val = (
+                float(torch.stack(v_sq_terms).sum()) / num_events if v_sq_terms else 0.0
+            )
             actor_loss_val = (
                 -float(torch.stack(actor_obj_terms).sum()) / num_events
                 if actor_obj_terms
@@ -678,14 +772,8 @@ def update_mappo_from_rollouts(
             if not math.isfinite(loss_val):
                 raise FloatingPointError("并行 MAPPO 损失出现非有限值")
 
-            actor_norm = torch.nn.utils.clip_grad_norm_(
-                actor_params, config.max_grad_norm, error_if_nonfinite=True
-            )
-            critic_norm = torch.nn.utils.clip_grad_norm_(
-                critic_params, config.max_grad_norm, error_if_nonfinite=True
-            )
-            actor_optimizer.step()
-            critic_optimizer.step()
+            actor_norm = mean(actor_norms) if actor_norms else 0.0
+            critic_norm = mean(critic_norms) if critic_norms else 0.0
 
             approx_kl_sum = float(torch.stack(kl_terms).sum()) if kl_terms else 0.0
             joint_abs_log_ratio_sum = (
@@ -697,7 +785,7 @@ def update_mappo_from_rollouts(
             clipped_flows = 0
             if clip_flags_list:
                 flags_cpu = torch.cat(clip_flags_list, dim=0).cpu().tolist()
-                for is_c, k_val in zip(flags_cpu, clip_k_labels_cpu):
+                for is_c, k_val in zip(flags_cpu, epoch_clip_k_labels):
                     inc = 1 if is_c else 0
                     clipped_flows += inc
                     slot = clipped_by_k[str(k_val)]
@@ -724,6 +812,7 @@ def update_mappo_from_rollouts(
                 "joint_log_ratio_abs_mean": (
                     joint_abs_log_ratio_sum / non_empty_events if non_empty_events > 0 else 0.0
                 ),
+                "num_minibatches": int(config.num_minibatches),
             }
             if epoch_callback:
                 epoch_callback(epoch_index + 1)
