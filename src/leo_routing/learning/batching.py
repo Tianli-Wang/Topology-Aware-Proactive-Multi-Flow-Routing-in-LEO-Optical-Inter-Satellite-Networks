@@ -14,7 +14,11 @@ from dataclasses import dataclass
 import torch
 
 from .graph import HeteroGraphInput
-from .hetero_model import HeteroFlowActorCritic, _scatter_mean
+from .hetero_model import (
+    HeteroFlowActorCritic,
+    _distinct_port_competitor_counts,
+    _scatter_mean,
+)
 
 _BATCHED_ARCHES: tuple[str, ...] = ("r3_hetero", "r2_attention")
 
@@ -125,6 +129,9 @@ def _to_device_graph(graph: HeteroGraphInput, device: torch.device) -> HeteroGra
     """将合并后的异构图全部张量一次性迁移到目标计算设备，避免每个 PPO epoch 重复跨 PCIe 拷贝。"""
     if graph.flow_features.device == device:
         return graph
+    port_counts = getattr(graph, "port_competitor_counts", None)
+    ft_inv_idx = getattr(graph, "ft_inv_idx", None)
+    num_ft_groups = getattr(graph, "num_ft_groups", None)
     return HeteroGraphInput(
         flow_features=graph.flow_features.to(device),
         path_features=graph.path_features.to(device),
@@ -144,7 +151,351 @@ def _to_device_graph(graph: HeteroGraphInput, device: torch.device) -> HeteroGra
         edge_terminal_idx=graph.edge_terminal_idx.to(device),
         flow_counts=graph.flow_counts,
         has_cancel=graph.has_cancel,
+        port_competitor_counts=(
+            port_counts.to(device) if port_counts is not None else None
+        ),
+        ft_inv_idx=ft_inv_idx.to(device) if ft_inv_idx is not None else None,
+        num_ft_groups=num_ft_groups,
     )
+
+
+def precompute_r3_port_cache(graph: HeteroGraphInput) -> HeteroGraphInput:
+    """预计算 R3 异向端口通路的静态稀疏分组与竞争流计数缓存，供多轮 PPO epoch 直接复用。"""
+    has_n_port = getattr(graph, "port_competitor_counts", None) is not None
+    has_ft = (
+        getattr(graph, "ft_inv_idx", None) is not None
+        and getattr(graph, "num_ft_groups", None) is not None
+    )
+    if has_n_port and has_ft:
+        return graph
+
+    d_flow = graph.demand_flow_idx
+    d_edge = graph.demand_edge_idx
+    edge_terms = graph.edge_terminal_idx
+    num_flows = int(graph.flow_features.shape[0])
+    num_demands = int(d_flow.shape[0])
+    num_terms = int(graph.terminal_features.shape[0])
+    dev = graph.flow_features.device
+
+    if num_demands == 0:
+        return HeteroGraphInput(
+            flow_features=graph.flow_features,
+            path_features=graph.path_features,
+            edge_features=graph.edge_features,
+            terminal_features=graph.terminal_features,
+            global_features=graph.global_features,
+            flow_ids=graph.flow_ids,
+            actions=graph.actions,
+            path_owner_flow=graph.path_owner_flow,
+            path_action_slot=graph.path_action_slot,
+            pe_path_idx=graph.pe_path_idx,
+            pe_edge_idx=graph.pe_edge_idx,
+            pe_demand_idx=graph.pe_demand_idx,
+            pe_features=graph.pe_features,
+            demand_flow_idx=graph.demand_flow_idx,
+            demand_edge_idx=graph.demand_edge_idx,
+            edge_terminal_idx=graph.edge_terminal_idx,
+            flow_counts=graph.flow_counts,
+            has_cancel=graph.has_cancel,
+            port_competitor_counts=(
+                graph.port_competitor_counts
+                if has_n_port
+                else graph.flow_features.new_zeros((0, 1))
+            ),
+            ft_inv_idx=graph.ft_inv_idx if has_ft else d_flow.to(dev).new_zeros((0, 2)),
+            num_ft_groups=graph.num_ft_groups if has_ft else 0,
+        )
+
+    if num_terms == 0:
+        return graph
+
+    d_flow = d_flow.to(dev)
+    d_edge = d_edge.to(dev)
+    edge_terms = edge_terms.to(dev)
+
+    ft_inv_pair = getattr(graph, "ft_inv_idx", None)
+    num_ft_groups = getattr(graph, "num_ft_groups", None)
+    if ft_inv_pair is None or num_ft_groups is None:
+        t0 = edge_terms[d_edge, 0]
+        t1 = edge_terms[d_edge, 1]
+        t_both = torch.cat([t0, t1], dim=0)
+        f_both = torch.cat([d_flow, d_flow], dim=0)
+        ft_idx = f_both * num_terms + t_both
+        uniq_ft, inv_ft = torch.unique(ft_idx, return_inverse=True)
+        # 按 (N_demand, 2) 对齐存储两端逆索引，便于跨块超图合并时直接偏移拼接
+        ft_inv_pair = torch.stack([inv_ft[:num_demands], inv_ft[num_demands:]], dim=1)
+        num_ft_groups = int(uniq_ft.shape[0])
+
+    n_port = getattr(graph, "port_competitor_counts", None)
+    if n_port is None:
+        n_port = _distinct_port_competitor_counts(
+            d_flow,
+            d_edge,
+            edge_terms,
+            num_flows,
+            num_terms,
+            dtype=graph.flow_features.dtype,
+        )
+
+    return HeteroGraphInput(
+        flow_features=graph.flow_features,
+        path_features=graph.path_features,
+        edge_features=graph.edge_features,
+        terminal_features=graph.terminal_features,
+        global_features=graph.global_features,
+        flow_ids=graph.flow_ids,
+        actions=graph.actions,
+        path_owner_flow=graph.path_owner_flow,
+        path_action_slot=graph.path_action_slot,
+        pe_path_idx=graph.pe_path_idx,
+        pe_edge_idx=graph.pe_edge_idx,
+        pe_demand_idx=graph.pe_demand_idx,
+        pe_features=graph.pe_features,
+        demand_flow_idx=graph.demand_flow_idx,
+        demand_edge_idx=graph.demand_edge_idx,
+        edge_terminal_idx=graph.edge_terminal_idx,
+        flow_counts=graph.flow_counts,
+        has_cancel=graph.has_cancel,
+        port_competitor_counts=n_port,
+        ft_inv_idx=ft_inv_pair,
+        num_ft_groups=num_ft_groups,
+    )
+
+
+def _attach_r3_port_cache_to_critic_chunks(
+    chunks: list[tuple[HeteroGraphInput, torch.Tensor, torch.Tensor, int]],
+) -> list[tuple[HeteroGraphInput, torch.Tensor, torch.Tensor, int]]:
+    """为已上卡的 Critic 分块一次性附加 R3 静态端口缓存。"""
+    return [
+        (precompute_r3_port_cache(bg), fgid, egid, n_sub)
+        for bg, fgid, egid, n_sub in chunks
+    ]
+
+
+def _attach_r3_port_cache_to_actor_chunks(chunks: list[tuple]) -> list[tuple]:
+    """为已上卡的 Actor 分块一次性附加 R3 静态端口缓存。"""
+    return [(precompute_r3_port_cache(chunk[0]), *chunk[1:]) for chunk in chunks]
+
+
+def _merge_batched_graphs(
+    graphs: list[HeteroGraphInput],
+) -> tuple[HeteroGraphInput, list[int], list[int]]:
+    """将多个已合批的超图进一步拼接为更大超图，保留 2D global_features 并无损继承端口缓存。"""
+    if len(graphs) == 1:
+        return graphs[0], [0], [0]
+
+    f_off = p_off = e_off = t_off = d_off = 0
+    ffs, pfs, efs, tfs, gfs = [], [], [], [], []
+    pof, pep, pee, ped, pef = [], [], [], [], []
+    df, de, et, hc = [], [], [], []
+    f_offs: list[int] = []
+    p_offs: list[int] = []
+
+    all_port = all(getattr(g, "port_competitor_counts", None) is not None for g in graphs)
+    all_ft = all(
+        getattr(g, "ft_inv_idx", None) is not None
+        and getattr(g, "num_ft_groups", None) is not None
+        for g in graphs
+    )
+    port_parts: list[torch.Tensor] = []
+    ft_parts: list[torch.Tensor] = []
+    ft_off = 0
+
+    for g in graphs:
+        nf = int(g.flow_features.shape[0])
+        np_ = int(g.path_features.shape[0])
+        ne = int(g.edge_features.shape[0])
+        nt = int(g.terminal_features.shape[0])
+        nd = int(g.demand_flow_idx.shape[0])
+
+        ffs.append(g.flow_features)
+        pfs.append(g.path_features)
+        efs.append(g.edge_features)
+        tfs.append(g.terminal_features)
+        gfs.append(
+            g.global_features.unsqueeze(0) if g.global_features.ndim == 1 else g.global_features
+        )
+        pof.append(g.path_owner_flow + f_off)
+        pep.append(g.pe_path_idx + p_off)
+        pee.append(g.pe_edge_idx + e_off)
+        ped.append(g.pe_demand_idx + d_off)
+        pef.append(g.pe_features)
+        df.append(g.demand_flow_idx + f_off)
+        de.append(g.demand_edge_idx + e_off)
+        et.append(g.edge_terminal_idx + t_off)
+        hc.extend(g.has_cancel)
+
+        if all_port:
+            port_parts.append(g.port_competitor_counts)
+        if all_ft:
+            ft_pair = g.ft_inv_idx
+            ft_parts.append(ft_pair + ft_off if ft_pair.shape[0] > 0 else ft_pair)
+            ft_off += int(g.num_ft_groups)
+
+        f_offs.append(f_off)
+        p_offs.append(p_off)
+        f_off += nf
+        p_off += np_
+        e_off += ne
+        t_off += nt
+        d_off += nd
+
+    merged = HeteroGraphInput(
+        flow_features=torch.cat(ffs, dim=0),
+        path_features=torch.cat(pfs, dim=0),
+        edge_features=torch.cat(efs, dim=0),
+        terminal_features=torch.cat(tfs, dim=0),
+        global_features=torch.cat(gfs, dim=0),
+        flow_ids=(),
+        actions=(),
+        path_owner_flow=torch.cat(pof, dim=0),
+        path_action_slot=torch.empty(0, dtype=torch.long, device=ffs[0].device),
+        pe_path_idx=torch.cat(pep, dim=0),
+        pe_edge_idx=torch.cat(pee, dim=0),
+        pe_demand_idx=torch.cat(ped, dim=0),
+        pe_features=torch.cat(pef, dim=0),
+        demand_flow_idx=torch.cat(df, dim=0),
+        demand_edge_idx=torch.cat(de, dim=0),
+        edge_terminal_idx=torch.cat(et, dim=0),
+        flow_counts=(0, 0, 0),
+        has_cancel=tuple(hc),
+        port_competitor_counts=torch.cat(port_parts, dim=0) if all_port else None,
+        ft_inv_idx=torch.cat(ft_parts, dim=0) if all_ft else None,
+        num_ft_groups=ft_off if all_ft else None,
+    )
+    return merged, f_offs, p_offs
+
+
+def _pack_chunk_indices_ffd(
+    indices: list[int],
+    graph_counts: list[int],
+    demand_counts: list[int],
+    max_graphs: int,
+    max_demands: int | None,
+) -> list[list[int]]:
+    """在同一 minibatch 内用 FFD 装箱将零碎小块与半满尾块合并至给定上限。"""
+    if len(indices) <= 1:
+        return [list(indices)] if indices else []
+    sorted_idxs = sorted(
+        indices,
+        key=lambda i: (demand_counts[i], graph_counts[i]),
+        reverse=True,
+    )
+    bins: list[list[int]] = []
+    bin_g: list[int] = []
+    bin_d: list[int] = []
+    for idx in sorted_idxs:
+        gc = graph_counts[idx]
+        dc = demand_counts[idx]
+        placed = False
+        for b_i in range(len(bins)):
+            if bin_g[b_i] + gc <= max_graphs and (
+                max_demands is None or bin_d[b_i] + dc <= max_demands
+            ):
+                bins[b_i].append(idx)
+                bin_g[b_i] += gc
+                bin_d[b_i] += dc
+                placed = True
+                break
+        if not placed:
+            bins.append([idx])
+            bin_g.append(gc)
+            bin_d.append(dc)
+    return bins
+
+
+def _merge_critic_chunks(
+    chunks: list[tuple[HeteroGraphInput, torch.Tensor, torch.Tensor, int]],
+    target_slices: list[torch.Tensor],
+) -> tuple[tuple[HeteroGraphInput, torch.Tensor, torch.Tensor, int], torch.Tensor]:
+    """将多个同批 Critic 分块及其 targets 切片合并为单一超图分块。"""
+    if len(chunks) == 1:
+        return chunks[0], target_slices[0]
+    merged_bg, _, _ = _merge_batched_graphs([c[0] for c in chunks])
+    fgid_parts: list[torch.Tensor] = []
+    egid_parts: list[torch.Tensor] = []
+    g_off = 0
+    for _, fgid, egid, n_sub in chunks:
+        fgid_parts.append(fgid + g_off)
+        egid_parts.append(egid + g_off)
+        g_off += int(n_sub)
+    return (
+        merged_bg,
+        torch.cat(fgid_parts, dim=0),
+        torch.cat(egid_parts, dim=0),
+        g_off,
+    ), torch.cat(target_slices, dim=0)
+
+
+def _merge_actor_chunks(
+    chunks: list[tuple],
+    metas: list[dict],
+    clip_mode: str,
+) -> tuple[tuple, dict]:
+    """将多个同批 Actor 分块及其元信息合并为单一超图分块（兼容动态最大动作数右对齐）。"""
+    if len(chunks) == 1:
+        return chunks[0], metas[0]
+
+    merged_bg, f_offs, p_offs = _merge_batched_graphs([c[0] for c in chunks])
+    merged_max_actions = max(int(c[2]) for c in chunks)
+    gf_parts: list[torch.Tensor] = []
+    hc_parts: list[torch.Tensor] = []
+    mask_parts: list[torch.Tensor] = []
+    act_parts: list[torch.Tensor] = []
+    dst_s_parts: list[torch.Tensor] = []
+    dst_slot_parts: list[torch.Tensor] = []
+    src_idx_parts: list[torch.Tensor] = []
+    s_off = 0
+
+    for i, c in enumerate(chunks):
+        _, n_sub, m_act, gf_idx, hc_t, masks_pad, acts_t, dst_s, dst_slot, src_idx = c
+        gf_parts.append(gf_idx + f_offs[i])
+        hc_parts.append(hc_t)
+        if int(m_act) < merged_max_actions:
+            masks_pad = torch.nn.functional.pad(
+                masks_pad, (0, merged_max_actions - int(m_act)), value=False
+            )
+        mask_parts.append(masks_pad)
+        act_parts.append(acts_t)
+        if src_idx.numel() > 0:
+            dst_s_parts.append(dst_s + s_off)
+            dst_slot_parts.append(dst_slot)
+            src_idx_parts.append(src_idx + p_offs[i])
+        s_off += int(n_sub)
+
+    empty_long = chunks[0][7].new_zeros((0,))
+    merged_chunk = (
+        merged_bg,
+        s_off,
+        merged_max_actions,
+        torch.cat(gf_parts, dim=0),
+        torch.cat(hc_parts, dim=0),
+        torch.cat(mask_parts, dim=0),
+        torch.cat(act_parts, dim=0),
+        torch.cat(dst_s_parts, dim=0) if dst_s_parts else empty_long,
+        torch.cat(dst_slot_parts, dim=0) if dst_slot_parts else empty_long,
+        torch.cat(src_idx_parts, dim=0) if src_idx_parts else empty_long,
+    )
+
+    merged_meta: dict = {
+        "ev_idx": torch.cat([m["ev_idx"] for m in metas], dim=0),
+        "old_lp": torch.cat([m["old_lp"] for m in metas], dim=0),
+        "n_flows": sum(int(m["n_flows"]) for m in metas),
+        "clip_k_labels": [k for m in metas for k in m["clip_k_labels"]],
+    }
+    if clip_mode == "joint":
+        # joint 模式下每个原分块均按完整事件边界切分，各分块所含事件编号严格互不相交
+        local_ev_parts: list[torch.Tensor] = []
+        ev_off = 0
+        for m in metas:
+            local_ev_parts.append(m["local_ev_idx"] + ev_off)
+            ev_off += int(m["n_ev"])
+        merged_meta["local_ev_idx"] = torch.cat(local_ev_parts, dim=0)
+        merged_meta["n_ev"] = ev_off
+        merged_meta["ev_adv"] = torch.cat([m["ev_adv"] for m in metas], dim=0)
+    else:
+        merged_meta["adv"] = torch.cat([m["adv"] for m in metas], dim=0)
+    return merged_chunk, merged_meta
 
 
 def _prepare_critic_chunks_cpu(
@@ -366,15 +717,27 @@ class PackedRollout:
 
 def resolve_chunk_limits(arch: str, device: torch.device) -> tuple[int, int]:
     """按模型架构与目标设备显存自适应选择 (chunk_size, max_demands_per_chunk)。"""
-    # r2_attention 包含 O(U^2) 稠密掩码，保持小块以防大张量显存溢出
-    if arch == "r2_attention":
-        return 32, 1536
+    total_gib = 0.0
     if device.type == "cuda" and torch.cuda.is_available():
         idx = device.index if device.index is not None else torch.cuda.current_device()
         total_gib = torch.cuda.get_device_properties(idx).total_memory / (1024.0**3)
-        # 24 GiB 以上大显存显卡（如 A100 80 GB）使用大块，显著减少零碎 kernel 调度开销
+
+    # r2_attention 包含 O(U^2) 稠密掩码，小显存保持小块防 OOM；大显存实测放宽可提速 2-3x 且显存仍 < 1 GiB
+    if arch == "r2_attention":
+        if total_gib >= 64.0:
+            return 64, 4096
+        if total_gib >= 38.0:
+            return 48, 3072
+        return 32, 1536
+
+    if total_gib > 0.0:
+        # 按显存容量分级放大分块上限，80 GB A100 等大卡显著降低 kernel 调度与尾块碎片开销
+        if total_gib >= 64.0:
+            return 2048, 262144
+        if total_gib >= 38.0:
+            return 1024, 131072
         if total_gib >= 24.0:
-            return 256, 32768
+            return 512, 65536
         return 64, 8192
     return 32, 4096
 
@@ -493,11 +856,11 @@ def _forward_actor_chunk_masked_logits(
     else:
         path_scores_all = h_flow.new_zeros((0,))
 
-    # 向量化组装 (n_sub, max_actions) logits，彻底消除分块内逐样本 Python 循环
+    # 向量化组装 (n_sub, max_actions) logits，彻底消除分块内逐样本 Python 循环与 GPU->CPU 隐式同步
     logits = keep_all.new_full((n_sub, max_actions), -torch.inf)
     logits[:, 0] = keep_all[gf_indices]
-    if has_cancel_t.any():
-        logits[has_cancel_t, 1] = cancel_all[gf_indices[has_cancel_t]]
+    if max_actions > 1:
+        logits[:, 1] = torch.where(has_cancel_t, cancel_all[gf_indices], logits[:, 1])
     if path_src_idx.numel() > 0:
         logits[path_dst_sample, path_dst_slot] = path_scores_all[path_src_idx]
 

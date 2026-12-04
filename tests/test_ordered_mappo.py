@@ -518,3 +518,168 @@ def test_parallel_collect_profile_and_r3_chunk_limits():
             assert timing["weight_receive_s"] >= 0
             assert timing["worker_unattributed_s"] >= 0
         assert any(packed.actor_chunks_cpu for packed in actual)
+
+
+def test_resolve_chunk_limits_by_vram(monkeypatch):
+    """验证 CPU 与各档显存 CUDA 设备下 r3_hetero 和 r2_attention 的分块上限选择逻辑。"""
+    from types import SimpleNamespace
+    from leo_routing.learning.batching import resolve_chunk_limits
+
+    assert resolve_chunk_limits("r3_hetero", torch.device("cpu")) == (32, 4096)
+    assert resolve_chunk_limits("r2_attention", torch.device("cpu")) == (32, 1536)
+
+    fake_gib = 12.0
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: SimpleNamespace(total_memory=int(fake_gib * (1024**3))),
+    )
+
+    expected_r3 = {
+        12.0: (64, 8192),
+        24.0: (512, 65536),
+        40.0: (1024, 131072),
+        80.0: (2048, 262144),
+    }
+    expected_r2 = {
+        12.0: (32, 1536),
+        24.0: (32, 1536),
+        40.0: (48, 3072),
+        80.0: (64, 4096),
+    }
+    cuda_dev = torch.device("cuda", 0)
+    for gib in (12.0, 24.0, 40.0, 80.0):
+        fake_gib = gib
+        assert resolve_chunk_limits("r3_hetero", cuda_dev) == expected_r3[gib]
+        assert resolve_chunk_limits("r2_attention", cuda_dev) == expected_r2[gib]
+
+
+@pytest.mark.parametrize("clip_mode", ["per_flow", "joint"])
+def test_r3_port_cache_and_coalesce_equivalence(clip_mode):
+    """验证静态端口缓存、跨块超图合并、零同步 CANCEL 掩码与历史无缓存对象兼容性。"""
+    from copy import deepcopy
+    from leo_routing.learning.batching import (
+        _forward_actor_chunk_masked_logits,
+        _merge_batched_graphs,
+        _prepare_actor_chunks,
+        _prepare_critic_chunks,
+        _to_device_graph,
+        pack_rollout_for_ipc,
+        precompute_r3_port_cache,
+    )
+    from leo_routing.learning.parallel import update_mappo_from_rollouts
+    from leo_routing.learning.trainer import collect_rollout, split_actor_critic_params
+
+    # 构造含多流并发、不同候选路径数及在建目标（混合 has_cancel=True/False）的两条独立环境
+    e0 = Edge(0, 0, 1, 0)
+    e1 = Edge(0, 1, 1, 1)
+    e2 = Edge(0, 2, 1, 2)
+    env0 = make_round_env({e0: 6, e1: 7, e2: 8}, flows=[task(0), task(1)], heartbeat=1)
+    # 先为流 0 发起一次 ROUTE 使之进入 PAT 在建态（has_cancel=True），流 1 保持 KEEP（has_cancel=False）
+    env0.step({0: Action.route((e0,)), 1: Action.keep()}, order=(0, 1))
+    env1 = make_round_env({e0: 6, e1: 7, e2: 8}, flows=[task(1), task(2)], heartbeat=2)
+
+    torch.manual_seed(29)
+    m_base = HeteroFlowActorCritic(hidden_dim=16, arch="r3_hetero")
+    m_opt = deepcopy(m_base)
+
+    cfg = TrainConfig(
+        rollout_steps=4,
+        updates=1,
+        epochs=2,
+        hidden_dim=16,
+        order_mode="random",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        clip_mode=clip_mode,
+        num_minibatches=2,
+        device="cpu",
+    )
+    r0 = collect_rollout(env0, m_base, 4, cfg, random.Random(3))
+    r1 = collect_rollout(env1, m_base, 4, cfg, random.Random(5))
+
+    # 1) 验证单图与跨块合并后的静态端口缓存与动态计算前向严格等价，且 ft_inv_idx 为 (N_demand, 2)
+    critic_chunks_raw = _prepare_critic_chunks(r0.graphs[:2] + r1.graphs[:2], torch.device("cpu"), chunk_size=2)
+    assert len(critic_chunks_raw) == 2
+    cached_graphs = [precompute_r3_port_cache(c[0]) for c in critic_chunks_raw]
+    for raw_c, cg in zip(critic_chunks_raw, cached_graphs):
+        nd = int(raw_c[0].demand_flow_idx.shape[0])
+        assert cg.ft_inv_idx is not None and cg.ft_inv_idx.shape == (nd, 2)
+        assert cg.port_competitor_counts is not None and cg.port_competitor_counts.shape == (nd, 1)
+        hf_raw, hp_raw, he_raw = m_base.actor_encoder.encode(raw_c[0])
+        hf_c, hp_c, he_c = m_base.actor_encoder.encode(cg)
+        torch.testing.assert_close(hf_raw, hf_c, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(hp_raw, hp_c, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(he_raw, he_c, atol=1e-6, rtol=1e-6)
+
+    merged_cached, _, _ = _merge_batched_graphs(cached_graphs)
+    merged_uncached, _, _ = _merge_batched_graphs([c[0] for c in critic_chunks_raw])
+    assert merged_cached.ft_inv_idx is not None
+    assert merged_cached.ft_inv_idx.shape == (int(merged_cached.demand_flow_idx.shape[0]), 2)
+    # 与无缓存（触发动态 torch.unique 与 _distinct_port_competitor_counts）前向逐位/高精度一致
+    hf_m_ref, hp_m_ref, he_m_ref = m_base.actor_encoder.encode(merged_uncached)
+    hf_m_opt, hp_m_opt, he_m_opt = m_base.actor_encoder.encode(merged_cached)
+    torch.testing.assert_close(hf_m_ref, hf_m_opt, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(hp_m_ref, hp_m_opt, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(he_m_ref, he_m_opt, atol=1e-6, rtol=1e-6)
+
+    # 2) 验证无同步 torch.where 组装的 Actor 掩码 logits（归一化后即对数概率）与逐流 masked_distribution 严格一致
+    samples_mix = r0.flow_samples[0] + r1.flow_samples[0]
+    assert any(s.graph.has_cancel[s.flow_index] for s in samples_mix)
+    assert any(not s.graph.has_cancel[s.flow_index] for s in samples_mix)
+    a_chunks = _prepare_actor_chunks(samples_mix, torch.device("cpu"), chunk_size=len(samples_mix))
+    masked_logits, _, _ = _forward_actor_chunk_masked_logits(m_base, a_chunks[0])
+    log_probs_chunk = masked_logits - masked_logits.logsumexp(dim=-1, keepdim=True)
+    for idx_s, s in enumerate(samples_mix):
+        dist = m_base.masked_distribution(s.graph, s.flow_index, s.mask)
+        torch.testing.assert_close(
+            log_probs_chunk[idx_s, : len(s.mask)], dist.logits, atol=1e-6, rtol=1e-6
+        )
+
+    # 3) 验证缺失新字段属性的旧 HeteroGraphInput 对象可被安全前向、迁移与合并
+    legacy_g = deepcopy(critic_chunks_raw[0][0])
+    for attr in ("port_competitor_counts", "ft_inv_idx", "num_ft_groups"):
+        delattr(legacy_g, attr)
+    _ = _to_device_graph(legacy_g, torch.device("cpu"))
+    _ = precompute_r3_port_cache(legacy_g)
+    _ = _merge_batched_graphs([legacy_g, critic_chunks_raw[1][0]])
+    hf_leg, _, _ = m_base.actor_encoder.encode(legacy_g)
+    torch.testing.assert_close(hf_leg, m_base.actor_encoder.encode(critic_chunks_raw[0][0])[0])
+
+    # 4) 验证跨 worker FFD 二次合并 + 静态端口缓存下完整 PPO 更新与基线严格数值等价
+    packed_base = [
+        pack_rollout_for_ipc(r, arch=cfg.arch, clip_mode=cfg.clip_mode, chunk_size=1)
+        for r in (r0, r1)
+    ]
+    packed_opt = deepcopy(packed_base)
+
+    ap_b, cp_b = split_actor_critic_params(m_base)
+    ao_b = torch.optim.Adam(ap_b, lr=cfg.learning_rate)
+    co_b = torch.optim.Adam(cp_b, lr=cfg.learning_rate)
+    torch.manual_seed(123)
+    diag_b = update_mappo_from_rollouts(
+        m_base, ao_b, co_b, ap_b, cp_b, packed_base, cfg,
+        chunk_size=2, coalesce_minibatches=False, cache_r3_port=False,
+    )
+
+    ap_o, cp_o = split_actor_critic_params(m_opt)
+    ao_o = torch.optim.Adam(ap_o, lr=cfg.learning_rate)
+    co_o = torch.optim.Adam(cp_o, lr=cfg.learning_rate)
+    torch.manual_seed(123)
+    diag_o = update_mappo_from_rollouts(
+        m_opt, ao_o, co_o, ap_o, cp_o, packed_opt, cfg,
+        chunk_size=2, coalesce_minibatches=True, cache_r3_port=True,
+    )
+
+    for (n1, p1), (n2, p2) in zip(m_base.named_parameters(), m_opt.named_parameters()):
+        assert n1 == n2
+        torch.testing.assert_close(p1, p2, atol=1e-5, rtol=1e-5)
+    for key in (
+        "loss", "actor_loss", "value_loss", "entropy",
+        "actor_gradient_norm", "critic_gradient_norm",
+        "clip_fraction", "approx_kl", "joint_log_ratio_abs_mean",
+    ):
+        assert diag_o[key] == pytest.approx(diag_b[key], abs=1e-5, rel=1e-5), key
+    assert diag_o["clip_fraction_by_k"] == diag_b["clip_fraction_by_k"]

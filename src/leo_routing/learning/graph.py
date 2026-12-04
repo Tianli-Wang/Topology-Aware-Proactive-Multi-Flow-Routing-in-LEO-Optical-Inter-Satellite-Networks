@@ -228,6 +228,12 @@ class HeteroGraphInput:
     """拥塞规模三元组 `(在网总流数, 初次等待流数, 中断等待流数)`。"""
     has_cancel: tuple[bool, ...]
     """各流当前是否具备 `CANCEL` 动作槽位的布尔标志元组，长度 `N_flow`。"""
+    port_competitor_counts: torch.Tensor | None = None
+    """可选静态缓存：每个 `(flow, edge)` 需求的独立异向端口竞争流数 `n^port`，形状 `(N_demand, 1)`。"""
+    ft_inv_idx: torch.Tensor | None = None
+    """可选静态缓存：按需求两端 `(t0, t1)` 存储的 `(flow, terminal)` 稀疏组逆索引，形状 `(N_demand, 2)`。"""
+    num_ft_groups: int | None = None
+    """可选静态缓存：唯一 `(flow, terminal)` 稀疏分组总数，与 `ft_inv_idx` 配对使用。"""
 
 
 def compute_endpoint_avail_ratios(snapshot: Snapshot) -> dict[int, float]:
