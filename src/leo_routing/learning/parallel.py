@@ -39,13 +39,18 @@ from leo_routing.core.progress import make_progress
 from .batching import (
     _BATCHED_ARCHES,
     PackedRollout,
+    _attach_r3_port_cache_to_actor_chunks,
+    _attach_r3_port_cache_to_critic_chunks,
     _batched_actor_logprobs_and_entropy,
     _batched_critic_values,
     _forward_actor_chunk,
     _forward_actor_chunk_masked_logits,
     _forward_critic_chunk,
+    _merge_actor_chunks,
+    _merge_critic_chunks,
     _move_actor_chunks,
     _move_critic_chunks,
+    _pack_chunk_indices_ffd,
     _prepare_actor_chunks,
     _prepare_critic_chunks,
     _split_event_sample_spans,
@@ -378,6 +383,8 @@ def _bc_warmup_actor_from_btrdr(
             max_demands_per_chunk=max_demands,
             spans=spans,
         )
+        if model.arch == "r3_hetero" and not getattr(model, "ablate_port", False):
+            actor_chunks = _attach_r3_port_cache_to_actor_chunks(actor_chunks)
         chunk_meta: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         for s_start, s_end in spans:
             w_t = torch.tensor(sample_weights[s_start:s_end], dtype=torch.float32, device=device)
@@ -814,6 +821,8 @@ def update_mappo_from_rollouts(
     epoch_callback=None,
     update_actor: bool = True,
     actor_cuda_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] | None = None,
+    coalesce_minibatches: bool = True,
+    cache_r3_port: bool = True,
 ) -> dict:
     """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
     device = next(model.parameters()).device
@@ -1025,6 +1034,17 @@ def update_mappo_from_rollouts(
                 })
         non_empty_ev_t = torch.tensor(non_empty_ev_ids, dtype=torch.long, device=device)
 
+        if cache_r3_port and model.arch == "r3_hetero" and not getattr(model, "ablate_port", False):
+            # 在进入多 epoch 循环前一次性在目标设备上预计算静态端口分组与竞争计数，避免重复排序与 GPU->CPU 同步
+            critic_chunks = _attach_r3_port_cache_to_critic_chunks(critic_chunks)
+            if update_actor and actor_chunks:
+                actor_chunks = _attach_r3_port_cache_to_actor_chunks(actor_chunks)
+
+        critic_chunk_graphs = [int(c[3]) for c in critic_chunks]
+        critic_chunk_demands = [int(c[0].demand_flow_idx.shape[0]) for c in critic_chunks]
+        actor_chunk_graphs = [int(c[1]) for c in actor_chunks]
+        actor_chunk_demands = [int(c[0].demand_flow_idx.shape[0]) for c in actor_chunks]
+
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
 
@@ -1043,11 +1063,35 @@ def update_mappo_from_rollouts(
                     for idx in mb_indices
                 )
                 mb_v_sq: list[torch.Tensor] = []
-                for idx in mb_indices:
-                    chunk = critic_chunks[idx]
-                    ev_s, ev_e = critic_chunk_slices[idx]
+                if coalesce_minibatches and model.arch == "r3_hetero" and len(mb_indices) > 1:
+                    critic_bins = _pack_chunk_indices_ffd(
+                        mb_indices,
+                        critic_chunk_graphs,
+                        critic_chunk_demands,
+                        eff_chunk_size,
+                        max_demands,
+                    )
+                    critic_items = (
+                        _merge_critic_chunks(
+                            [critic_chunks[idx] for idx in b],
+                            [
+                                targets[critic_chunk_slices[idx][0] : critic_chunk_slices[idx][1]]
+                                for idx in b
+                            ],
+                        )
+                        for b in critic_bins
+                    )
+                else:
+                    critic_items = (
+                        (
+                            critic_chunks[idx],
+                            targets[critic_chunk_slices[idx][0] : critic_chunk_slices[idx][1]],
+                        )
+                        for idx in mb_indices
+                    )
+                for chunk, target_slice in critic_items:
                     v_chunk = _forward_critic_chunk(model, chunk)
-                    v_sq = (v_chunk - targets[ev_s:ev_e]).square().sum()
+                    v_sq = (v_chunk - target_slice).square().sum()
                     (config.value_coefficient * v_sq / mb_events).backward()
                     mb_v_sq.append(v_sq.detach())
                     v_sq_terms.append(v_sq.detach())
@@ -1090,9 +1134,28 @@ def update_mappo_from_rollouts(
                     mb_actor_obj: list[torch.Tensor] = []
                     mb_ent: list[torch.Tensor] = []
 
-                    for idx in mb_indices:
-                        chunk_data = actor_chunks[idx]
-                        meta = actor_chunk_meta[idx]
+                    if coalesce_minibatches and model.arch == "r3_hetero" and len(mb_indices) > 1:
+                        actor_bins = _pack_chunk_indices_ffd(
+                            mb_indices,
+                            actor_chunk_graphs,
+                            actor_chunk_demands,
+                            eff_chunk_size,
+                            max_demands,
+                        )
+                        actor_items = (
+                            _merge_actor_chunks(
+                                [actor_chunks[idx] for idx in b],
+                                [actor_chunk_meta[idx] for idx in b],
+                                config.clip_mode,
+                            )
+                            for b in actor_bins
+                        )
+                    else:
+                        actor_items = (
+                            (actor_chunks[idx], actor_chunk_meta[idx]) for idx in mb_indices
+                        )
+
+                    for chunk_data, meta in actor_items:
                         epoch_clip_k_labels.extend(meta["clip_k_labels"])
                         new_lps, ents = _forward_actor_chunk(model, chunk_data)
                         log_diff = new_lps - meta["old_lp"]

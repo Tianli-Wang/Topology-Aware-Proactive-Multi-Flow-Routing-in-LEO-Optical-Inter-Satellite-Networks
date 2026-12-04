@@ -273,7 +273,6 @@ class HeteroDualPathEncoder(nn.Module):
             # 同一条边的两端对应不同终端特征 x_term[t]，必须按 (edge, side) 区分扣除，
             # 避免将边 e 在另一端点的 phi_c 消息误计入本端的同边扣除项。
             es_idx = torch.cat([d_edge * 2, d_edge * 2 + 1], dim=0)
-            ft_idx = f_both * num_terms + t_both
             z_both = torch.cat([z_demand, z_demand], dim=0)
 
             c_both = self.phi_c(
@@ -287,10 +286,20 @@ class HeteroDualPathEncoder(nn.Module):
             es_sum = _scatter_sum(c_both, es_idx, 2 * num_edges)
             es_cnt = _scatter_sum(ones_both, es_idx, 2 * num_edges)
 
-            # 仅对实际出现的 (flow, terminal) 稀疏键做聚合，避免构造 num_flows * num_terms 稠密张量引发千星合批显存暴涨
-            uniq_ft, inv_ft = torch.unique(ft_idx, return_inverse=True)
-            ft_sum_sparse = _scatter_sum(c_both, inv_ft, uniq_ft.shape[0])
-            ft_cnt_sparse = _scatter_sum(ones_both, inv_ft, uniq_ft.shape[0])
+            # 仅对实际出现的 (flow, terminal) 稀疏键做聚合，避免构造 num_flows * num_terms 稠密张量引发千星合批显存暴涨；
+            # 若上游已预计算跨 epoch 不变的 (ft_inv_idx, num_ft_groups)，直接复用并按两端展开，跳过重复 torch.unique。
+            cached_ft_inv = getattr(graph, "ft_inv_idx", None)
+            cached_num_ft = getattr(graph, "num_ft_groups", None)
+            if cached_ft_inv is not None and cached_num_ft is not None:
+                ft_inv_pair = cached_ft_inv.to(device)
+                inv_ft = torch.cat([ft_inv_pair[:, 0], ft_inv_pair[:, 1]], dim=0)
+                num_ft_groups = int(cached_num_ft)
+            else:
+                ft_idx = f_both * num_terms + t_both
+                uniq_ft, inv_ft = torch.unique(ft_idx, return_inverse=True)
+                num_ft_groups = int(uniq_ft.shape[0])
+            ft_sum_sparse = _scatter_sum(c_both, inv_ft, num_ft_groups)
+            ft_cnt_sparse = _scatter_sum(ones_both, inv_ft, num_ft_groups)
 
             # 容斥原理：sum_{e'!=e, g!=f} = sum_term - sum_{edge,side}(e,s) - sum_{flow,term}(f,t) + self(f,e,s)
             # 因 Edge 强制 i < j，单条边两端终端严格不同，故 (f, e) 在同一终端至多出现一次。
@@ -302,9 +311,13 @@ class HeteroDualPathEncoder(nn.Module):
             m_port = (total_port_msg / total_port_cnt.clamp_min(1.0)) * (
                 total_port_cnt > 0.5
             ).to(inc_msg.dtype)
-            n_port = _distinct_port_competitor_counts(
-                d_flow, d_edge, edge_terms, num_flows, num_terms, dtype=z_demand.dtype
-            )
+            cached_n_port = getattr(graph, "port_competitor_counts", None)
+            if cached_n_port is not None:
+                n_port = cached_n_port.to(device=device, dtype=z_demand.dtype)
+            else:
+                n_port = _distinct_port_competitor_counts(
+                    d_flow, d_edge, edge_terms, num_flows, num_terms, dtype=z_demand.dtype
+                )
             log_n_port = torch.log1p(n_port)
 
         # 4) 式(30)第 3 行：回融至每条候选路径表征 h_{fP}，采用残差连接与 LayerNorm 稳定输出尺度
