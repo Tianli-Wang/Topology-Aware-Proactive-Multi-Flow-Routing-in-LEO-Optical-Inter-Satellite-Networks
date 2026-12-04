@@ -334,6 +334,76 @@ def test_minibatch_ppo_update_in_parallel(clip_mode, use_packed):
     assert int(co.state[cp[0]]["step"]) > critic_steps
 
 
+def test_bc_warmup_actor_from_btrdr(tmp_path):
+    """验证 BTRDR-Rand 行为克隆热启字段校验、loss 下降与 train_parallel_mappo 集成。"""
+    import math
+    from leo_routing.learning.parallel import train_parallel_mappo
+    from leo_routing.learning.trainer import TrainConfig
+
+    for bad_val, field in ((-1, "bc_warmup_steps"), (True, "bc_warmup_steps"), (0, "bc_epochs"), (0.0, "bc_learning_rate")):
+        with pytest.raises(ValueError, match=field):
+            TrainConfig(**{field: bad_val})
+
+    raw_config = {
+        "scenario": {
+            "kind": "small_constellation",
+        },
+        "environment": {
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "lookahead": 20.0,
+            "max_paths": 4,
+            "max_hops": 6,
+            "switch_protocol": "make_before_break",
+            "allow_rejection": False,
+            "event_driven": True,
+            "channel_slots": 4,
+            "weights": {
+                "waiting": 1.0,
+                "interruption": 2.0,
+                "latency": 0.1,
+                "rejection": 0.0,
+                "switch": 0.1,
+                "pat_start": 0.05,
+                "invalid": 0.0,
+            },
+        },
+    }
+    cfg = TrainConfig(
+        rollout_steps=4,
+        updates=1,
+        epochs=1,
+        num_minibatches=2,
+        hidden_dim=16,
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        bc_warmup_steps=6,
+        bc_epochs=6,
+        bc_learning_rate=5e-3,
+        device="cpu",
+    )
+    summary = train_parallel_mappo(raw_config, cfg, tmp_path / "bc_run", num_workers=1)
+    assert "bc_warmup" in summary
+    bc = summary["bc_warmup"]
+    for key in (
+        "n_samples",
+        "n_keep",
+        "n_route",
+        "route_weight",
+        "init_bc_loss",
+        "final_bc_loss",
+        "keep_acc",
+        "route_acc",
+        "bc_seconds",
+    ):
+        assert key in bc
+        assert math.isfinite(bc[key]), key
+    assert bc["n_samples"] > 0
+    assert bc["final_bc_loss"] < bc["init_bc_loss"]
+    assert summary["actor_parameter_l2_change"] > 0.0
+
+
+
 
 def test_deterministic_round_skips_graph_for_forced_keep():
     """首流用完唯一槽位后，次流直接 KEEP，并保留动作掩码及诊断。"""

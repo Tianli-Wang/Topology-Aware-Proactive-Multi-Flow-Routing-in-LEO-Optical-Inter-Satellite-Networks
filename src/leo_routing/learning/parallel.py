@@ -15,7 +15,7 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
 import csv
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 import hashlib
 import json
 import math
@@ -41,6 +41,7 @@ from .batching import (
     _batched_actor_logprobs_and_entropy,
     _batched_critic_values,
     _forward_actor_chunk,
+    _forward_actor_chunk_masked_logits,
     _forward_critic_chunk,
     _move_actor_chunks,
     _move_critic_chunks,
@@ -51,9 +52,11 @@ from .batching import (
     pack_rollout_for_ipc,
     resolve_chunk_limits,
 )
+from .graph import RoundGraphCache, build_hetero_graph, compute_endpoint_avail_ratios
 from .hetero_model import build_actor_critic
 from .rollout import Rollout, continuous_time_gae
 from .trainer import (
+    FlowSample,
     TrainConfig,
     _resolve_device,
     collect_rollout,
@@ -140,6 +143,308 @@ def _warmup_env_with_btrdr(
         order, actions = policy.decide(env, snap)
         res = env.step(actions, order=order, until=target_t)
         snap = res.snapshot
+
+
+def _evaluate_bc_actor_chunks(
+    model: torch.nn.Module,
+    actor_chunks: list[tuple],
+    chunk_meta: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+) -> tuple[float, float, float]:
+    """在 eval 模式下统计 Actor 分块的加权平均交叉熵损失，以及 KEEP / ROUTE Top-1 准确率。"""
+    was_training = model.training
+    model.eval()
+    w_loss_sum = 0.0
+    w_total = 0.0
+    keep_ok = keep_tot = route_ok = route_tot = 0
+    with torch.no_grad():
+        for chunk_data, (weights_t, is_route_t, acts_t) in zip(actor_chunks, chunk_meta):
+            masked_logits, _, _ = _forward_actor_chunk_masked_logits(model, chunk_data)
+            log_probs_all = masked_logits - masked_logits.logsumexp(dim=-1, keepdim=True)
+            lps = log_probs_all.gather(1, acts_t.unsqueeze(1)).squeeze(1)
+            preds = masked_logits.argmax(dim=-1)
+            correct = preds == acts_t
+            w_loss_sum += float((-(weights_t * lps)).sum())
+            w_total += float(weights_t.sum())
+            route_mask = is_route_t
+            keep_mask = ~is_route_t
+            if bool(keep_mask.any()):
+                keep_ok += int(correct[keep_mask].sum())
+                keep_tot += int(keep_mask.sum())
+            if bool(route_mask.any()):
+                route_ok += int(correct[route_mask].sum())
+                route_tot += int(route_mask.sum())
+    if was_training:
+        model.train()
+    mean_loss = (w_loss_sum / w_total) if w_total > 0.0 else 0.0
+    keep_acc = (keep_ok / keep_tot) if keep_tot > 0 else 1.0
+    route_acc = (route_ok / route_tot) if route_tot > 0 else 1.0
+    return mean_loss, keep_acc, route_acc
+
+
+def _bc_warmup_actor_from_btrdr(
+    model: torch.nn.Module,
+    actor_params: list[torch.nn.Parameter],
+    raw_config: dict,
+    config: TrainConfig,
+    device: torch.device,
+    *,
+    shared_table_spec: dict | None = None,
+) -> dict:
+    """用 BTRDR-Rand 专家轨迹对 Actor 做轻量行为克隆预热，消除初始盲目高频重路由切换风暴。"""
+    from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
+
+    t_start = perf_counter()
+    bc_seed = int(config.seed) + 7919
+    bc_order_seed = int(config.order_seed) + 7919
+    env = build_env_from_raw(bc_seed, raw_config, shared_table_spec=shared_table_spec)
+    try:
+        if config.warmup_seconds > 0.0:
+            _warmup_env_with_btrdr(
+                env, config.warmup_seconds, bc_order_seed, config.use_lookahead
+            )
+        expert = BTRDRRandPolicy(
+            order_seed=bc_order_seed,
+            use_lookahead=config.use_lookahead,
+            max_paths=env.config.max_paths,
+        )
+        order_rng = random.Random(bc_order_seed)
+        bc_samples: list[FlowSample] = []
+        is_route_flags: list[bool] = []
+
+        for _ in range(config.bc_warmup_steps):
+            snap = env.observe()
+            if config.btrdr_candidates and snap.flows:
+                snap = btrdr_candidate_snapshot(
+                    snap,
+                    processing_s=env.config.relay_processing_s,
+                    max_paths=env.config.max_paths,
+                    use_lookahead=config.use_lookahead,
+                    max_hops=env.config.max_hops,
+                )
+            flow_ids = sorted(snap.flows)
+            if not flow_ids:
+                env.step({}, order=(), discount_rate=config.discount_rate)
+                continue
+            if config.order_mode == "random":
+                order = tuple(order_rng.sample(flow_ids, len(flow_ids)))
+            else:
+                order = tuple(
+                    sorted(
+                        flow_ids,
+                        key=lambda fid: (snap.flows[fid].arrival_time, fid),
+                        reverse=(config.order_mode == "reverse"),
+                    )
+                )
+            use_compact = (
+                (len(snap.links) > 500) if config.compact_graph is None else config.compact_graph
+            )
+            ep_ratios = compute_endpoint_avail_ratios(snap) if use_compact else None
+            readiness_cache: dict = {}
+            round_cache = RoundGraphCache(snap)
+            can_preview = getattr(env, "can_preview_action", None)
+            actions: dict[int, Action] = {}
+
+            for fid in order:
+                graph = round_cache.base
+                if graph is None or actions:
+                    graph = build_hetero_graph(
+                        snap,
+                        allow_cancel=True,
+                        use_lookahead=config.use_lookahead,
+                        compact_edges=use_compact,
+                        endpoint_avail_ratios=ep_ratios,
+                        readiness_cache=readiness_cache,
+                        round_cache=round_cache,
+                    )
+                index = graph.flow_ids.index(fid)
+                options = graph.actions[index]
+                if can_preview is not None:
+                    previews = None
+                    valid_flags = [can_preview(snap, fid, opt) for opt in options]
+                else:
+                    previews = [env.preview_action(snap, fid, opt) for opt in options]
+                    valid_flags = [pv is not None for pv in previews]
+                mask = torch.tensor(valid_flags, dtype=torch.bool)
+
+                # 按 BTRDRRandPolicy 规则确定专家动作索引：在建目标或寿命充足的在服流 KEEP，其余优先选首个可行 ROUTE
+                flow = snap.flows[fid]
+                keep_idx = 0
+                first_route_idx = next(
+                    (
+                        idx
+                        for idx, (opt, ok) in enumerate(zip(options, valid_flags))
+                        if ok and opt.kind == ActionKind.ROUTE
+                    ),
+                    None,
+                )
+                if flow.target_path is not None:
+                    expert_idx = keep_idx
+                elif flow.service_path is not None and config.use_lookahead:
+                    min_life = min(
+                        (snap.future_lifetime.get(e, 0.0) for e in flow.service_path),
+                        default=0.0,
+                    )
+                    rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+                    if min_life > expert.proactive_trigger_s or rem_tx <= min_life:
+                        expert_idx = keep_idx
+                    elif first_route_idx is not None:
+                        expert_idx = first_route_idx
+                    else:
+                        expert_idx = keep_idx
+                elif first_route_idx is not None:
+                    expert_idx = first_route_idx
+                else:
+                    expert_idx = keep_idx
+
+                if sum(valid_flags) > 1:
+                    chosen_kind = options[expert_idx].kind
+                    bc_samples.append(
+                        FlowSample(
+                            flow_id=fid,
+                            graph=graph,
+                            flow_index=index,
+                            mask=mask,
+                            action_index=expert_idx,
+                            old_log_prob=0.0,
+                        )
+                    )
+                    is_route_flags.append(chosen_kind == ActionKind.ROUTE)
+
+                chosen = options[expert_idx]
+                actions[fid] = chosen
+                if chosen.kind != ActionKind.KEEP:
+                    next_snap = (
+                        previews[expert_idx]
+                        if previews is not None
+                        else env.preview_action(snap, fid, chosen)
+                    )
+                    if next_snap is not None:
+                        round_cache.advance(snap, next_snap, fid)
+                        snap = replace(
+                            next_snap,
+                            candidates={k: v for k, v in snap.candidates.items() if k != fid},
+                        )
+
+            env.step(actions, order=order, discount_rate=config.discount_rate)
+    finally:
+        if hasattr(env.geometry, "close"):
+            env.geometry.close()
+
+    if not bc_samples:
+        return {
+            "n_samples": 0,
+            "n_keep": 0,
+            "n_route": 0,
+            "route_weight": 1.0,
+            "init_bc_loss": 0.0,
+            "final_bc_loss": 0.0,
+            "keep_acc": 1.0,
+            "route_acc": 1.0,
+            "bc_seconds": perf_counter() - t_start,
+        }
+
+    n_route = sum(1 for r in is_route_flags if r)
+    n_keep = len(bc_samples) - n_route
+    # 稳态下约 9 成样本为 KEEP，按样本比例上调 ROUTE 权重防止交叉熵被多数类淹没
+    route_weight = min(8.0, n_keep / max(1, n_route)) if n_route > 0 else 1.0
+    sample_weights = [route_weight if r else 1.0 for r in is_route_flags]
+
+    bc_optimizer = torch.optim.Adam(actor_params, lr=config.bc_learning_rate)
+    n_mb_target = max(4, int(config.num_minibatches))
+
+    if model.arch in _BATCHED_ARCHES:
+        default_chunk_size, max_demands = resolve_chunk_limits(model.arch, device)
+        bc_chunk_size = min(default_chunk_size, max(1, len(bc_samples) // n_mb_target))
+        sample_graphs = [s.graph for s in bc_samples]
+        spans = _split_graph_indices(
+            sample_graphs, chunk_size=bc_chunk_size, max_demands_per_chunk=max_demands
+        )
+        actor_chunks = _prepare_actor_chunks(
+            bc_samples,
+            device,
+            chunk_size=bc_chunk_size,
+            max_demands_per_chunk=max_demands,
+            spans=spans,
+        )
+        chunk_meta: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        for s_start, s_end in spans:
+            w_t = torch.tensor(sample_weights[s_start:s_end], dtype=torch.float32, device=device)
+            r_t = torch.tensor(is_route_flags[s_start:s_end], dtype=torch.bool, device=device)
+            a_t = torch.tensor(
+                [s.action_index for s in bc_samples[s_start:s_end]], dtype=torch.long, device=device
+            )
+            chunk_meta.append((w_t, r_t, a_t))
+
+        init_bc_loss, _, _ = _evaluate_bc_actor_chunks(model, actor_chunks, chunk_meta)
+        model.train()
+        for _ in range(config.bc_epochs):
+            for mb_indices in _partition_chunk_indices(len(actor_chunks), n_mb_target):
+                bc_optimizer.zero_grad()
+                mb_w_sum = sum(float(chunk_meta[idx][0].sum()) for idx in mb_indices)
+                mb_loss_val = 0.0
+                for idx in mb_indices:
+                    w_t = chunk_meta[idx][0]
+                    lps, _ = _forward_actor_chunk(model, actor_chunks[idx])
+                    chunk_loss = -(w_t * lps).sum() / max(mb_w_sum, 1e-8)
+                    chunk_loss.backward()
+                    mb_loss_val += float(chunk_loss.detach())
+                if not math.isfinite(mb_loss_val):
+                    raise FloatingPointError("行为克隆预热损失出现非有限值")
+                torch.nn.utils.clip_grad_norm_(
+                    actor_params, config.max_grad_norm, error_if_nonfinite=True
+                )
+                bc_optimizer.step()
+
+        final_bc_loss, keep_acc, route_acc = _evaluate_bc_actor_chunks(
+            model, actor_chunks, chunk_meta
+        )
+    else:
+        init_bc_loss = 0.0
+        final_bc_loss = 0.0
+        keep_acc = 1.0
+        route_acc = 1.0
+        model.train()
+        for ep in range(config.bc_epochs):
+            bc_optimizer.zero_grad()
+            w_sum = sum(sample_weights)
+            losses = []
+            keep_ok = keep_tot = route_ok = route_tot = 0
+            for s, w, is_r in zip(bc_samples, sample_weights, is_route_flags):
+                dist = model.masked_distribution(s.graph, s.flow_index, s.mask)
+                act_t = torch.tensor(s.action_index, dtype=torch.long, device=dist.logits.device)
+                lp = dist.log_prob(act_t)
+                losses.append(-w * lp)
+                if ep in (0, config.bc_epochs - 1):
+                    ok = int(dist.probs.argmax()) == s.action_index
+                    if is_r:
+                        route_tot += 1
+                        route_ok += int(ok)
+                    else:
+                        keep_tot += 1
+                        keep_ok += int(ok)
+            total_loss = torch.stack(losses).sum() / max(w_sum, 1e-8)
+            if ep == 0:
+                init_bc_loss = float(total_loss.detach())
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                actor_params, config.max_grad_norm, error_if_nonfinite=True
+            )
+            bc_optimizer.step()
+            final_bc_loss = float(total_loss.detach())
+            keep_acc = (keep_ok / keep_tot) if keep_tot > 0 else 1.0
+            route_acc = (route_ok / route_tot) if route_tot > 0 else 1.0
+
+    return {
+        "n_samples": len(bc_samples),
+        "n_keep": n_keep,
+        "n_route": n_route,
+        "route_weight": float(route_weight),
+        "init_bc_loss": float(init_bc_loss),
+        "final_bc_loss": float(final_bc_loss),
+        "keep_acc": float(keep_acc),
+        "route_acc": float(route_acc),
+        "bc_seconds": perf_counter() - t_start,
+    }
 
 
 def _rollout_worker_loop(
@@ -1040,6 +1345,29 @@ def train_parallel_mappo(
         ) as pbar:
             env_config_dict, scenario_config_dict = pool.primary_env_configs()
             allow_rej = bool(env_config_dict.get("allow_rejection", False))
+            bc_warmup_stats: dict | None = None
+            if config.bc_warmup_steps > 0:
+                shared_spec = (
+                    pool._shared_table.spec if pool._shared_table is not None else None
+                )
+                bc_warmup_stats = _bc_warmup_actor_from_btrdr(
+                    model,
+                    actor_params,
+                    raw_config,
+                    config,
+                    device,
+                    shared_table_spec=shared_spec,
+                )
+                print(
+                    "[bc_warmup] "
+                    f"samples={bc_warmup_stats['n_samples']} "
+                    f"(keep={bc_warmup_stats['n_keep']}, route={bc_warmup_stats['n_route']}, "
+                    f"w={bc_warmup_stats['route_weight']:.2f}) "
+                    f"loss={bc_warmup_stats['init_bc_loss']:.3f}->{bc_warmup_stats['final_bc_loss']:.3f} "
+                    f"acc=(keep={bc_warmup_stats['keep_acc']:.3f}, route={bc_warmup_stats['route_acc']:.3f}) "
+                    f"time={bc_warmup_stats['bc_seconds']:.2f}s",
+                    flush=True,
+                )
             for update_index in range(config.updates):
                 # 工作台通过可选观察器记录采样阶段。命令行调用默认跳过全部回调。
                 if observer:
@@ -1110,6 +1438,8 @@ def train_parallel_mappo(
             "actor_parameter_l2_change": float((final_actor - initial_actor).norm().cpu()),
             "last_update": history[-1],
         }
+        if bc_warmup_stats is not None:
+            summary["bc_warmup"] = bc_warmup_stats
         if env_sum is not None:
             summary["environment"] = env_sum
         summary["environment_config"] = env_config_dict

@@ -72,6 +72,11 @@ class TrainConfig:
     warmup_seconds: float = 0.0
     # 每个 PPO epoch 内将采集批次随机划分为多少个 minibatch 分别执行梯度裁剪与参数更新（默认 1 保持与全批更新完全兼容）
     num_minibatches: int = 1
+    # BTRDR-Rand 行为克隆（BC）预热采集的决策轮数（0 表示关闭；>0 时在 PPO 前先对齐专家基础守恒行为）
+    bc_warmup_steps: int = 0
+    # 行为克隆预热的优化轮数与学习率
+    bc_epochs: int = 8
+    bc_learning_rate: float = 2e-3
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -91,13 +96,20 @@ class TrainConfig:
             "hidden_dim",
             "torch_num_threads",
             "num_minibatches",
+            "bc_epochs",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} 必须是正整数")
+        if (
+            isinstance(self.bc_warmup_steps, bool)
+            or not isinstance(self.bc_warmup_steps, int)
+            or self.bc_warmup_steps < 0
+        ):
+            raise ValueError("bc_warmup_steps 必须是非负整数")
         if not 0 <= self.gae_lambda <= 1 or not 0 < self.clip_epsilon < 1:
             raise ValueError("gae_lambda 或 clip_epsilon 超出有效范围")
-        for name in ("learning_rate", "max_grad_norm"):
+        for name in ("learning_rate", "max_grad_norm", "bc_learning_rate"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} 必须是有限正数")
         if not math.isfinite(self.warmup_seconds) or self.warmup_seconds < 0.0:
