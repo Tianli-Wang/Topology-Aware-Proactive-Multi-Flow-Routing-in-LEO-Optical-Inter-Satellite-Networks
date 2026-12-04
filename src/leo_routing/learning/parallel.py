@@ -66,10 +66,15 @@ from .trainer import (
 )
 
 
-def _configured_chunk_limits(config: TrainConfig, device: torch.device) -> tuple[int, int]:
+def _configured_chunk_limits(
+    config: TrainConfig, device: torch.device, *, arch: str | None = None,
+) -> tuple[int, int]:
     """统一解析 learner 和 worker 预合批上限，显式配置优先于设备默认值。"""
-    graph_limit, demand_limit = resolve_chunk_limits(config.arch, device)
-    return config.r3_chunk_size or graph_limit, config.r3_max_demands_per_chunk or demand_limit
+    actual_arch = config.arch if arch is None else arch
+    graph_limit, demand_limit = resolve_chunk_limits(actual_arch, device)
+    if actual_arch == "r3_hetero":
+        return config.r3_chunk_size or graph_limit, config.r3_max_demands_per_chunk or demand_limit
+    return graph_limit, demand_limit
 
 
 def _configure_worker_threads() -> None:
@@ -360,7 +365,7 @@ def _bc_warmup_actor_from_btrdr(
     n_mb_target = max(4, int(config.num_minibatches))
 
     if model.arch in _BATCHED_ARCHES:
-        default_chunk_size, max_demands = _configured_chunk_limits(config, device)
+        default_chunk_size, max_demands = _configured_chunk_limits(config, device, arch=model.arch)
         bc_chunk_size = min(default_chunk_size, max(1, len(bc_samples) // n_mb_target))
         sample_graphs = [s.graph for s in bc_samples]
         spans = _split_graph_indices(
@@ -905,7 +910,7 @@ def update_mappo_from_rollouts(
         total_flows = len(flat_samples)
 
     # 按架构与设备显存自适应选择分块粒度；显式传入 chunk_size 时优先尊重调用方指定值
-    default_chunk_size, max_demands = _configured_chunk_limits(config, device)
+    default_chunk_size, max_demands = _configured_chunk_limits(config, device, arch=model.arch)
     eff_chunk_size = default_chunk_size if chunk_size is None else int(chunk_size)
     num_events = len(rewards_all)
     non_empty_ev_ids = [idx for idx, (s, e) in enumerate(event_sample_ranges) if e > s]
