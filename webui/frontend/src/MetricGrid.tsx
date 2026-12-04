@@ -2,6 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import { apiBase } from "./Target";
 import {
+  METRIC_CATEGORIES,
+  METRIC_META,
+  type MetricCategory,
+} from "./studioApi";
+import {
   delayTrend,
   metricNotes,
   trainingTrend,
@@ -19,6 +24,7 @@ const primary = [
 
 function Tile({
   title,
+  subtitle,
   points,
   delay = false,
   empty,
@@ -26,6 +32,7 @@ function Tile({
   comparable = [],
 }: {
   title: string;
+  subtitle?: string;
   points: Point[];
   delay?: boolean;
   empty?: string;
@@ -35,6 +42,7 @@ function Tile({
   const element = useRef<HTMLDivElement>(null),
     chart = useRef<echarts.ECharts | null>(null);
   const [visible, setVisible] = useState(false);
+
   // 只为进入视口的图分配 Canvas；已有图只更新数据，避免实时刷新时反复重建。
   useEffect(() => {
     if (!element.current) return;
@@ -45,6 +53,7 @@ function Tile({
     observer.observe(element.current);
     return () => observer.disconnect();
   }, []);
+
   useEffect(() => {
     if (!visible || !element.current) return;
     const c = echarts.init(element.current);
@@ -57,50 +66,70 @@ function Tile({
       chart.current = null;
     };
   }, [visible]);
+
   useEffect(() => {
     if (!visible) return;
     chart.current?.setOption({
       animation: false,
-      grid: { left: 62, right: 16, top: 14, bottom: 42 },
+      grid: { left: 58, right: 14, top: 14, bottom: 40 },
       textStyle: { color: "#adc5df" },
-      tooltip: { trigger: "axis", confine: true },
+      tooltip: {
+        trigger: "axis",
+        confine: true,
+        backgroundColor: "#0e1726",
+        borderColor: "#33445d",
+      },
       xAxis: {
         type: delay ? "time" : "value",
         name: delay ? "评估完成时间" : "Update",
         nameLocation: "middle",
-        nameGap: 24,
+        nameGap: 22,
         min: "dataMin",
         max: "dataMax",
         minInterval: delay ? undefined : 1,
+        axisLine: { lineStyle: { color: "#2d3f55" } },
       },
       yAxis: {
         type: "value",
         scale: true,
         splitNumber: 3,
-        splitLine: { lineStyle: { color: "#293649" } },
+        splitLine: { lineStyle: { color: "#223042" } },
       },
       series: [
         {
           type: delay ? "scatter" : "line",
-          showSymbol: points.length === 1,
+          showSymbol: points.length <= 2,
           symbolSize: delay ? 9 : 5,
           data: points,
           itemStyle: { color: delay ? "#f4bb72" : "#65d7df" },
           lineStyle: { width: 2 },
+          areaStyle: delay
+            ? undefined
+            : {
+                color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                  { offset: 0, color: "rgba(101, 215, 223, 0.22)" },
+                  { offset: 1, color: "rgba(101, 215, 223, 0.0)" },
+                ]),
+              },
         },
       ],
     });
   }, [visible, points, delay]);
+
   const last = points.at(-1)?.[1];
   const verdict = metric
     ? delay
       ? delayTrend(comparable, points)
       : trainingTrend(metric, points)
     : null;
+
   return (
     <div className="metric-tile">
       <header>
-        <h3>{title}</h3>
+        <div className="metric-title-wrap">
+          <h3>{title}</h3>
+          {subtitle && <small className="metric-sub">{subtitle}</small>}
+        </div>
         <b>
           {last != null
             ? last.toLocaleString(undefined, { maximumSignificantDigits: 5 }) +
@@ -138,7 +167,10 @@ export function MetricGrid({
     [comparable, setComparable] = useState<{ update: number; ms: number }[]>(
       [],
     ),
-    [error, setError] = useState(false);
+    [error, setError] = useState(false),
+    [category, setCategory] = useState<"all" | MetricCategory>("all"),
+    [filterText, setFilterText] = useState("");
+
   useEffect(() => {
     setEval([]);
     setComparable([]);
@@ -148,7 +180,11 @@ export function MetricGrid({
       timer: ReturnType<typeof setTimeout>;
     async function refresh() {
       try {
-        const r = await fetch(apiBase + "evaluations");
+        // 按 run_id 精确查询评估任务，避免遍历全量实验评估目录。
+        const r = await fetch(
+          apiBase + "evaluations?run_id=" + encodeURIComponent(runId!),
+          { cache: "no-store" },
+        );
         if (!r.ok) throw Error();
         const jobs = await r.json(),
           points: Point[] = [];
@@ -201,6 +237,7 @@ export function MetricGrid({
       clearTimeout(timer);
     };
   }, [runId]);
+
   const series = useMemo(() => {
     const keys = new Set(primary.map(([key]) => key));
     for (const row of rows)
@@ -210,24 +247,48 @@ export function MetricGrid({
           !["update", "steps", "num_workers", "environment_time"].includes(key)
         )
           keys.add(key);
-    return [...keys].map((key) => ({
-      key,
-      title: primary.find(([k]) => k === key)?.[1] ?? key,
-      points: rows
-        .filter((r) => Number.isFinite(r.update))
-        .map(
-          (r) => [r.update, Number.isFinite(r[key]) ? r[key] : null] as Point,
-        ),
-    }));
+    return [...keys].map((key) => {
+      const meta = METRIC_META[key];
+      const primaryTitle = primary.find(([k]) => k === key)?.[1];
+      return {
+        key,
+        title: primaryTitle ?? meta?.label ?? key,
+        subtitle: primaryTitle ? meta?.label : key,
+        category: meta?.category ?? ("flow" as MetricCategory),
+        points: rows
+          .filter((r) => Number.isFinite(r.update))
+          .map(
+            (r) => [r.update, Number.isFinite(r[key]) ? r[key] : null] as Point,
+          ),
+      };
+    });
   }, [rows]);
+
+  const secondary = series.slice(5).filter((s) => {
+    const catMatch = category === "all" || s.category === category;
+    const q = filterText.trim().toLowerCase();
+    const textMatch =
+      !q ||
+      s.key.toLowerCase().includes(q) ||
+      s.title.toLowerCase().includes(q);
+    return catMatch && textMatch;
+  });
+
   return (
     <>
       <div className="metric-grid" aria-label="核心训练与评估指标">
         {series.slice(0, 5).map((s) => (
-          <Tile key={s.key} title={s.title} points={s.points} metric={s.key} />
+          <Tile
+            key={s.key}
+            title={s.title}
+            subtitle={s.subtitle}
+            points={s.points}
+            metric={s.key}
+          />
         ))}
         <Tile
           title="Evaluation E2E Delay"
+          subtitle="独立评估端到端时延"
           points={evaluations ?? evalRows}
           delay
           metric="evaluation_delay"
@@ -236,11 +297,39 @@ export function MetricGrid({
         />
       </div>
       {series.length > 5 && (
-        <details open>
-          <summary>其他训练指标</summary>
+        <details className="secondary-metrics">
+          <summary>
+            <span>展开其他诊断指标（共 {series.length - 5} 项）</span>
+            <small>默认折叠以保持视野聚焦，点击按类别筛选查看</small>
+          </summary>
+          <div className="secondary-toolbar">
+            <div className="pill-tabs" role="tablist">
+              {METRIC_CATEGORIES.map((c) => (
+                <button
+                  key={c.key}
+                  type="button"
+                  className={category === c.key ? "pill active" : "pill"}
+                  onClick={() => setCategory(c.key)}
+                >
+                  {c.label}
+                </button>
+              ))}
+            </div>
+            <input
+              type="search"
+              placeholder="筛选指标名称或键…"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+            />
+          </div>
           <div className="metric-grid">
-            {series.slice(5).map((s) => (
-              <Tile key={s.key} title={s.title} points={s.points} />
+            {secondary.map((s) => (
+              <Tile
+                key={s.key}
+                title={s.title}
+                subtitle={s.subtitle}
+                points={s.points}
+              />
             ))}
           </div>
         </details>

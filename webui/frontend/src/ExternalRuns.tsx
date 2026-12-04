@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { apiBase } from "./Target";
 import { MetricGrid } from "./MetricGrid";
+import { StatusBadge } from "./components/StudioUI";
 
-type Job = {
+export type ExternalJob = {
   pid: number | null;
   name: string;
   method: string;
@@ -16,11 +17,11 @@ type Job = {
   evaluations?: [number, number][];
 };
 
-/** 脚本训练没有 Studio 的生命周期回调，面板只展示训练进程实际写出的指标。 */
-export function ExternalRuns({ monitor = false }: { monitor?: boolean }) {
-  const [chosen, choose] = useState("");
-  const [jobs, setJobs] = useState<Job[]>([]),
+/** 定时轮询外部命令行启动的 Phase 3 训练任务，供 Dashboard 与 Monitor 共享使用。 */
+export function useExternalJobs(includeRecent: boolean) {
+  const [jobs, setJobs] = useState<ExternalJob[]>([]),
     [error, setError] = useState("");
+
   useEffect(() => {
     let live = true,
       timer: ReturnType<typeof setTimeout>;
@@ -29,10 +30,8 @@ export function ExternalRuns({ monitor = false }: { monitor?: boolean }) {
         const r = await fetch(
           apiBase +
             "runs/external/active" +
-            (monitor ? "?include_recent=true" : ""),
-          {
-            cache: "no-store",
-          },
+            (includeRecent ? "?include_recent=true" : ""),
+          { cache: "no-store" },
         );
         if (!r.ok) throw Error("外部任务监控暂不可用");
         const rows = await r.json();
@@ -51,42 +50,70 @@ export function ExternalRuns({ monitor = false }: { monitor?: boolean }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [monitor]);
+  }, [includeRecent]);
+
+  return { jobs, error };
+}
+
+/** 脚本训练没有 Studio 的生命周期回调，面板只展示训练进程实际写出的指标。 */
+export function ExternalRuns({
+  monitor = false,
+  jobs: externalJobs,
+  error: externalError,
+}: {
+  monitor?: boolean;
+  jobs?: ExternalJob[];
+  error?: string;
+}) {
+  const [chosen, choose] = useState("");
+  const own = useExternalJobs(externalJobs ? false : monitor);
+  const jobs = externalJobs ?? own.jobs;
+  const error = externalError ?? own.error;
+
+  if (!jobs.length && !error) return null;
   const selected = jobs.find((j) => j.output === chosen) ?? jobs[0];
+
   return (
-    <>
+    <div className="external-runs-wrap">
       {error && <p role="alert">{error}</p>}
       {monitor && jobs.length > 1 && (
-        <label>
-          脚本实验{" "}
-          <select
-            value={selected?.output}
-            onChange={(e) => choose(e.target.value)}
-          >
-            {jobs.map((j) => (
-              <option key={j.output} value={j.output}>
-                {j.method} · {j.output.split("/").slice(-4).join("/")} ·{" "}
-                {j.pid ? "运行中" : "已完成"}
-              </option>
-            ))}
-          </select>
-        </label>
+        <div className="tools" style={{ marginBottom: 12 }}>
+          <label>
+            脚本实验{" "}
+            <select
+              value={selected?.output}
+              onChange={(e) => choose(e.target.value)}
+            >
+              {jobs.map((j) => (
+                <option key={j.output} value={j.output}>
+                  {j.method} · {j.output.split("/").slice(-4).join("/")} ·{" "}
+                  {j.pid ? "运行中" : "已完成"}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       )}
       {(monitor ? (selected ? [selected] : []) : jobs).map((j) => {
-        const m = j.metrics;
+        const m = j.metrics || {};
         return (
-          <section key={j.output}>
-            <h2>{j.name} · 脚本训练（只读监控）</h2>
-            <p>
-              {j.method} · {j.device} · {j.workers} Workers ·{" "}
-              {j.pid ? "PID " + j.pid : "已完成"}
-            </p>
+          <section key={j.output} className="external-card">
+            <div className="section-head">
+              <div>
+                <h2>{j.name} · 脚本训练（只读监控）</h2>
+                <small>
+                  {j.method} · {j.device} · {j.workers} Workers ·{" "}
+                  {j.pid ? `PID ${j.pid}` : "最近已完成"}
+                </small>
+              </div>
+              <StatusBadge status={j.pid ? "RUNNING" : "COMPLETED"} />
+            </div>
             {j.total_updates && (
               <progress value={m.update ?? 0} max={j.total_updates} />
             )}
-            <p>
-              Update {m.update ?? "等待首轮"} / {j.total_updates ?? "—"} ·
-              环境步 {m.steps?.toLocaleString() ?? "—"}
+            <p className="muted-note">
+              Update {m.update ?? "等待首轮"} / {j.total_updates ?? "—"} · 环境步{" "}
+              {m.steps?.toLocaleString() ?? "—"}
             </p>
             {monitor ? (
               <MetricGrid
@@ -115,11 +142,13 @@ export function ExternalRuns({ monitor = false }: { monitor?: boolean }) {
                 ))}
               </div>
             )}
-            <small>服务器输出目录</small>
-            <pre>{j.output}</pre>
+            <details className="path-details">
+              <summary>服务器输出目录</summary>
+              <pre>{j.output}</pre>
+            </details>
           </section>
         );
       })}
-    </>
+    </div>
   );
 }
