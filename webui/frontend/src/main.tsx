@@ -242,6 +242,7 @@ function Chart({
 }
 function Editor({ created }: { created: (id: string) => void }) {
   const [templates, setTemplates] = useState<Dict>({}),
+    [templateKey, setTemplateKey] = useState(""),
     [spec, set] = useState<Dict>(),
     [err, error] = useState(""),
     [busy, setBusy] = useState(false);
@@ -253,13 +254,16 @@ function Editor({ created }: { created: (id: string) => void }) {
           ...JSON.parse(localStorage.getItem("studio.templates") || "{}"),
         };
         setTemplates(all);
-        set(all.v12_gate2_two_flow);
+        // 旧版后端可能尚未部署 medium，此时仍可打开双流模板。
+        const initialKey = t.medium ? "medium" : "v12_gate2_two_flow";
+        load(all[initialKey], initialKey);
       })
       .catch((e) => error(String(e)));
   }, []);
   const [jsonKey, reset] = useState(0);
-  function load(s: Dict) {
+  function load(s: Dict, key = "") {
     set(s);
+    setTemplateKey(key);
     reset((n) => n + 1);
     error("");
   }
@@ -326,6 +330,15 @@ function Editor({ created }: { created: (id: string) => void }) {
           />
         </label>
       );
+    // 可空的训练数值保持数字类型，清空时恢复后端的自动设置。
+    const nullableNumber =
+      group === "training" &&
+      [
+        "critic_learning_rate",
+        "r3_chunk_size",
+        "r3_max_demands_per_chunk",
+      ].includes(k);
+    const numeric = typeof v === "number" || nullableNumber;
     return (
       <label key={k}>
         {k}
@@ -338,21 +351,18 @@ function Editor({ created }: { created: (id: string) => void }) {
         ) : (
           <input
             value={v ?? ""}
-            type={typeof v === "number" ? "number" : "text"}
+            type={numeric ? "number" : "text"}
             step="any"
-            onChange={(e) =>
+            onChange={(e) => {
+              const input = e.currentTarget;
               change(
-                typeof v === "number"
-                  ? e.target.valueAsNumber
-                  : ["critic_learning_rate", "compact_graph"].includes(k)
-                    ? e.target.value === ""
-                      ? null
-                      : k === "compact_graph"
-                        ? e.target.value === "true"
-                        : Number(e.target.value)
-                    : e.target.value,
-              )
-            }
+                numeric
+                  ? nullableNumber && input.value === ""
+                    ? null
+                    : input.valueAsNumber
+                  : input.value,
+              );
+            }}
           />
         )}
       </label>
@@ -363,8 +373,9 @@ function Editor({ created }: { created: (id: string) => void }) {
       <section>
         <div className="tools">
           <select
-            defaultValue=""
-            onChange={(e) => load(templates[e.target.value])}
+            aria-label="配置模板"
+            value={templateKey}
+            onChange={(e) => load(templates[e.target.value], e.target.value)}
           >
             <option disabled value="">
               选择配置模板

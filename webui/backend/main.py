@@ -271,12 +271,19 @@ def health():
 @app.get("/api/config/templates")
 def templates():
     results = {}
-    for p in sorted((ROOT / "configs").glob("*.json")):
+    config_dir = ROOT / "configs"
+    # 仓库中的命令行场景也用于工作台评估，沿用原来的模板名与三个场景配置段。
+    for p in sorted(config_dir.glob("*.json")):
         d = json.loads(p.read_text(encoding="utf8"))
         if "training" in d:
             results[p.stem] = validated(
                 Experiment(**{k: d[k] for k in ("training", "environment", "scenario")})
             )
+    # 工作台专用模板可设置实验名、说明和资源参数，使用与创建实验相同的校验。
+    for p in sorted((config_dir / "webui").glob("*.json")):
+        results[p.stem] = validated(
+            Experiment.model_validate_json(p.read_text(encoding="utf8"))
+        )
     return results
 
 

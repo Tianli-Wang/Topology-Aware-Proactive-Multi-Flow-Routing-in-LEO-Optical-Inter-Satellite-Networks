@@ -22,6 +22,10 @@ try {
   await page
     .getByRole("button", { name: "New Experiment", exact: true })
     .click();
+  // 验收固定使用双流场景，避免随工作台的默认模板启动大规模训练。
+  await page
+    .getByLabel("配置模板", { exact: true })
+    .selectOption("v12_gate2_two_flow");
   const name = "SSH CPU 双流验收 " + new Date().toISOString();
   await page.getByLabel("experiment_name", { exact: true }).fill(name);
   await page.getByLabel("updates", { exact: true }).fill("2");

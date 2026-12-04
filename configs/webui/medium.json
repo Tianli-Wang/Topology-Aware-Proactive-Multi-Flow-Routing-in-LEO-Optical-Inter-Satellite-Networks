@@ -1,4 +1,6 @@
 {
+  "experiment_name": "Phase 3 Medium",
+  "description": "1584 星 Phase 3 medium（traffic_scale=1.0，调优版 R3 MAPPO）",
   "scenario": {
     "kind": "mega_constellation",
     "constellation": {
@@ -20,7 +22,10 @@
     "max_gsl_distance_km": 2800.0,
     "max_gsl_links_per_station": 6,
     "gsl_pat_duration": 0.0,
-    "data_range_bits": [15000000.0, 45000000.0],
+    "data_range_bits": [
+      15000000.0,
+      45000000.0
+    ],
     "rate_bps": 1000000.0
   },
   "environment": {
@@ -71,6 +76,6 @@
     "bc_epochs": 12,
     "bc_learning_rate": 0.002,
     "critic_warmup_updates": 15,
-    "device": "auto"
+    "device": "cpu"
   }
 }

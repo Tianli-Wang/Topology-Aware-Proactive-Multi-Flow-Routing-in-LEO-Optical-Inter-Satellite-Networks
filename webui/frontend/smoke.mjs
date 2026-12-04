@@ -54,6 +54,10 @@ try {
   await page
     .getByRole("button", { name: "New Experiment", exact: true })
     .click();
+  // 验收固定使用双流场景，避免随工作台的默认模板启动大规模训练。
+  await page
+    .getByLabel("配置模板", { exact: true })
+    .selectOption("v12_gate2_two_flow");
   await page.getByLabel("updates", { exact: true }).fill("2");
   await page.getByLabel("rollout_steps", { exact: true }).fill("4");
   await page.getByRole("button", { name: "创建并启动实验" }).click();
