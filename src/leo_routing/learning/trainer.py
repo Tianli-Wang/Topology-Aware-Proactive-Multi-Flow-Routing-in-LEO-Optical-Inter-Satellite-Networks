@@ -171,6 +171,7 @@ def sample_round(
     compact_edges: bool | None = None,
     readiness_cache: dict | None = None,
     round_cache: RoundGraphCache | None = None,
+    save_forced_graph: bool = True,
 ):
     """按给定轮内顺位逐流生成动作，每步后立即刷新临时资源记录与图消息。"""
     del arch
@@ -194,11 +195,11 @@ def sample_round(
     can_preview = getattr(env, "can_preview_action", None)
     actions, samples = {}, []
     for fid in order:
-        # 训练时集中 Critic 已使用相同轮首快照构图，首个 Actor 可直接读取。
-        if not actions and round_cache.base is not None:
-            graph = round_cache.base
-        else:
-            graph = build_hetero_graph(
+        # 首个 Actor 可以复用 Critic 的轮首图。尚未行动的流的候选槽位
+        # 也可以从轮首图读取，前序动作对物理可行性的影响由当前快照的掩码体现。
+        initial_graph = round_cache.base
+        if initial_graph is None:
+            initial_graph = build_hetero_graph(
                 snapshot,
                 allow_cancel=True,
                 use_lookahead=use_lookahead,
@@ -207,8 +208,8 @@ def sample_round(
                 readiness_cache=local_readiness_cache,
                 round_cache=round_cache,
             )
-        index = graph.flow_ids.index(fid)
-        options = graph.actions[index]
+        index = initial_graph.flow_ids.index(fid)
+        options = initial_graph.actions[index]
         # 掩码构建阶段优先使用轻量物理校验，仅对最终选中动作生成下一轮内快照
         if can_preview is not None:
             previews = None
@@ -217,9 +218,33 @@ def sample_round(
             previews = [env.preview_action(snapshot, fid, option) for option in options]
             valid_flags = [preview is not None for preview in previews]
         mask = torch.tensor(valid_flags, dtype=torch.bool)
-        distribution = model.masked_distribution(graph, index, mask)
-        choice = distribution.probs.argmax() if deterministic else distribution.sample()
-        action_index = int(choice)
+        num_valid = sum(valid_flags)
+        forced = deterministic and num_valid == 1
+        graph = initial_graph
+        if actions:
+            if forced and not save_forced_graph:
+                # 确定性评测只读取诊断量。唯一合法动作的概率恒为 1，
+                # 因此可直接提交该动作，省去这一步的整图组装与编码。
+                graph = None
+            else:
+                graph = build_hetero_graph(
+                    snapshot,
+                    allow_cancel=True,
+                    use_lookahead=use_lookahead,
+                    compact_edges=use_compact,
+                    endpoint_avail_ratios=ep_ratios,
+                    readiness_cache=local_readiness_cache,
+                    round_cache=round_cache,
+                )
+        if forced:
+            action_index = valid_flags.index(True)
+            old_log_prob = 0.0
+        else:
+            # 随机采样保留原先的随机数消耗，包括只有一个合法动作的情况。
+            distribution = model.masked_distribution(graph, index, mask)
+            choice = distribution.probs.argmax() if deterministic else distribution.sample()
+            action_index = int(choice)
+            old_log_prob = float(distribution.log_prob(choice))
 
         total_cand = sum(1 for opt in options if opt.kind == ActionKind.ROUTE)
         masked_cand = sum(
@@ -232,7 +257,7 @@ def sample_round(
             if opt.kind == ActionKind.ROUTE and opt.path
         })
         only_keep = (
-            sum(1 for ok in valid_flags if ok) == 1
+            num_valid == 1
             and bool(options)
             and options[0].kind == ActionKind.KEEP
             and valid_flags[0]
@@ -247,7 +272,7 @@ def sample_round(
                 flow_index=index,
                 mask=mask,
                 action_index=action_index,
-                old_log_prob=float(distribution.log_prob(choice)),
+                old_log_prob=old_log_prob,
                 only_keep=only_keep,
                 only_keep_or_cancel=only_keep_or_cancel,
                 masked_candidates=masked_cand,
@@ -691,6 +716,7 @@ class LoadedPolicy:
                 arch=self.arch,
                 use_lookahead=self.use_lookahead,
                 compact_edges=(len(snapshot.links) > 500),
+                save_forced_graph=False,
             )
         self.last_round_stats = {
             "k_flows": len(samples),

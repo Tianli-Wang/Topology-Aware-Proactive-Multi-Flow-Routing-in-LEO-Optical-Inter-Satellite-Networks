@@ -333,3 +333,30 @@ def test_minibatch_ppo_update_in_parallel(clip_mode, use_packed):
     assert int(ao.state[ap[0]]["step"]) > actor_steps
     assert int(co.state[cp[0]]["step"]) > critic_steps
 
+
+
+def test_deterministic_round_skips_graph_for_forced_keep():
+    """首流用完唯一槽位后，次流直接 KEEP，并保留动作掩码及诊断。"""
+    edge = Edge(0, 0, 1, 0)
+    env = make_round_env({edge: 2}, flows=[task(0), task(1)], heartbeat=1, slots=1)
+    snapshot = env.observe()
+    snapshot.candidates = {0: [(edge,)], 1: [(edge,)]}
+
+    class PreferRoute:
+        def masked_distribution(self, graph, index, mask):
+            # 唯一合法动作的流直接提交，模型只应收到首流。
+            assert graph.flow_ids[index] == 0
+            return torch.distributions.Categorical(logits=torch.tensor([0.0, 1.0]))
+
+    order, actions, samples = sample_round(
+        env, PreferRoute(), snapshot, random.Random(17), "arrival",
+        deterministic=True, save_forced_graph=False,
+    )
+
+    assert order == (0, 1)
+    assert actions == {0: Action.route((edge,)), 1: Action.keep()}
+    assert samples[1].graph is None
+    assert samples[1].mask.tolist() == [True, False]
+    assert samples[1].old_log_prob == 0.0
+    assert samples[1].only_keep and samples[1].masked_candidates == 1
+    assert env.step(actions, order=order).events["invalid"] == 0
