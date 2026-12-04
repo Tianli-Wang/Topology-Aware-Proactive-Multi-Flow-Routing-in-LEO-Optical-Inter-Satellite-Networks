@@ -482,3 +482,39 @@ def test_deterministic_round_skips_graph_for_forced_keep():
     assert samples[1].old_log_prob == 0.0
     assert samples[1].only_keep and samples[1].masked_candidates == 1
     assert env.step(actions, order=order).events["invalid"] == 0
+
+
+def test_parallel_collect_profile_and_r3_chunk_limits():
+    """真实 spawn/IPC 路径核对逐 worker 片段、计时开关与预合批配置。"""
+    from dataclasses import replace
+
+    from leo_routing.learning.parallel import ParallelRolloutPool
+
+    raw = {"scenario": {"kind": "two_flow"}, "environment": {"event_driven": True}}
+    model = HeteroFlowActorCritic(8, arch="r3_hetero")
+    base = TrainConfig(hidden_dim=8)
+    measured = replace(base, profile_collect=True, r3_chunk_size=2,
+                       r3_max_demands_per_chunk=1)
+    with ParallelRolloutPool(raw, base, num_workers=2) as normal:
+        expected, regular_stats = normal.collect(model, [4, 5])
+        assert normal.last_collect_profile is None
+        assert all("profile" not in row for row in regular_stats)
+
+    with ParallelRolloutPool(raw, measured, num_workers=2) as profiled:
+        actual, stats = profiled.collect(model, [4, 5])
+        assert profiled.last_collect_profile["collect_wall_s"] > 0
+        for source, packed, row in zip(expected, actual, stats):
+            assert packed.rewards == source.rewards
+            assert packed.sample_old_lps == source.sample_old_lps
+            assert packed.event_sample_ranges == source.event_sample_ranges
+            assert all(chunk[3] <= 2 for chunk in packed.critic_chunks_cpu)
+            for (start, end), chunk in zip(packed.actor_spans, packed.actor_chunks_cpu):
+                assert end - start <= 2
+                assert end - start == 1 or chunk[0].demand_flow_idx.numel() <= 1
+            timing = row["profile"]
+            assert timing["sum_k"] == packed.total_flows
+            assert timing["sum_k2"] == sum((end-start)**2 for start, end in packed.event_sample_ranges)
+            assert timing["busy_s"] > 0
+            assert timing["weight_receive_s"] >= 0
+            assert timing["worker_unattributed_s"] >= 0
+        assert any(packed.actor_chunks_cpu for packed in actual)

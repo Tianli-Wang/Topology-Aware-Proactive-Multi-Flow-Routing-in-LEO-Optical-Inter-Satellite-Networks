@@ -21,11 +21,12 @@ import json
 import math
 import multiprocessing
 from multiprocessing import connection as mp_connection
+from multiprocessing.reduction import ForkingPickler
 import os
 from pathlib import Path
 import random
 from statistics import mean, stdev
-from time import perf_counter
+from time import perf_counter, process_time
 from typing import Any
 
 import torch
@@ -63,6 +64,12 @@ from .trainer import (
     load_policy,
     split_actor_critic_params,
 )
+
+
+def _configured_chunk_limits(config: TrainConfig, device: torch.device) -> tuple[int, int]:
+    """统一解析 learner 和 worker 预合批上限，显式配置优先于设备默认值。"""
+    graph_limit, demand_limit = resolve_chunk_limits(config.arch, device)
+    return config.r3_chunk_size or graph_limit, config.r3_max_demands_per_chunk or demand_limit
 
 
 def _configure_worker_threads() -> None:
@@ -353,7 +360,7 @@ def _bc_warmup_actor_from_btrdr(
     n_mb_target = max(4, int(config.num_minibatches))
 
     if model.arch in _BATCHED_ARCHES:
-        default_chunk_size, max_demands = resolve_chunk_limits(model.arch, device)
+        default_chunk_size, max_demands = _configured_chunk_limits(config, device)
         bc_chunk_size = min(default_chunk_size, max(1, len(bc_samples) // n_mb_target))
         sample_graphs = [s.graph for s in bc_samples]
         spans = _split_graph_indices(
@@ -488,14 +495,24 @@ def _rollout_worker_loop(
         conn.send(("ready", worker_id))
 
         while True:
+            if cfg.profile_collect:
+                # 等待派发属于空闲时间；消息可读后才计权重接收与反序列化。
+                conn.poll(None)
+                receive_start, cpu_start = perf_counter(), process_time()
             msg = conn.recv()
             if msg is None:
                 break
             state_dict_cpu, rollout_steps = msg
+            # perf_counter 跨同一台主机的进程共享时钟，可对齐派发、发送和收齐时间。
+            timing = {} if cfg.profile_collect else None
+            received = perf_counter() if timing is not None else 0.0
             model.load_state_dict(state_dict_cpu)
             collect_start = perf_counter()
-            rollout = collect_rollout(env, model, rollout_steps, cfg, order_rng)
-            collect_seconds = perf_counter() - collect_start
+            rollout = collect_rollout(
+                env, model, rollout_steps, cfg, order_rng, timings=timing,
+            )
+            pack_start = perf_counter()
+            collect_seconds = pack_start - collect_start
             # 合批架构在 worker 侧预合并分块并剥离无用字段，避免主进程 Pipe 单线程反序列化数十万零散对象
             payload = (
                 pack_rollout_for_ipc(
@@ -508,6 +525,14 @@ def _rollout_worker_loop(
                 if cfg.arch in _BATCHED_ARCHES
                 else rollout
             )
+            if timing is not None:
+                timing.update(receive_started_at=receive_start, received_at=received,
+                              weight_receive_s=received-receive_start,
+                              weight_load_s=collect_start-received, pack_s=perf_counter()-pack_start)
+                busy_parts = ("observe_s", "round_graph_s", "sample_critic_s", "env_step_s",
+                              "bootstrap_s", "btrdr_s", "sample_round_s")
+                timing["worker_unattributed_s"] = collect_seconds - sum(timing[k] for k in busy_parts)
+                send_start = perf_counter()
             conn.send(
                 (
                     "ok",
@@ -521,6 +546,12 @@ def _rollout_worker_loop(
                     },
                 )
             )
+            if timing is not None:
+                sent = perf_counter()
+                # 实际 payload 已发送完毕，此时才知道 send 的序列化与阻塞时间。
+                timing.update(ipc_send_s=sent-send_start, sent_at=sent, busy_s=sent-receive_start,
+                              busy_cpu_s=process_time()-cpu_start)
+                conn.send(timing)
     except BaseException as exc:  # pragma: no cover - 仅在子进程异常时将堆栈传回主进程
         conn.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
@@ -552,6 +583,7 @@ class ParallelRolloutPool:
         self._single_env: RoutingEnv | None = None
         self._single_model = None
         self._single_order_rng = None
+        self.last_collect_profile: dict | None = None
 
         if self.num_workers == 1:
             self._single_env = build_env_from_raw(config.seed, self.raw_config)
@@ -574,8 +606,8 @@ class ParallelRolloutPool:
             )
             ctx = multiprocessing.get_context("spawn")
             cfg_dict = asdict(config)
-            pack_chunk_size, pack_max_demands = resolve_chunk_limits(
-                config.arch, _resolve_device(config.device)
+            pack_chunk_size, pack_max_demands = _configured_chunk_limits(
+                config, _resolve_device(config.device)
             )
             try:
                 for wid in range(self.num_workers):
@@ -609,9 +641,18 @@ class ParallelRolloutPool:
                 raise
 
     def collect(
-        self, model: torch.nn.Module, rollout_steps: int
-    ) -> tuple[list[Rollout], list[dict]]:
-        """将当前权重同步到各采样环境并收集 num_workers 条独立串行轨迹。"""
+        self, model: torch.nn.Module, rollout_steps: int | list[int]
+    ) -> tuple[list[Rollout | PackedRollout], list[dict]]:
+        """同步权重并采集独立轨迹；传列表时可为每条轨迹指定不同事件数。"""
+        steps = ([rollout_steps] * self.num_workers if isinstance(rollout_steps, int)
+                 else rollout_steps)
+        if len(steps) != self.num_workers or any(type(n) is not int or n <= 0 for n in steps):
+            raise ValueError("每个 worker 必须有一个正的片段长度")
+        profiling = self.config.profile_collect
+        started = perf_counter() if profiling else 0.0
+        if profiling and self.num_workers == 1:
+            # 进程内路径没有 IPC，当前诊断只对多进程采样定义。
+            raise ValueError("profile_collect 需要至少两个 worker")
         if self.num_workers == 1:
             assert self._single_env is not None and self._single_order_rng is not None
             # 单进程下若主模型在 CUDA，为消除小图单步跨 PCIe 开销且与多进程严格一致，保留 CPU 影子模型采样
@@ -635,7 +676,7 @@ class ParallelRolloutPool:
             rollout = collect_rollout(
                 self._single_env,
                 sample_model,
-                rollout_steps,
+                steps[0],
                 self.config,
                 self._single_order_rng,
             )
@@ -649,20 +690,52 @@ class ParallelRolloutPool:
             return [rollout], [stats]
 
         state_cpu = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-        for conn in self._conns:
-            conn.send((state_cpu, rollout_steps))
+        dispatch_starts = []
+        for conn, length in zip(self._conns, steps):
+            if profiling:
+                dispatch_starts.append(perf_counter())
+            conn.send((state_cpu, length))
+        dispatched = perf_counter() if profiling else 0.0
         # 按先到先收顺序读取 Pipe，收齐后按 wid 还原确定性顺序
         pending = {conn: wid for wid, conn in enumerate(self._conns)}
         rollouts: list = [None] * self.num_workers
         worker_stats: list[dict] = [{} for _ in range(self.num_workers)]
+        wait_s = receive_s = deserialize_s = profile_receive_s = 0.0
         while pending:
-            for conn in mp_connection.wait(pending.keys()):
+            wait_start = perf_counter() if profiling else 0.0
+            ready = mp_connection.wait(pending.keys())
+            if profiling:
+                wait_s += perf_counter() - wait_start
+            for conn in ready:
                 wid = pending.pop(conn)
-                reply = conn.recv()
+                if profiling:
+                    recv_start = perf_counter()
+                    data = conn.recv_bytes()
+                    deserialize_start = perf_counter()
+                    reply = ForkingPickler.loads(data)
+                    received = perf_counter()
+                    del data
+                    receive_s += deserialize_start - recv_start
+                    deserialize_s += received - deserialize_start
+                else:
+                    reply = conn.recv()
                 if not isinstance(reply, tuple) or reply[0] != "ok":
                     raise RuntimeError(f"采样进程 {wid} 运行失败：{reply}")
                 rollouts[wid] = reply[1]
                 worker_stats[wid] = reply[2]
+                if profiling:
+                    timing = conn.recv()
+                    profile_receive_s += perf_counter() - received
+                    timing.update(dispatch_started_at=dispatch_starts[wid], parent_received_at=received)
+                    worker_stats[wid]["profile"] = timing
+        if profiling:
+            wall = perf_counter() - started
+            phases = dict(weight_dispatch_s=dispatched-started, wait_ready_s=wait_s,
+                          receive_bytes_s=receive_s, deserialize_s=deserialize_s,
+                          profile_receive_s=profile_receive_s)
+            self.last_collect_profile = dict(
+                collect_wall_s=wall, **phases,
+                parent_unattributed_s=wall-sum(phases.values()))
         return rollouts, worker_stats
 
     def primary_env_summary(self) -> dict | None:
@@ -735,9 +808,14 @@ def update_mappo_from_rollouts(
     chunk_size: int | None = None,
     epoch_callback=None,
     update_actor: bool = True,
+    actor_cuda_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] | None = None,
 ) -> dict:
     """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
     device = next(model.parameters()).device
+    if actor_cuda_events is not None and (
+        device.type != "cuda" or model.arch not in _BATCHED_ARCHES or not update_actor
+    ):
+        raise ValueError("Actor CUDA 计时需要 CUDA 合批 Actor 更新")
     packed_flags = [isinstance(r, PackedRollout) for r in rollouts]
     is_packed = bool(rollouts) and all(packed_flags)
     if any(packed_flags) and not is_packed:
@@ -827,7 +905,7 @@ def update_mappo_from_rollouts(
         total_flows = len(flat_samples)
 
     # 按架构与设备显存自适应选择分块粒度；显式传入 chunk_size 时优先尊重调用方指定值
-    default_chunk_size, max_demands = resolve_chunk_limits(model.arch, device)
+    default_chunk_size, max_demands = _configured_chunk_limits(config, device)
     eff_chunk_size = default_chunk_size if chunk_size is None else int(chunk_size)
     num_events = len(rewards_all)
     non_empty_ev_ids = [idx for idx, (s, e) in enumerate(event_sample_ranges) if e > s]
@@ -990,6 +1068,10 @@ def update_mappo_from_rollouts(
             event_log_diff_acc = torch.zeros((num_events,), dtype=torch.float32, device=device)
 
             if update_actor:
+                if actor_cuda_events is not None:
+                    # 诊断事件覆盖整个 Actor 区间，调用方在更新结束后统一同步。
+                    actor_start = torch.cuda.Event(enable_timing=True)
+                    actor_start.record()
                 actor_mb_groups = _partition_chunk_indices(len(actor_chunks), config.num_minibatches)
                 for mb_indices in actor_mb_groups:
                     actor_optimizer.zero_grad()
@@ -1058,6 +1140,10 @@ def update_mappo_from_rollouts(
                         )
                     )
                     actor_optimizer.step()
+                if actor_cuda_events is not None:
+                    actor_end = torch.cuda.Event(enable_timing=True)
+                    actor_end.record()
+                    actor_cuda_events.append((actor_start, actor_end))
 
             # 每个 epoch 在末尾汇总全局等价损失、平均梯度范数与裁剪诊断指标
             value_loss_val = (

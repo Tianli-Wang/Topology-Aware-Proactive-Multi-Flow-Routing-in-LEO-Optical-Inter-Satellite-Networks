@@ -79,6 +79,10 @@ class TrainConfig:
     bc_learning_rate: float = 2e-3
     # 前若干次 PPO update 冻结 Actor 仅训练 Critic，防止初期高方差估值冲散 BC 策略
     critic_warmup_updates: int = 0
+    # 诊断默认关闭；两个 R3 分块上限为空时沿用设备自适应规则。
+    profile_collect: bool = False
+    r3_chunk_size: int | None = None
+    r3_max_demands_per_chunk: int | None = None
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -115,6 +119,12 @@ class TrainConfig:
             or self.critic_warmup_updates < 0
         ):
             raise ValueError("critic_warmup_updates 必须是非负整数")
+        for name in ("r3_chunk_size", "r3_max_demands_per_chunk"):
+            value = getattr(self, name)
+            if value is not None and (
+                self.arch != "r3_hetero" or type(value) is not int or value <= 0
+            ):
+                raise ValueError(f"{name} 仅支持 R3，且必须是正整数或 None")
         if not 0 <= self.gae_lambda <= 1 or not 0 < self.clip_epsilon < 1:
             raise ValueError("gae_lambda 或 clip_epsilon 超出有效范围")
         for name in ("learning_rate", "max_grad_norm", "bc_learning_rate"):
@@ -316,7 +326,7 @@ def sample_round(
     return order, actions, samples
 
 
-def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rollout:
+def collect_rollout(env, model, length: int, config=None, order_rng=None, *, timings: dict | None = None) -> Rollout:
     """从当前物理状态继续采样；不 reset，也不因单流完成而截断网络过程。"""
     rollout = Rollout()
     cfg = config or TrainConfig()
@@ -324,7 +334,11 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
         order_rng = random.Random(cfg.order_seed)
     with torch.no_grad():
         # 直接接力 env.step() 返回的 result.snapshot，消除每步重复调用 env.observe()
+        started = perf_counter() if timings is not None else 0.0
         snapshot = env.observe()
+        if timings is not None:
+            timings.update(observe_s=perf_counter()-started, round_graph_s=0.0,
+                           sample_critic_s=0.0, env_step_s=0.0)
         for _ in range(length):
             if cfg.btrdr_candidates:
                 t_cand = perf_counter()
@@ -338,6 +352,7 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 rollout.candidate_gen_ms.append((perf_counter() - t_cand) * 1000.0)
             else:
                 rollout.candidate_gen_ms.append(0.0)
+            started = perf_counter() if timings is not None else 0.0
             use_compact = (
                 (len(snapshot.links) > 500)
                 if cfg.compact_graph is None
@@ -353,9 +368,15 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 readiness_cache=step_readiness_cache,
                 round_cache=round_cache,
             )
+            if timings is not None:
+                now = perf_counter()
+                timings["round_graph_s"] += now - started
+                started = now
             # 集中 Critic 在抽取排列前读取轮首全网图，自然对均匀排列取期望。
             rollout.values.append(float(model.value(graph)))
             t_start = perf_counter()
+            if timings is not None:
+                timings["sample_critic_s"] += t_start - started
             order, actions, samples = sample_round(
                 env,
                 model,
@@ -369,7 +390,10 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
                 round_cache=round_cache,
             )
             rollout.round_decode_ms.append((perf_counter() - t_start) * 1000.0)
+            started = perf_counter() if timings is not None else 0.0
             result = env.step(actions, order=order, discount_rate=cfg.discount_rate)
+            if timings is not None:
+                timings["env_step_s"] += perf_counter() - started
             rollout.flow_samples.append(samples)
             rollout.rewards.append(result.discounted_reward)
             rollout.durations.append(result.duration_s)
@@ -380,6 +404,8 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
             next_snapshot = getattr(result, "snapshot", None)
             snapshot = next_snapshot if next_snapshot is not None else env.observe()
         # 片段截断时利用末端真实下一状态的 Critic 估值补全后续回报（Bootstrap）。
+        # Bootstrap 独立计量，避免掺入逐事件候选生成和轮首图时间。
+        started = perf_counter() if timings is not None else 0.0
         last_snapshot = snapshot
         if cfg.btrdr_candidates:
             last_snapshot = btrdr_candidate_snapshot(
@@ -401,6 +427,12 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None) -> Rol
             compact_edges=use_compact,
         )
         rollout.bootstrap_value = float(model.value(last_graph))
+        if timings is not None:
+            timings["bootstrap_s"] = perf_counter() - started
+            timings["btrdr_s"] = sum(rollout.candidate_gen_ms) / 1000.0
+            timings["sample_round_s"] = sum(rollout.round_decode_ms) / 1000.0
+            timings["sum_k"] = sum(len(samples) for samples in rollout.flow_samples)
+            timings["sum_k2"] = sum(len(samples)**2 for samples in rollout.flow_samples)
     return rollout
 
 
