@@ -35,6 +35,7 @@ from .hetero_model import HeteroFlowActorCritic, build_actor_critic
 from .parallel import (
     _configure_worker_threads,
     build_env_from_raw,
+    calibrate_critic_steady_state_bias,
     update_mappo_from_rollouts,
 )
 from .rollout import Rollout, continuous_time_gae
@@ -66,6 +67,7 @@ class ParallelArbTrainConfig:
     use_lookahead: bool = True
     normalize_advantage: bool = True
     device: str = "auto"
+    critic_steady_state_init: bool = False
 
     def __post_init__(self) -> None:
         if self.device not in ("cpu", "cuda", "auto"):
@@ -76,6 +78,8 @@ class ParallelArbTrainConfig:
                 raise ValueError(f"{name} 必须是正整数")
         if not math.isfinite(self.discount_rate) or self.discount_rate <= 0.0:
             raise ValueError("discount_rate 必须是正有限数")
+        if not isinstance(self.critic_steady_state_init, bool):
+            raise ValueError("critic_steady_state_init 必须是布尔值")
 
 
 def _sample_parallel_arb_round(
@@ -377,6 +381,7 @@ def train_parallel_arb(
                 raise RuntimeError(f"Parallel-Arb 工作进程 {wid} 启动失败：{msg}")
 
     history: list[dict] = []
+    critic_init_stats: dict | None = None
     t_start = perf_counter()
     try:
         with artifacts[1].open("x", encoding="utf-8") as log_file, make_progress(
@@ -405,6 +410,10 @@ def train_parallel_arb(
                         rollouts.append(rep[1])
                         w_stats.append(rep[2])
                 t_collect = perf_counter() - t0
+                if upd == 0 and config.critic_steady_state_init:
+                    critic_init_stats = calibrate_critic_steady_state_bias(
+                        model, rollouts, config.discount_rate
+                    )
                 t1 = perf_counter()
                 metrics = update_mappo_from_rollouts(
                     model,
@@ -455,6 +464,8 @@ def train_parallel_arb(
         "environment_config": env_cfg_dict,
         "scenario_config": sc_cfg_dict,
     }
+    if critic_init_stats is not None:
+        summary["critic_init"] = critic_init_stats
     (output_dir / "config.json").write_text(
         json.dumps({"scenario": sc_cfg_dict, "environment": env_cfg_dict, "training": cfg_dict}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -641,6 +652,7 @@ class CentJointTrainConfig:
     use_lookahead: bool = True
     normalize_advantage: bool = True
     device: str = "auto"
+    critic_steady_state_init: bool = False
 
     def __post_init__(self) -> None:
         if self.device not in ("cpu", "cuda", "auto"):
@@ -649,6 +661,8 @@ class CentJointTrainConfig:
             v = getattr(self, name)
             if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
                 raise ValueError(f"{name} 必须是正整数")
+        if not isinstance(self.critic_steady_state_init, bool):
+            raise ValueError("critic_steady_state_init 必须是布尔值")
 
 
 def _sample_cent_joint_round(
@@ -1076,6 +1090,7 @@ def train_cent_joint(
                 raise RuntimeError(f"Cent-Joint 工作进程 {wid} 启动失败：{msg}")
 
     history: list[dict] = []
+    critic_init_stats: dict | None = None
     t_start = perf_counter()
     try:
         with artifacts[1].open("x", encoding="utf-8") as log_file, make_progress(
@@ -1104,6 +1119,10 @@ def train_cent_joint(
                         rollouts.append(rep[1])
                         w_stats.append(rep[2])
                 t_collect = perf_counter() - t0
+                if upd == 0 and config.critic_steady_state_init:
+                    critic_init_stats = calibrate_critic_steady_state_bias(
+                        model, rollouts, config.discount_rate
+                    )
                 t1 = perf_counter()
                 metrics = _update_cent_joint_from_rollouts(
                     model, actor_opt, critic_opt, actor_params, critic_params, rollouts, config
@@ -1148,6 +1167,8 @@ def train_cent_joint(
         "environment_config": env_cfg_dict,
         "scenario_config": sc_cfg_dict,
     }
+    if critic_init_stats is not None:
+        summary["critic_init"] = critic_init_stats
     (output_dir / "config.json").write_text(
         json.dumps({"scenario": sc_cfg_dict, "environment": env_cfg_dict, "training": cfg_dict}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",

@@ -82,6 +82,93 @@ def _configured_chunk_limits(
     return graph_limit, demand_limit
 
 
+def apply_training_shaping_weights(
+    raw_config: dict,
+    *,
+    switch_weight: float | None = None,
+    pat_start_weight: float | None = None,
+) -> dict:
+    """生成仅用于训练环境采样的配置副本，在不改动原始配置的前提下覆写 switch / pat_start 塑形权重。"""
+    cfg_copy = deepcopy(raw_config)
+    if switch_weight is None and pat_start_weight is None:
+        return cfg_copy
+    env_cfg = dict(cfg_copy.get("environment") or {})
+    weights = dict(env_cfg.get("weights") or {})
+    if switch_weight is not None:
+        weights["switch"] = float(switch_weight)
+    if pat_start_weight is not None:
+        weights["pat_start"] = float(pat_start_weight)
+    env_cfg["weights"] = weights
+    cfg_copy["environment"] = env_cfg
+    return cfg_copy
+
+
+def _restore_unshaped_weights(raw_config: dict, env_config_dict: dict) -> None:
+    """将落盘及检查点中的 environment_config.weights 还原为未含训练塑形的原始环境权重。"""
+    orig_env = raw_config.get("environment") or {}
+    orig_weights = orig_env.get("weights")
+    if isinstance(orig_weights, dict):
+        env_config_dict["weights"] = asdict(CostWeights(**orig_weights))
+    elif isinstance(orig_weights, CostWeights):
+        env_config_dict["weights"] = asdict(orig_weights)
+    else:
+        kind = (raw_config.get("scenario") or {}).get("kind", "small_constellation")
+        if kind == "two_flow":
+            probe = build_env_from_raw(0, raw_config)
+            env_config_dict["weights"] = asdict(probe.config.weights)
+        else:
+            env_config_dict["weights"] = asdict(CostWeights())
+
+
+def calibrate_critic_steady_state_bias(
+    model: torch.nn.Module,
+    rollouts: list,
+    discount_rate: float,
+) -> dict | None:
+    """按首个 rollout 片段的经验物理时间成本率校准 Critic 末层偏置至稳态连续折扣价值。
+
+    在连续时间设定中，真实稳态价值量级约为 r_rate / discount_rate（例如 -2200）。
+    若 Critic 末层偏置从 0 起步，初期存在巨大正向乐观偏差（如 +2200），会导致单步
+    TD 残差随 Δt_n 呈负斜率漂移，诱发策略通过高频无效换路缩短 Δt_n 来套取虚假正优势。
+    因 critic_head[-1] 为无激活线性层，平移偏置与同步平移已采集 rollout 的 values /
+    bootstrap_value 在数值上与从稳态初值直接采样完全等价。
+    """
+    if not rollouts or not math.isfinite(discount_rate) or discount_rate <= 0.0:
+        return None
+    critic_head = getattr(model, "critic_head", None)
+    if critic_head is None or len(critic_head) == 0:
+        return None
+    last_layer = critic_head[-1]
+    if getattr(last_layer, "bias", None) is None:
+        return None
+
+    total_r = sum(float(sum(r.rewards)) for r in rollouts)
+    total_dt = sum(float(sum(r.durations)) for r in rollouts)
+    if total_dt <= 1e-9:
+        return None
+    cur_vals = [float(v) for r in rollouts for v in r.values]
+    if not cur_vals:
+        return None
+
+    reward_rate = total_r / total_dt
+    target_v0 = reward_rate / float(discount_rate)
+    cur_v0 = mean(cur_vals)
+    shift = float(target_v0 - cur_v0)
+
+    with torch.no_grad():
+        last_layer.bias.add_(shift)
+    for r in rollouts:
+        r.values = [float(v) + shift for v in r.values]
+        r.bootstrap_value = float(r.bootstrap_value) + shift
+
+    return {
+        "reward_rate": float(reward_rate),
+        "target_v0": float(target_v0),
+        "cur_v0": float(cur_v0),
+        "shift": float(shift),
+    }
+
+
 def _configure_worker_threads() -> None:
     """强制工作进程内 BLAS 与 PyTorch 单线程运行，防止多进程拉起过多线程争锁。"""
     os.environ["OMP_NUM_THREADS"] = "1"
@@ -263,7 +350,7 @@ def _bc_warmup_actor_from_btrdr(
 
             for fid in order:
                 graph = round_cache.base
-                if graph is None or actions:
+                if graph is None:
                     graph = build_hetero_graph(
                         snap,
                         allow_cancel=True,
@@ -272,6 +359,15 @@ def _bc_warmup_actor_from_btrdr(
                         endpoint_avail_ratios=ep_ratios,
                         readiness_cache=readiness_cache,
                         round_cache=round_cache,
+                    )
+                elif actions:
+                    graph = round_cache.build_substep_graph(
+                        snap,
+                        allow_cancel=True,
+                        use_lookahead=config.use_lookahead,
+                        compact_edges=use_compact,
+                        endpoint_avail_ratios=ep_ratios,
+                        readiness_cache=readiness_cache,
                     )
                 index = graph.flow_ids.index(fid)
                 options = graph.actions[index]
@@ -1503,10 +1599,18 @@ def train_parallel_mappo(
         initial = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
         initial_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
         history: list[dict] = []
+        is_resumed = bool(observer and getattr(observer, "spec", {}).get("parent_run"))
+        critic_init_stats: dict | None = None
 
         t_train_start = perf_counter()
-        with ParallelRolloutPool(
+        # 仅对训练期环境池与 BC 预热施加可选 shaping 权重，原始 raw_config 保留纯净评估口径
+        train_raw = apply_training_shaping_weights(
             raw_config,
+            switch_weight=config.train_switch_weight,
+            pat_start_weight=config.train_pat_start_weight,
+        )
+        with ParallelRolloutPool(
+            train_raw,
             config,
             num_workers=num_workers,
             phase_stride_s=phase_stride_s,
@@ -1517,6 +1621,11 @@ def train_parallel_mappo(
             enabled=show_progress,
         ) as pbar:
             env_config_dict, scenario_config_dict = pool.primary_env_configs()
+            if (
+                config.train_switch_weight is not None
+                or config.train_pat_start_weight is not None
+            ):
+                _restore_unshaped_weights(raw_config, env_config_dict)
             allow_rej = bool(env_config_dict.get("allow_rejection", False))
             bc_warmup_stats: dict | None = None
             if config.bc_warmup_steps > 0:
@@ -1526,7 +1635,7 @@ def train_parallel_mappo(
                 bc_warmup_stats = _bc_warmup_actor_from_btrdr(
                     model,
                     actor_params,
-                    raw_config,
+                    train_raw,
                     config,
                     device,
                     shared_table_spec=shared_spec,
@@ -1548,6 +1657,19 @@ def train_parallel_mappo(
                 t0 = perf_counter()
                 rollouts, worker_stats = pool.collect(model, config.rollout_steps)
                 t_collect = perf_counter() - t0
+                if update_index == 0 and config.critic_steady_state_init and not is_resumed:
+                    critic_init_stats = calibrate_critic_steady_state_bias(
+                        model, rollouts, config.discount_rate
+                    )
+                    if critic_init_stats is not None:
+                        print(
+                            "[critic_init] "
+                            f"reward_rate={critic_init_stats['reward_rate']:.3f}/s "
+                            f"cur_v0={critic_init_stats['cur_v0']:.2f} "
+                            f"target_v0={critic_init_stats['target_v0']:.2f} "
+                            f"shift={critic_init_stats['shift']:.2f}",
+                            flush=True,
+                        )
                 if observer:
                     observer.phase("rollout_completed", update_index + 1)
                     observer.phase("ppo_started", update_index + 1)
@@ -1614,6 +1736,8 @@ def train_parallel_mappo(
         }
         if bc_warmup_stats is not None:
             summary["bc_warmup"] = bc_warmup_stats
+        if critic_init_stats is not None:
+            summary["critic_init"] = critic_init_stats
         if env_sum is not None:
             summary["environment"] = env_sum
         summary["environment_config"] = env_config_dict
@@ -1919,7 +2043,8 @@ def _eval_single_seed_with_env(
     t_eval_start = perf_counter()
     hit_max_steps = False
     if until_s is not None:
-        eff_max_steps = max_steps if max_steps is not None else max(200, int(until_s * 6))
+        # 步数保护上限与 _warmup_env_with_btrdr 保持一致（12x），避免 heavy 高事件率下误触发截尾
+        eff_max_steps = max_steps if max_steps is not None else max(200, int(until_s * 12))
         step_cnt = 0
         while env.time < until_s - 1e-9:
             if step_cnt >= eff_max_steps:

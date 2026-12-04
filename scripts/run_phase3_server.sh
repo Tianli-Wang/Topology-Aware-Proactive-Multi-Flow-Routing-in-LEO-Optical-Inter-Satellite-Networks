@@ -15,7 +15,7 @@ GPU_ID="${GPU_ID:-4}"
 NUMA_NODE="${NUMA_NODE:-1}"
 # 默认采用 preferred 内存策略，避免某节点 page cache 未回收时严格 membind 误触 OOM
 NUMA_MEM_POLICY="${NUMA_MEM_POLICY:-preferred}"
-WORKERS="${WORKERS:-24}"
+WORKERS="${WORKERS:-32}"
 SEEDS="${SEEDS:-7 17 42 73 101}"
 RUN_COMPUTE_DELAY="${RUN_COMPUTE_DELAY:-1}"
 RUN_PROTO_ORDER="${RUN_PROTO_ORDER:-1}"

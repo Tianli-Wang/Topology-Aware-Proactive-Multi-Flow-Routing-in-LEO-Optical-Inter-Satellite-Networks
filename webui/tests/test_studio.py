@@ -28,7 +28,20 @@ def test_training_lifecycle(tmp_path, monkeypatch):
         raise AssertionError(row)
 
     with client() as c:
-        spec = c.get("/api/config/templates").json()["v12_gate2_two_flow"]
+        templates = c.get("/api/config/templates").json()
+        med_spec = templates["medium"]
+        med_spec["training"]["train_switch_weight"] = 0.6
+        med_spec["training"]["train_pat_start_weight"] = 0.3
+        med_spec["training"]["critic_steady_state_init"] = True
+        # 校验 WebUI 严格类型检查可接受浮点型训练 shaping 权重配置
+        assert "medium" in templates
+        from webui.backend.main import Experiment
+        validated_med = main.validated(Experiment(**med_spec))
+        assert validated_med["training"]["train_switch_weight"] == 0.6
+        assert validated_med["training"]["train_pat_start_weight"] == 0.3
+        assert validated_med["training"]["critic_steady_state_init"] is True
+
+        spec = templates["v12_gate2_two_flow"]
         assert (
             c.post(
                 "/api/runs", json=spec, headers={"Origin": "https://example.org"}

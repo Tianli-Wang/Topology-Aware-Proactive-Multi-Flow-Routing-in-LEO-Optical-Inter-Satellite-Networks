@@ -545,9 +545,21 @@ class HeteroFlowActorCritic(nn.Module):
         return self.critic_head(torch.cat([flow_pool, edge_pool, global_feat], dim=-1)).squeeze(-1)
 
     def masked_distribution(
-        self, graph: HeteroGraphInput, flow_index: int, mask: torch.Tensor
+        self,
+        graph: HeteroGraphInput,
+        flow_index: int,
+        mask: torch.Tensor,
+        *,
+        _is_local: bool = False,
     ) -> Categorical:
         """按式(31)–(32)为指定流计算带物理可行性掩码的条件动作概率分布。"""
+        if (
+            not _is_local
+            and not torch.is_grad_enabled()
+            and self.arch == "r3_hetero"
+            and graph.flow_features.shape[0] > 4
+        ):
+            graph, flow_index = extract_local_actor_subgraph(graph, flow_index)
         h_flow, h_path, _ = self.actor_encoder.encode(graph)
         device = h_flow.device
         hf = h_flow[flow_index]
@@ -566,6 +578,103 @@ class HeteroFlowActorCritic(nn.Module):
 
         logits = torch.cat(logit_parts, dim=0)
         return Categorical(logits=logits.masked_fill(~mask.to(device), -torch.inf))
+
+
+def extract_local_actor_subgraph(
+    graph: HeteroGraphInput, flow_index: int
+) -> tuple[HeteroGraphInput, int]:
+    """提取指定流 Actor 推理所需的数学精确依赖局部子图，并返回其局部流下标。
+
+    对 R3 双通路消息传递而言，流 f 的候选打分仅依赖自身候选沿途边、共享同边的
+    竞争需求、共用终端的异向竞争需求，以及这些竞争流自身用于构造 h_g 的候选池；
+    与本流不共享边或终端的远端并发流不参与本流消息聚合，因此子图与全图输出严格等价。
+    """
+    d_flow = graph.demand_flow_idx
+    d_edge = graph.demand_edge_idx
+    edge_terms = graph.edge_terminal_idx
+    dev = d_flow.device
+    num_flows = graph.flow_features.shape[0]
+    num_edges = graph.edge_features.shape[0]
+    num_terms = graph.terminal_features.shape[0]
+
+    own_d_mask = d_flow == flow_index
+    if not bool(own_d_mask.any()) and not bool((graph.path_owner_flow == flow_index).any()):
+        local_graph = HeteroGraphInput(
+            flow_features=graph.flow_features[flow_index : flow_index + 1],
+            path_features=graph.path_features.new_zeros((0, graph.path_features.shape[1])),
+            edge_features=graph.edge_features.new_zeros((0, graph.edge_features.shape[1])),
+            terminal_features=graph.terminal_features.new_zeros((0, graph.terminal_features.shape[1])),
+            global_features=graph.global_features,
+            flow_ids=(graph.flow_ids[flow_index],),
+            actions=(graph.actions[flow_index],),
+            path_owner_flow=graph.path_owner_flow.new_zeros((0,)),
+            path_action_slot=graph.path_action_slot.new_zeros((0,)),
+            pe_path_idx=graph.pe_path_idx.new_zeros((0,)),
+            pe_edge_idx=graph.pe_edge_idx.new_zeros((0,)),
+            pe_demand_idx=graph.pe_demand_idx.new_zeros((0,)),
+            pe_features=graph.pe_features.new_zeros((0, graph.pe_features.shape[1])),
+            demand_flow_idx=d_flow.new_zeros((0,)),
+            demand_edge_idx=d_edge.new_zeros((0,)),
+            edge_terminal_idx=edge_terms.new_zeros((0, 2)),
+            flow_counts=graph.flow_counts,
+            has_cancel=(graph.has_cancel[flow_index],),
+        )
+        return local_graph, 0
+
+    own_edge_mask = torch.zeros((num_edges,), dtype=torch.bool, device=dev)
+    own_edge_mask[d_edge[own_d_mask]] = True
+    if num_terms > 0:
+        own_term_mask = torch.zeros((num_terms,), dtype=torch.bool, device=dev)
+        own_term_mask[edge_terms[own_edge_mask].reshape(-1)] = True
+        keep_d_mask = (
+            own_d_mask
+            | own_edge_mask[d_edge]
+            | own_term_mask[edge_terms[d_edge, 0]]
+            | own_term_mask[edge_terms[d_edge, 1]]
+        )
+    else:
+        keep_d_mask = own_d_mask | own_edge_mask[d_edge]
+
+    keep_f_mask = torch.zeros((num_flows,), dtype=torch.bool, device=dev)
+    keep_f_mask[flow_index] = True
+    keep_f_mask[d_flow[keep_d_mask]] = True
+
+    keep_p_mask = keep_f_mask[graph.path_owner_flow]
+    keep_pe_mask = keep_d_mask[graph.pe_demand_idx]
+    keep_e_mask = torch.zeros((num_edges,), dtype=torch.bool, device=dev)
+    keep_e_mask[d_edge[keep_d_mask]] = True
+    keep_t_mask = torch.zeros((num_terms,), dtype=torch.bool, device=dev)
+    if num_terms > 0:
+        keep_t_mask[edge_terms[keep_e_mask].reshape(-1)] = True
+
+    f_map = keep_f_mask.long().cumsum(0) - 1
+    p_map = keep_p_mask.long().cumsum(0) - 1
+    e_map = keep_e_mask.long().cumsum(0) - 1
+    d_map = keep_d_mask.long().cumsum(0) - 1
+    t_map = keep_t_mask.long().cumsum(0) - 1
+
+    kept_f_indices = torch.nonzero(keep_f_mask, as_tuple=False).squeeze(-1).tolist()
+    local_graph = HeteroGraphInput(
+        flow_features=graph.flow_features[keep_f_mask],
+        path_features=graph.path_features[keep_p_mask],
+        edge_features=graph.edge_features[keep_e_mask],
+        terminal_features=graph.terminal_features[keep_t_mask],
+        global_features=graph.global_features,
+        flow_ids=tuple(graph.flow_ids[i] for i in kept_f_indices),
+        actions=tuple(graph.actions[i] for i in kept_f_indices),
+        path_owner_flow=f_map[graph.path_owner_flow[keep_p_mask]],
+        path_action_slot=graph.path_action_slot[keep_p_mask],
+        pe_path_idx=p_map[graph.pe_path_idx[keep_pe_mask]],
+        pe_edge_idx=e_map[graph.pe_edge_idx[keep_pe_mask]],
+        pe_demand_idx=d_map[graph.pe_demand_idx[keep_pe_mask]],
+        pe_features=graph.pe_features[keep_pe_mask],
+        demand_flow_idx=f_map[d_flow[keep_d_mask]],
+        demand_edge_idx=e_map[d_edge[keep_d_mask]],
+        edge_terminal_idx=t_map[edge_terms[keep_e_mask]],
+        flow_counts=graph.flow_counts,
+        has_cancel=tuple(graph.has_cancel[i] for i in kept_f_indices),
+    )
+    return local_graph, int(f_map[flow_index])
 
 
 def build_actor_critic(

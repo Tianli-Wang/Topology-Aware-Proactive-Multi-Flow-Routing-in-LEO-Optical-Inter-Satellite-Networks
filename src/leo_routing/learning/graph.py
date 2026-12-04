@@ -306,6 +306,29 @@ class RoundGraphCache:
         self.base = None
         self.base_edges = ()
         self.acted = set()
+        # 增量张量缓存：在首次构建轮首图后保留不可变基线映射与工作张量，仅重算受影响脏行
+        self.base_edge_to_idx: dict = {}
+        self.base_terminals: tuple = ()
+        self.base_term_to_idx: dict = {}
+        self.base_flow_to_idx: dict[int, int] = {}
+        self.base_path_keys: list[tuple[int, tuple]] = []
+        self.base_path_to_idx: dict[tuple[int, tuple], int] = {}
+        self.base_ep_ratios: dict[int, float] | None = None
+        self.base_allow_cancel: bool = True
+        self.base_use_lookahead: bool = True
+        self.base_compact_edges: bool = False
+        self.cur_flow_features: torch.Tensor | None = None
+        self.cur_path_features: torch.Tensor | None = None
+        self.cur_edge_features: torch.Tensor | None = None
+        self.cur_terminal_features: torch.Tensor | None = None
+        self.cur_has_cancel: list[bool] = []
+        self.cur_actions: list[tuple[Action, ...]] = []
+        self.dirty_flows: set[int] = set()
+        self.dirty_edges: set = set()
+        self.dirty_paths: set[tuple[int, tuple]] = set()
+        self.dirty_terminals: set[tuple[int, int]] = set()
+        self.topology_overflow: bool = False
+        self._pending_mask: torch.Tensor | None = None
         for fid, flow in snapshot.flows.items():
             for edge in flow.target_path or ():
                 self.targets_by_edge[edge].add(fid)
@@ -313,10 +336,14 @@ class RoundGraphCache:
     def advance(self, before: Snapshot, after: Snapshot, fid: int):
         """轮内预演只改动该流新旧引用上的资源，其他流的路径行可直接复用。"""
         self.acted.add(fid)
+        f_idx = self.base_flow_to_idx.get(fid)
+        if f_idx is not None and self._pending_mask is not None:
+            self._pending_mask[f_idx] = False
         old, new = before.flows[fid], after.flows[fid]
         if before is after:
             return
         self.flow_rows.pop(fid, None)
+        self.dirty_flows.add(fid)
         for edge in new.target_path or ():
             self.targets_by_edge[edge].add(fid)
         edges = set(old.service_path or ()).union(old.target_path or (),
@@ -327,10 +354,20 @@ class RoundGraphCache:
                     and before.active_slots.get(edge) == after.active_slots.get(edge)):
                 continue
             self.edge_rows.pop(edge, None)
+            if self.base is not None:
+                if edge not in self.base_edge_to_idx:
+                    self.topology_overflow = True
+                else:
+                    self.dirty_edges.add(edge)
+                    self.dirty_terminals.update(edge.endpoints)
             for key in self.paths_by_edge[edge]:
                 self.path_rows.pop(key, None)
+                if self.base is not None:
+                    self.dirty_paths.add(key)
             for owner in self.targets_by_edge[edge]:
                 self.flow_rows.pop(owner, None)
+                if self.base is not None:
+                    self.dirty_flows.add(owner)
 
     def relations(self, edge_to_idx):
         """从轮首图筛去已决策流的候选关联，再映射到当前紧凑图的连续编号。"""
@@ -350,6 +387,409 @@ class RoundGraphCache:
             demand_flow_idx=base.demand_flow_idx[demands],
             demand_edge_idx=edge_map[base.demand_edge_idx[demands]],
         )
+
+    def _sync_dirty(
+        self,
+        snapshot: Snapshot,
+        *,
+        use_lookahead: bool,
+        allow_cancel: bool,
+        compact_edges: bool,
+        endpoint_avail_ratios: dict[int, float] | None,
+        readiness_cache: dict | None,
+    ) -> None:
+        """同步并仅克隆重算本步前产生变化的终端、物理边、业务流与候选路径特征行。"""
+        if not (self.dirty_terminals or self.dirty_edges or self.dirty_flows or self.dirty_paths):
+            return
+        base = self.base
+        horizon = max(snapshot.horizon, 1e-6)
+        channel_slots = snapshot.channel_slots if snapshot.channel_slots is not None else 4
+        slot_denom = max(channel_slots, 1)
+
+        # 1) 仅当存在脏终端时扫描在占终端并更新终端占用标志位（第 0 列）
+        if self.dirty_terminals:
+            if len(snapshot.links) > 500 and (compact_edges or self.base_compact_edges):
+                occ_terms = {
+                    t
+                    for e in snapshot.occupied_slots
+                    if e in snapshot.links and snapshot.links[e].status != LinkStatus.OFF
+                    for t in e.endpoints
+                }
+            else:
+                occ_terms = {
+                    t
+                    for e, st in snapshot.links.items()
+                    if st.status != LinkStatus.OFF
+                    for t in e.endpoints
+                }
+            new_term = self.cur_terminal_features.clone()
+            for t in self.dirty_terminals:
+                t_idx = self.base_term_to_idx.get(t)
+                if t_idx is not None:
+                    new_term[t_idx, 0] = 1.0 if t in occ_terms else 0.0
+            self.cur_terminal_features = new_term
+            self.dirty_terminals.clear()
+
+        # 2) 仅重算脏物理边行
+        if self.dirty_edges:
+            new_edge = self.cur_edge_features.clone()
+            for e in self.dirty_edges:
+                e_idx = self.base_edge_to_idx.get(e)
+                if e_idx is None:
+                    continue
+                state = snapshot.links[e]
+                avail = bool(snapshot.available.get(e, False))
+                used = snapshot.occupied_slots.get(e, 0)
+                srv = snapshot.active_slots.get(e, 0)
+                desc = snapshot.pat_descriptors.get(e)
+                elapsed = snapshot.pat_elapsed_s.get(e, 0.0) if state.status == LinkStatus.PAT else 0.0
+                omega = max(0.0, snapshot.angular_rate_rad_s.get(e, 0.0))
+                lifetime = snapshot.future_lifetime.get(e, 0.0) if use_lookahead else 0.0
+                row = [
+                    float(state.status == LinkStatus.OFF),
+                    float(state.status == LinkStatus.PAT),
+                    float(state.status == LinkStatus.ACTIVE),
+                    math.log1p(elapsed),
+                    min(state.remaining_pat / horizon, 10.0),
+                    desc.scan_success_prob if desc is not None else 1.0,
+                    snapshot.distance_m.get(e, 0.0) / 1e7,
+                    math.log1p(omega * 1000.0),
+                    srv / slot_denom,
+                    used / slot_denom,
+                    max(0, channel_slots - used) / slot_denom,
+                    min(lifetime / horizon, 1.0),
+                    float(avail),
+                    float(e.i in snapshot.ground_nodes or e.j in snapshot.ground_nodes),
+                ]
+                self.edge_rows[e] = row
+                new_edge[e_idx] = torch.tensor(row, dtype=torch.float32)
+            self.cur_edge_features = new_edge
+            self.dirty_edges.clear()
+
+        # 3) 仅重算脏业务流特征行与动作列表
+        if self.dirty_flows:
+            new_flow = self.cur_flow_features.clone()
+            for fid in self.dirty_flows:
+                f_idx = self.base_flow_to_idx.get(fid)
+                if f_idx is None:
+                    continue
+                flow = snapshot.flows[fid]
+                if endpoint_avail_ratios is not None:
+                    src_ratio = endpoint_avail_ratios.get(flow.source, 0.0)
+                    dst_ratio = endpoint_avail_ratios.get(flow.destination, 0.0)
+                elif self.base_ep_ratios is not None:
+                    src_ratio = self.base_ep_ratios.get(flow.source, 0.0)
+                    dst_ratio = self.base_ep_ratios.get(flow.destination, 0.0)
+                else:
+                    src_ratio = float(self.cur_flow_features[f_idx, 8])
+                    dst_ratio = float(self.cur_flow_features[f_idx, 9])
+                if flow.service_path and use_lookahead:
+                    srv_min_life = min(snapshot.future_lifetime.get(e, 0.0) for e in flow.service_path)
+                    srv_life_norm = min(srv_min_life / horizon, 1.0)
+                else:
+                    srv_life_norm = 0.0
+                if flow.target_path:
+                    tar_readiness = _cached_path_readiness(
+                        snapshot,
+                        flow.target_path,
+                        use_lookahead=use_lookahead,
+                        readiness_cache=readiness_cache,
+                    )
+                    tar_life_norm = min(tar_readiness["min_lifetime_s"] / horizon, 1.0)
+                    tar_ready_prob = tar_readiness["ready_prob"]
+                    tar_exp_ready_log = math.log1p(tar_readiness["expected_ready_s"])
+                    tar_p90_ready_log = math.log1p(tar_readiness["p90_ready_s"])
+                else:
+                    tar_life_norm = 0.0
+                    tar_ready_prob = 0.0
+                    tar_exp_ready_log = 0.0
+                    tar_p90_ready_log = 0.0
+                row = [
+                    flow.remaining_data / flow.total_data,
+                    math.log1p(flow.rate) / 20.0,
+                    math.log1p(max(flow.remaining_data / flow.rate, 0.0)),
+                    math.log1p(max(snapshot.time - flow.arrival_time, 0.0)),
+                    float(flow.service_path is None and not flow.ever_served),
+                    float(flow.service_path is not None),
+                    float(flow.service_path is None and flow.ever_served),
+                    float(flow.target_path is not None),
+                    src_ratio,
+                    dst_ratio,
+                    srv_life_norm,
+                    tar_life_norm,
+                    tar_ready_prob,
+                    tar_exp_ready_log,
+                    tar_p90_ready_log,
+                ]
+                self.flow_rows[fid] = row
+                new_flow[f_idx] = torch.tensor(row, dtype=torch.float32)
+
+                can_cancel = bool(allow_cancel and flow.target_path is not None)
+                self.cur_has_cancel[f_idx] = can_cancel
+                opts: list[Action] = [Action.keep()]
+                if can_cancel:
+                    opts.append(Action.cancel())
+                if fid not in self.acted:
+                    opts.extend(a for a in base.actions[f_idx] if a.path)
+                self.cur_actions[f_idx] = tuple(opts)
+            self.cur_flow_features = new_flow
+            self.dirty_flows.clear()
+
+        # 4) 仅重算未决流的脏候选路径特征行
+        if self.dirty_paths:
+            pending_dirty = [
+                (fid, path) for (fid, path) in self.dirty_paths if fid not in self.acted
+            ]
+            if pending_dirty:
+                new_path = self.cur_path_features.clone()
+                for key in pending_dirty:
+                    p_idx = self.base_path_to_idx.get(key)
+                    if p_idx is None:
+                        continue
+                    fid, path = key
+                    flow = snapshot.flows[fid]
+                    srv_set = set(flow.service_path or ())
+                    tar_set = set(flow.target_path or ())
+                    hops = len(path)
+                    denom = max(hops, 1)
+                    dist_sum = sum(snapshot.distance_m.get(e, 0.0) for e in path)
+                    lat_s = dist_sum / snapshot.light_speed + hops * snapshot.relay_processing_s
+                    readiness = _cached_path_readiness(
+                        snapshot,
+                        path,
+                        use_lookahead=use_lookahead,
+                        readiness_cache=readiness_cache,
+                    )
+                    min_rem_cap = min(
+                        max(0, channel_slots - snapshot.occupied_slots.get(e, 0)) / slot_denom
+                        for e in path
+                    )
+                    row = [
+                        hops / 10.0,
+                        dist_sum / 1e7,
+                        lat_s,
+                        sum(snapshot.links[e].status == LinkStatus.ACTIVE for e in path) / denom,
+                        sum(snapshot.links[e].status == LinkStatus.PAT for e in path) / denom,
+                        sum(snapshot.links[e].status == LinkStatus.OFF for e in path) / denom,
+                        min_rem_cap,
+                        readiness["ready_prob"],
+                        math.log1p(readiness["expected_ready_s"]),
+                        math.log1p(readiness["p90_ready_s"]),
+                        min(readiness["min_lifetime_s"] / horizon, 1.0),
+                        float(all(snapshot.links[e].status == LinkStatus.ACTIVE for e in path)),
+                        float(any(e in srv_set for e in path)),
+                        float(any(e in tar_set for e in path)),
+                    ]
+                    self.path_rows[key] = row
+                    new_path[p_idx] = torch.tensor(row, dtype=torch.float32)
+                self.cur_path_features = new_path
+            self.dirty_paths.clear()
+
+    def build_substep_graph(
+        self,
+        snapshot: Snapshot,
+        *,
+        allow_cancel: bool = True,
+        use_lookahead: bool = True,
+        compact_edges: bool = False,
+        endpoint_avail_ratios: dict[int, float] | None = None,
+        readiness_cache: dict | None = None,
+    ) -> HeteroGraphInput:
+        """按轮内脏标记增量更新特征张量，并以纯张量切片组装当前子步异构图。
+
+        在千星并发下，绝大多数流选路为 KEEP（零脏行）或仅改动少量物理边与路径，
+        本方法跳过全图边收集、排序与逐跳循环，并仅对有脏行的张量执行 clone 后覆写，
+        保证已写入先前 FlowSample 的特征张量严格不可变。
+        """
+        if (
+            self.base is None
+            or self.topology_overflow
+            or allow_cancel != self.base_allow_cancel
+            or use_lookahead != self.base_use_lookahead
+        ):
+            return build_hetero_graph(
+                snapshot,
+                allow_cancel=allow_cancel,
+                use_lookahead=use_lookahead,
+                compact_edges=compact_edges,
+                endpoint_avail_ratios=endpoint_avail_ratios,
+                readiness_cache=readiness_cache,
+                round_cache=self,
+            )
+
+        base = self.base
+        self._sync_dirty(
+            snapshot,
+            use_lookahead=use_lookahead,
+            allow_cancel=allow_cancel,
+            compact_edges=compact_edges,
+            endpoint_avail_ratios=endpoint_avail_ratios,
+            readiness_cache=readiness_cache,
+        )
+
+        # 纯张量切片移除已决策流的候选路径与需求关联，直接复用基础物理边和终端张量
+        pending = (
+            self._pending_mask
+            if self._pending_mask is not None
+            else torch.tensor([fid not in self.acted for fid in base.flow_ids], dtype=torch.bool)
+        )
+        paths_mask = pending[base.path_owner_flow]
+        demands_mask = pending[base.demand_flow_idx]
+        hops_mask = paths_mask[base.pe_path_idx]
+        return HeteroGraphInput(
+            flow_features=self.cur_flow_features,
+            path_features=self.cur_path_features[paths_mask],
+            edge_features=self.cur_edge_features,
+            terminal_features=self.cur_terminal_features,
+            global_features=base.global_features,
+            flow_ids=base.flow_ids,
+            actions=tuple(self.cur_actions),
+            path_owner_flow=base.path_owner_flow[paths_mask],
+            path_action_slot=base.path_action_slot[paths_mask],
+            pe_path_idx=(paths_mask.long().cumsum(0) - 1)[base.pe_path_idx[hops_mask]],
+            pe_edge_idx=base.pe_edge_idx[hops_mask],
+            pe_demand_idx=(demands_mask.long().cumsum(0) - 1)[base.pe_demand_idx[hops_mask]],
+            pe_features=base.pe_features[hops_mask],
+            demand_flow_idx=base.demand_flow_idx[demands_mask],
+            demand_edge_idx=base.demand_edge_idx[demands_mask],
+            edge_terminal_idx=base.edge_terminal_idx,
+            flow_counts=base.flow_counts,
+            has_cancel=tuple(self.cur_has_cancel),
+        )
+
+    def build_local_substep_graph(
+        self,
+        snapshot: Snapshot,
+        flow_index: int,
+        *,
+        allow_cancel: bool = True,
+        use_lookahead: bool = True,
+        compact_edges: bool = False,
+        endpoint_avail_ratios: dict[int, float] | None = None,
+        readiness_cache: dict | None = None,
+    ) -> tuple[HeteroGraphInput, int]:
+        """在评估期一步完成“未决流过滤 + 指定流 R3 局部子图直出”，跳过全图中间切片与二次提取。"""
+        if (
+            self.base is None
+            or self.topology_overflow
+            or allow_cancel != self.base_allow_cancel
+            or use_lookahead != self.base_use_lookahead
+        ):
+            return (
+                self.build_substep_graph(
+                    snapshot,
+                    allow_cancel=allow_cancel,
+                    use_lookahead=use_lookahead,
+                    compact_edges=compact_edges,
+                    endpoint_avail_ratios=endpoint_avail_ratios,
+                    readiness_cache=readiness_cache,
+                ),
+                flow_index,
+            )
+
+        base = self.base
+        self._sync_dirty(
+            snapshot,
+            use_lookahead=use_lookahead,
+            allow_cancel=allow_cancel,
+            compact_edges=compact_edges,
+            endpoint_avail_ratios=endpoint_avail_ratios,
+            readiness_cache=readiness_cache,
+        )
+
+        pending = (
+            self._pending_mask
+            if self._pending_mask is not None
+            else torch.tensor([fid not in self.acted for fid in base.flow_ids], dtype=torch.bool)
+        )
+        d_flow = base.demand_flow_idx
+        d_edge = base.demand_edge_idx
+        edge_terms = base.edge_terminal_idx
+        dev = d_flow.device
+        num_flows = self.cur_flow_features.shape[0]
+        num_edges = self.cur_edge_features.shape[0]
+        num_terms = self.cur_terminal_features.shape[0]
+
+        d_pending = pending[d_flow]
+        own_d = d_pending & (d_flow == flow_index)
+        p_pending = pending[base.path_owner_flow]
+        if not bool(own_d.any()) and not bool((p_pending & (base.path_owner_flow == flow_index)).any()):
+            local_graph = HeteroGraphInput(
+                flow_features=self.cur_flow_features[flow_index : flow_index + 1],
+                path_features=self.cur_path_features.new_zeros((0, self.cur_path_features.shape[1])),
+                edge_features=self.cur_edge_features.new_zeros((0, self.cur_edge_features.shape[1])),
+                terminal_features=self.cur_terminal_features.new_zeros((0, self.cur_terminal_features.shape[1])),
+                global_features=base.global_features,
+                flow_ids=(base.flow_ids[flow_index],),
+                actions=(self.cur_actions[flow_index],),
+                path_owner_flow=base.path_owner_flow.new_zeros((0,)),
+                path_action_slot=base.path_action_slot.new_zeros((0,)),
+                pe_path_idx=base.pe_path_idx.new_zeros((0,)),
+                pe_edge_idx=base.pe_edge_idx.new_zeros((0,)),
+                pe_demand_idx=base.pe_demand_idx.new_zeros((0,)),
+                pe_features=base.pe_features.new_zeros((0, base.pe_features.shape[1])),
+                demand_flow_idx=d_flow.new_zeros((0,)),
+                demand_edge_idx=d_edge.new_zeros((0,)),
+                edge_terminal_idx=edge_terms.new_zeros((0, 2)),
+                flow_counts=base.flow_counts,
+                has_cancel=(self.cur_has_cancel[flow_index],),
+            )
+            return local_graph, 0
+
+        own_edge_mask = torch.zeros((num_edges,), dtype=torch.bool, device=dev)
+        own_edge_mask[d_edge[own_d]] = True
+        if num_terms > 0:
+            own_term_mask = torch.zeros((num_terms,), dtype=torch.bool, device=dev)
+            own_term_mask[edge_terms[own_edge_mask].reshape(-1)] = True
+            keep_d = d_pending & (
+                own_d
+                | own_edge_mask[d_edge]
+                | own_term_mask[edge_terms[d_edge, 0]]
+                | own_term_mask[edge_terms[d_edge, 1]]
+            )
+        else:
+            keep_d = d_pending & (own_d | own_edge_mask[d_edge])
+
+        keep_f = torch.zeros((num_flows,), dtype=torch.bool, device=dev)
+        keep_f[flow_index] = True
+        keep_f[d_flow[keep_d]] = True
+
+        keep_p = p_pending & keep_f[base.path_owner_flow]
+        keep_pe = keep_d[base.pe_demand_idx]
+        keep_e = torch.zeros((num_edges,), dtype=torch.bool, device=dev)
+        keep_e[d_edge[keep_d]] = True
+        keep_t = torch.zeros((num_terms,), dtype=torch.bool, device=dev)
+        if num_terms > 0:
+            keep_t[edge_terms[keep_e].reshape(-1)] = True
+
+        f_map = keep_f.long().cumsum(0) - 1
+        p_map = keep_p.long().cumsum(0) - 1
+        e_map = keep_e.long().cumsum(0) - 1
+        d_map = keep_d.long().cumsum(0) - 1
+        t_map = keep_t.long().cumsum(0) - 1
+
+        kept_f_indices = torch.nonzero(keep_f, as_tuple=False).squeeze(-1).tolist()
+        local_graph = HeteroGraphInput(
+            flow_features=self.cur_flow_features[keep_f],
+            path_features=self.cur_path_features[keep_p],
+            edge_features=self.cur_edge_features[keep_e],
+            terminal_features=self.cur_terminal_features[keep_t],
+            global_features=base.global_features,
+            flow_ids=tuple(base.flow_ids[i] for i in kept_f_indices),
+            actions=tuple(self.cur_actions[i] for i in kept_f_indices),
+            path_owner_flow=f_map[base.path_owner_flow[keep_p]],
+            path_action_slot=base.path_action_slot[keep_p],
+            pe_path_idx=p_map[base.pe_path_idx[keep_pe]],
+            pe_edge_idx=e_map[base.pe_edge_idx[keep_pe]],
+            pe_demand_idx=d_map[base.pe_demand_idx[keep_pe]],
+            pe_features=base.pe_features[keep_pe],
+            demand_flow_idx=f_map[d_flow[keep_d]],
+            demand_edge_idx=e_map[d_edge[keep_d]],
+            edge_terminal_idx=t_map[edge_terms[keep_e]],
+            flow_counts=base.flow_counts,
+            has_cancel=tuple(self.cur_has_cancel[i] for i in kept_f_indices),
+        )
+        return local_graph, int(f_map[flow_index])
 
 
 def build_hetero_graph(
@@ -519,6 +959,7 @@ def build_hetero_graph(
     demand_map: dict[tuple[int, int], int] = {}
     demand_flow_idx: list[int] = []
     demand_edge_idx: list[int] = []
+    path_keys: list[tuple[int, tuple]] = []
 
     for f_idx, (fid, flow) in enumerate(sorted(snapshot.flows.items())):
         flow_ids.append(fid)
@@ -636,6 +1077,8 @@ def build_hetero_graph(
                         for edge in path:
                             round_cache.paths_by_edge[edge].add(key)
             path_rows.append(row)
+            if round_cache is not None and round_cache.base is None:
+                path_keys.append(key)
             # 候选路径只会随已决策流退出，余下路径的逐跳关系沿用轮首表。
             if round_cache is not None and round_cache.base is not None:
                 continue
@@ -715,4 +1158,23 @@ def build_hetero_graph(
     if round_cache is not None and round_cache.base is None:
         round_cache.base = graph
         round_cache.base_edges = tuple(edge_to_idx)
+        round_cache.base_edge_to_idx = dict(edge_to_idx)
+        round_cache.base_terminals = tuple(sorted_terminals)
+        round_cache.base_term_to_idx = dict(terminal_to_idx)
+        round_cache.base_flow_to_idx = {fid: idx for idx, fid in enumerate(flow_ids)}
+        round_cache.base_path_keys = path_keys
+        round_cache.base_path_to_idx = {k: idx for idx, k in enumerate(path_keys)}
+        round_cache.base_ep_ratios = ep_ratios
+        round_cache.base_allow_cancel = allow_cancel
+        round_cache.base_use_lookahead = use_lookahead
+        round_cache.base_compact_edges = compact_edges
+        round_cache.cur_flow_features = graph.flow_features
+        round_cache.cur_path_features = graph.path_features
+        round_cache.cur_edge_features = graph.edge_features
+        round_cache.cur_terminal_features = graph.terminal_features
+        round_cache.cur_has_cancel = list(graph.has_cancel)
+        round_cache.cur_actions = list(graph.actions)
+        round_cache._pending_mask = torch.tensor(
+            [fid not in round_cache.acted for fid in flow_ids], dtype=torch.bool
+        )
     return graph

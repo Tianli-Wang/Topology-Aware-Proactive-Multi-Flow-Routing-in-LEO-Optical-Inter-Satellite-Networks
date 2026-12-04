@@ -683,3 +683,284 @@ def test_r3_port_cache_and_coalesce_equivalence(clip_mode):
     ):
         assert diag_o[key] == pytest.approx(diag_b[key], abs=1e-5, rel=1e-5), key
     assert diag_o["clip_fraction_by_k"] == diag_b["clip_fraction_by_k"]
+
+
+def test_train_shaping_weights_isolated_from_checkpoint_and_eval(tmp_path):
+    """验证训练期 shaping 权重仅作用于训练采样，不泄露至落盘配置、检查点与评估口径。"""
+    import json
+    from leo_routing.learning.parallel import apply_training_shaping_weights, train_parallel_mappo
+
+    with pytest.raises(ValueError):
+        TrainConfig(train_switch_weight=-0.1)
+    with pytest.raises(ValueError):
+        TrainConfig(train_pat_start_weight=float("nan"))
+    with pytest.raises(ValueError):
+        TrainConfig(train_switch_weight=True)
+
+    raw_cfg = {
+        "scenario": {
+            "kind": "two_flow",
+            "mode": "contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "hold_q_s": 6.0,
+            "backup_d_s": 5.0,
+            "channel_slots": 4,
+            "repeat_interval_s": 15.0,
+        },
+        "environment": {
+            "event_driven": True,
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "allow_rejection": False,
+            "weights": {
+                "waiting": 1.0,
+                "interruption": 2.0,
+                "latency": 0.0,
+                "rejection": 0.0,
+                "switch": 0.0,
+                "pat_start": 0.0,
+                "invalid": 0.0,
+            },
+        },
+    }
+    shaped = apply_training_shaping_weights(raw_cfg, switch_weight=0.6, pat_start_weight=0.3)
+    assert raw_cfg["environment"]["weights"]["switch"] == 0.0
+    assert raw_cfg["environment"]["weights"]["pat_start"] == 0.0
+    assert shaped["environment"]["weights"]["switch"] == 0.6
+    assert shaped["environment"]["weights"]["pat_start"] == 0.3
+
+    cfg = TrainConfig(
+        rollout_steps=4,
+        updates=1,
+        epochs=1,
+        hidden_dim=16,
+        arch="r3_hetero",
+        device="cpu",
+        train_switch_weight=0.6,
+        train_pat_start_weight=0.3,
+    )
+    out_dir = tmp_path / "train_shaping_isolated"
+    summary = train_parallel_mappo(raw_cfg, cfg, out_dir, num_workers=1)
+    assert summary["environment_config"]["weights"]["switch"] == 0.0
+    assert summary["environment_config"]["weights"]["pat_start"] == 0.0
+
+    saved_cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert saved_cfg["environment"]["weights"]["switch"] == 0.0
+    assert saved_cfg["environment"]["weights"]["pat_start"] == 0.0
+    assert saved_cfg["training"]["train_switch_weight"] == 0.6
+    assert saved_cfg["training"]["train_pat_start_weight"] == 0.3
+
+    ckpt = torch.load(out_dir / "checkpoint.pt", map_location="cpu", weights_only=True)
+    assert ckpt["environment_config"]["weights"]["switch"] == 0.0
+    assert ckpt["environment_config"]["weights"]["pat_start"] == 0.0
+
+
+def test_critic_steady_state_bias_calibration(tmp_path):
+    """验证稳态 Critic 偏置预校准：精确平移 Critic 输出、保持与重新前向数值等价，并正常落盘 summary。"""
+    from leo_routing.learning.parallel import (
+        calibrate_critic_steady_state_bias,
+        collect_rollout,
+        train_parallel_mappo,
+    )
+
+    e0 = Edge(0, 0, 1, 0)
+    env = make_round_env({e0: 1}, flows=[task(0), task(1)], heartbeat=1)
+    torch.manual_seed(11)
+    model = HeteroFlowActorCritic(hidden_dim=16, arch="r3_hetero")
+    cfg = TrainConfig(
+        rollout_steps=4,
+        updates=1,
+        epochs=1,
+        hidden_dim=16,
+        discount_rate=0.01,
+        critic_steady_state_init=True,
+        device="cpu",
+    )
+    rollout = collect_rollout(env, model, 4, cfg, random.Random(5))
+    vals_before = list(rollout.values)
+    boot_before = float(rollout.bootstrap_value)
+
+    info = calibrate_critic_steady_state_bias(model, [rollout], cfg.discount_rate)
+    assert info is not None
+    shift = info["shift"]
+    expected_target = (sum(rollout.rewards) / sum(rollout.durations)) / cfg.discount_rate
+    assert info["target_v0"] == pytest.approx(expected_target, rel=1e-6)
+    assert rollout.bootstrap_value == pytest.approx(boot_before + shift, abs=1e-5)
+
+    with torch.no_grad():
+        for g, vb, va in zip(rollout.graphs, vals_before, rollout.values):
+            assert va == pytest.approx(vb + shift, abs=1e-5)
+            re_val = float(model.value(g))
+            assert re_val == pytest.approx(va, abs=1e-4)
+
+    raw_cfg = {
+        "scenario": {
+            "kind": "two_flow",
+            "mode": "contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "hold_q_s": 6.0,
+            "backup_d_s": 5.0,
+            "channel_slots": 4,
+            "repeat_interval_s": 15.0,
+        },
+        "environment": {
+            "event_driven": True,
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "allow_rejection": False,
+        },
+    }
+    out_dir = tmp_path / "train_critic_init"
+    summary = train_parallel_mappo(raw_cfg, cfg, out_dir, num_workers=1)
+    assert "critic_init" in summary
+    assert math.isfinite(summary["critic_init"]["target_v0"])
+    assert math.isfinite(summary["critic_init"]["shift"])
+
+
+@pytest.mark.parametrize(
+    "arch,ablate_share,ablate_port",
+    [
+        ("r3_hetero", False, False),
+        ("r3_hetero", True, False),
+        ("r3_hetero", False, True),
+        ("r2_attention", False, False),
+    ],
+)
+def test_substep_graph_and_local_actor_equivalence(arch, ablate_share, ablate_port):
+    """验证增量张量子步图与 R3 精确局部子图推理在多流 ROUTE/CANCEL/KEEP 序列下与全图重算等价。"""
+    from dataclasses import replace
+    from leo_routing.learning.graph import (
+        RoundGraphCache,
+        build_hetero_graph,
+        compute_endpoint_avail_ratios,
+    )
+    from leo_routing.learning.hetero_model import build_actor_critic
+
+    # 构造 7 条并发流（触发 flow_features > 4 局部子图分支），涵盖共享边、异向争用与 CANCEL/ROUTE/KEEP
+    e01 = Edge(0, 0, 1, 0)
+    e02 = Edge(0, 1, 2, 0)
+    e03 = Edge(0, 0, 3, 0)  # 与 e01 共用 (0, 0) 终端形成异向端口冲突
+    e45 = Edge(4, 0, 5, 0)  # 独立连通分量，验证局部子图隔离无关远端流
+    e56 = Edge(5, 1, 6, 0)
+    durations = {e01: 4, e02: 5, e03: 4, e45: 4, e56: 5}
+    flows = [
+        task(0, source=0, destination=1),
+        task(1, source=0, destination=3),
+        task(2, source=0, destination=2),
+        task(3, source=0, destination=1),
+        task(4, source=4, destination=5),
+        task(5, source=4, destination=6),
+        task(6, source=0, destination=1),
+    ]
+    env = make_round_env(durations, flows=flows, heartbeat=1, slots=4)
+    # 先令流 0 发起 PAT（使 has_cancel=True），流 4 发起远端 PAT
+    env.step(
+        {
+            0: Action.route((e01,)),
+            1: Action.keep(),
+            2: Action.keep(),
+            3: Action.keep(),
+            4: Action.route((e45,)),
+            5: Action.keep(),
+            6: Action.keep(),
+        },
+        order=(0, 4, 1, 2, 3, 5, 6),
+    )
+    snap = env.observe()
+    snap.candidates = {
+        0: [(e03,)],
+        1: [(e03,), (e01,)],
+        2: [(e02,)],
+        3: [(e01,), (e02,)],
+        4: [(e56,)],
+        5: [(e45,), (e56,)],
+        6: [],  # 无候选路径流，覆盖局部子图空需求边界
+    }
+
+    torch.manual_seed(37)
+    model = build_actor_critic(
+        arch=arch,
+        hidden_dim=16,
+        ablate_share=ablate_share,
+        ablate_port=ablate_port,
+    )
+    model.eval()
+
+    cache = RoundGraphCache(snap)
+    ep_ratios = compute_endpoint_avail_ratios(snap)
+    readiness_cache: dict = {}
+    build_hetero_graph(
+        snap,
+        allow_cancel=True,
+        use_lookahead=True,
+        compact_edges=True,
+        endpoint_avail_ratios=ep_ratios,
+        readiness_cache=readiness_cache,
+        round_cache=cache,
+    )
+
+    sequence = [
+        (0, Action.cancel()),
+        (2, Action.route((e02,))),
+        (5, Action.keep()),
+        (1, Action.route((e03,))),
+        (4, Action.keep()),
+        (6, Action.keep()),
+        (3, Action.keep()),
+    ]
+    for fid, chosen in sequence:
+        # 基准：无缓存全图重算 + 开启 grad 模式（强制走全图前向，跳过局部子图分支）
+        ref_graph = build_hetero_graph(
+            snap, allow_cancel=True, use_lookahead=True, compact_edges=True
+        )
+        ref_idx = ref_graph.flow_ids.index(fid)
+        ref_opts = ref_graph.actions[ref_idx]
+        ref_mask = torch.tensor(
+            [env.can_preview_action(snap, fid, o) for o in ref_opts], dtype=torch.bool
+        )
+        with torch.enable_grad():
+            ref_logits = model.masked_distribution(ref_graph, ref_idx, ref_mask).logits.detach()
+
+        # 被测：增量张量子步图 + inference/no_grad 局部子图推理
+        sub_graph = cache.build_substep_graph(
+            snap,
+            allow_cancel=True,
+            use_lookahead=True,
+            compact_edges=True,
+            endpoint_avail_ratios=ep_ratios,
+            readiness_cache=readiness_cache,
+        )
+        sub_idx = sub_graph.flow_ids.index(fid)
+        sub_opts = sub_graph.actions[sub_idx]
+        assert sub_opts == ref_opts
+        sub_mask = torch.tensor(
+            [env.can_preview_action(snap, fid, o) for o in sub_opts], dtype=torch.bool
+        )
+        with torch.no_grad():
+            sub_logits = model.masked_distribution(sub_graph, sub_idx, sub_mask).logits
+
+        torch.testing.assert_close(sub_logits, ref_logits, atol=1e-5, rtol=1e-5)
+
+        if arch == "r3_hetero":
+            loc_graph, loc_idx = cache.build_local_substep_graph(
+                snap,
+                sub_idx,
+                allow_cancel=True,
+                use_lookahead=True,
+                compact_edges=True,
+                endpoint_avail_ratios=ep_ratios,
+                readiness_cache=readiness_cache,
+            )
+            assert loc_graph.actions[loc_idx] == ref_opts
+            with torch.no_grad():
+                loc_logits = model.masked_distribution(
+                    loc_graph, loc_idx, sub_mask, _is_local=True
+                ).logits
+            torch.testing.assert_close(loc_logits, ref_logits, atol=1e-5, rtol=1e-5)
+
+        nxt = env.preview_action(snap, fid, chosen)
+        assert nxt is not None
+        cache.advance(snap, nxt, fid)
+        snap = replace(nxt, candidates={k: v for k, v in snap.candidates.items() if k != fid})

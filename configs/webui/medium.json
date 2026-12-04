@@ -46,8 +46,8 @@
       "interruption": 2.0,
       "latency": 0.1,
       "rejection": 0.0,
-      "switch": 0.1,
-      "pat_start": 0.05,
+      "switch": 0.0,
+      "pat_start": 0.0,
       "invalid": 0.0
     }
   },
@@ -58,14 +58,14 @@
     "discount_rate": 0.01,
     "btrdr_candidates": true,
     "rollout_steps": 32,
-    "updates": 55,
+    "updates": 50,
     "epochs": 3,
     "num_minibatches": 8,
     "hidden_dim": 64,
     "learning_rate": 0.0002,
-    "critic_learning_rate": 0.003,
+    "critic_learning_rate": 0.002,
     "max_grad_norm": 2.0,
-    "entropy_coefficient": 0.0005,
+    "entropy_coefficient": 0.0002,
     "gae_lambda": 0.95,
     "clip_epsilon": 0.2,
     "clip_mode": "per_flow",
@@ -75,7 +75,10 @@
     "bc_warmup_steps": 180,
     "bc_epochs": 12,
     "bc_learning_rate": 0.002,
-    "critic_warmup_updates": 15,
+    "critic_steady_state_init": true,
+    "critic_warmup_updates": 10,
+    "train_switch_weight": 0.15,
+    "train_pat_start_weight": 0.05,
     "device": "cpu"
   }
 }

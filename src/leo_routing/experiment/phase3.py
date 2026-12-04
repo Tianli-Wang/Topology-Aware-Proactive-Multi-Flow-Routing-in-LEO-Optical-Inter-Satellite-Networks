@@ -31,6 +31,7 @@ from leo_routing.learning.grouting import GRoutingTrainConfig, train_grouting
 from leo_routing.learning.hetero_model import build_actor_critic
 from leo_routing.learning.parallel import (
     ParallelRolloutPool,
+    apply_training_shaping_weights,
     build_env_from_raw,
     evaluate_methods_parallel,
     train_parallel_mappo,
@@ -272,6 +273,13 @@ def run_train_method(
             show_progress=show_progress,
         )
 
+    # 其余学习基线同样在训练期应用一致的 shaping 权重，保证训练激励对齐而 eval 保持纯净 v12 口径
+    train_raw = apply_training_shaping_weights(
+        raw,
+        switch_weight=tr_raw.get("train_switch_weight"),
+        pat_start_weight=tr_raw.get("train_pat_start_weight"),
+    )
+
     if method == "parallel_arb":
         p_cfg = ParallelArbTrainConfig(
             rollout_steps=int(rollout_steps or tr_raw.get("rollout_steps", 16)),
@@ -283,9 +291,10 @@ def run_train_method(
             seed=int(seed),
             use_lookahead=bool(tr_raw.get("use_lookahead", True)),
             device=device,
+            critic_steady_state_init=bool(tr_raw.get("critic_steady_state_init", False)),
         )
         return train_parallel_arb(
-            raw,
+            train_raw,
             p_cfg,
             output_dir,
             num_workers=workers,
@@ -304,9 +313,10 @@ def run_train_method(
             seed=int(seed),
             use_lookahead=bool(tr_raw.get("use_lookahead", True)),
             device=device,
+            critic_steady_state_init=bool(tr_raw.get("critic_steady_state_init", False)),
         )
         return train_cent_joint(
-            raw,
+            train_raw,
             c_cfg,
             output_dir,
             num_workers=workers,
@@ -327,7 +337,7 @@ def run_train_method(
             device=device,
         )
         return train_grouting(
-            raw,
+            train_raw,
             g_cfg,
             output_dir,
             num_workers=workers,
@@ -356,7 +366,7 @@ def run_train_method(
             device="cpu",
         )
         return train_dga_ies(
-            raw,
+            train_raw,
             d_cfg,
             output_dir,
             num_workers=workers,

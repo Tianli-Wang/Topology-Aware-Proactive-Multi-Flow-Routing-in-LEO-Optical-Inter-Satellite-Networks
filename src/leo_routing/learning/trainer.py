@@ -83,6 +83,11 @@ class TrainConfig:
     profile_collect: bool = False
     r3_chunk_size: int | None = None
     r3_max_demands_per_chunk: int | None = None
+    # 仅训练期生效的奖励塑形权重覆写（None 表示沿用环境原始 weights）；评估与落盘检查点始终保留纯净原始权重
+    train_switch_weight: float | None = None
+    train_pat_start_weight: float | None = None
+    # 首个 rollout 后按经验成本率将 Critic 末层偏置对齐至稳态连续折扣价值 V0 = r_rate / beta，消除零初值乐观偏差与 Δt 套利
+    critic_steady_state_init: bool = False
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -139,6 +144,17 @@ class TrainConfig:
         for name in ("entropy_coefficient", "value_coefficient"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} 必须是有限非负数")
+        for name in ("train_switch_weight", "train_pat_start_weight"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0.0
+            ):
+                raise ValueError(f"{name} 必须是 None 或有限非负数")
+        if not isinstance(self.critic_steady_state_init, bool):
+            raise ValueError("critic_steady_state_init 必须是布尔值")
 
 
 def split_actor_critic_params(
@@ -251,25 +267,55 @@ def sample_round(
         num_valid = sum(valid_flags)
         forced = deterministic and num_valid == 1
         graph = initial_graph
-        if actions:
-            if forced and not save_forced_graph:
+        use_direct_local = (
+            not forced
+            and not save_forced_graph
+            and getattr(model, "arch", None) == "r3_hetero"
+            and round_cache.base is not None
+            and not round_cache.topology_overflow
+            and round_cache.base.flow_features.shape[0] > 4
+        )
+        if forced:
+            if actions and not save_forced_graph:
                 # 确定性评测只读取诊断量。唯一合法动作的概率恒为 1，
                 # 因此可直接提交该动作，省去这一步的整图组装与编码。
                 graph = None
-            else:
-                graph = build_hetero_graph(
+            elif actions:
+                graph = round_cache.build_substep_graph(
                     snapshot,
                     allow_cancel=True,
                     use_lookahead=use_lookahead,
                     compact_edges=use_compact,
                     endpoint_avail_ratios=ep_ratios,
                     readiness_cache=local_readiness_cache,
-                    round_cache=round_cache,
                 )
-        if forced:
             action_index = valid_flags.index(True)
             old_log_prob = 0.0
+        elif use_direct_local:
+            # 评估阶段一步完成未决流过滤与 R3 局部子图直出，避免全图中间切片后再丢弃
+            graph, score_index = round_cache.build_local_substep_graph(
+                snapshot,
+                index,
+                allow_cancel=True,
+                use_lookahead=use_lookahead,
+                compact_edges=use_compact,
+                endpoint_avail_ratios=ep_ratios,
+                readiness_cache=local_readiness_cache,
+            )
+            distribution = model.masked_distribution(graph, score_index, mask, _is_local=True)
+            choice = distribution.probs.argmax() if deterministic else distribution.sample()
+            action_index = int(choice)
+            old_log_prob = float(distribution.log_prob(choice))
         else:
+            if actions:
+                graph = round_cache.build_substep_graph(
+                    snapshot,
+                    allow_cancel=True,
+                    use_lookahead=use_lookahead,
+                    compact_edges=use_compact,
+                    endpoint_avail_ratios=ep_ratios,
+                    readiness_cache=local_readiness_cache,
+                )
             # 随机采样保留原先的随机数消耗，包括只有一个合法动作的情况。
             distribution = model.masked_distribution(graph, index, mask)
             choice = distribution.probs.argmax() if deterministic else distribution.sample()
