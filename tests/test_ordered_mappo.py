@@ -403,6 +403,58 @@ def test_bc_warmup_actor_from_btrdr(tmp_path):
     assert summary["actor_parameter_l2_change"] > 0.0
 
 
+def test_critic_warmup_freezes_actor_updates():
+    """验证 critic_warmup_updates 校验，且 update_actor=False 时严格冻结 Actor 仅更新 Critic。"""
+    import math
+    from copy import deepcopy
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import update_mappo_from_rollouts
+    from leo_routing.learning.trainer import TrainConfig, collect_rollout, split_actor_critic_params
+
+    for bad_val in (-1, True):
+        with pytest.raises(ValueError, match="critic_warmup_updates"):
+            TrainConfig(critic_warmup_updates=bad_val)
+
+    edge = Edge(0, 0, 1, 0)
+    alt = Edge(0, 1, 1, 1)
+    env = make_round_env({edge: 8, alt: 9}, flows=[task(0), task(1)], heartbeat=1)
+
+    torch.manual_seed(23)
+    model = build_actor_critic(arch="r3_hetero", hidden_dim=16)
+    init_actor = {n: p.detach().clone() for n, p in model.named_parameters() if n.startswith("actor_")}
+    init_critic = {n: p.detach().clone() for n, p in model.named_parameters() if n.startswith("critic_")}
+
+    cfg = TrainConfig(
+        rollout_steps=6,
+        updates=1,
+        epochs=2,
+        num_minibatches=2,
+        hidden_dim=16,
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        critic_warmup_updates=1,
+        device="cpu",
+    )
+    rollout = collect_rollout(env, model, 6, cfg, random.Random(3))
+    ap, cp = split_actor_critic_params(model)
+    ao = torch.optim.Adam(ap, lr=cfg.learning_rate)
+    co = torch.optim.Adam(cp, lr=cfg.learning_rate)
+
+    diag = update_mappo_from_rollouts(
+        model, ao, co, ap, cp, [rollout], cfg, chunk_size=2, update_actor=False
+    )
+    assert diag["actor_updated"] is False
+    assert diag["actor_gradient_norm"] == 0.0
+    assert math.isfinite(diag["value_loss"]) and diag["value_loss"] >= 0.0
+    assert len(ao.state) == 0
+    assert int(co.state[cp[0]]["step"]) > 0
+    for n, p in model.named_parameters():
+        if n.startswith("actor_"):
+            assert torch.equal(init_actor[n], p), n
+    assert any(not torch.equal(init_critic[n], p) for n, p in model.named_parameters() if n.startswith("critic_"))
+
+
+
 
 
 def test_deterministic_round_skips_graph_for_forced_keep():

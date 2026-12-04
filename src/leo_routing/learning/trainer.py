@@ -77,6 +77,8 @@ class TrainConfig:
     # 行为克隆预热的优化轮数与学习率
     bc_epochs: int = 8
     bc_learning_rate: float = 2e-3
+    # 前若干次 PPO update 冻结 Actor 仅训练 Critic，防止初期高方差估值冲散 BC 策略
+    critic_warmup_updates: int = 0
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -107,6 +109,12 @@ class TrainConfig:
             or self.bc_warmup_steps < 0
         ):
             raise ValueError("bc_warmup_steps 必须是非负整数")
+        if (
+            isinstance(self.critic_warmup_updates, bool)
+            or not isinstance(self.critic_warmup_updates, int)
+            or self.critic_warmup_updates < 0
+        ):
+            raise ValueError("critic_warmup_updates 必须是非负整数")
         if not 0 <= self.gae_lambda <= 1 or not 0 < self.clip_epsilon < 1:
             raise ValueError("gae_lambda 或 clip_epsilon 超出有效范围")
         for name in ("learning_rate", "max_grad_norm", "bc_learning_rate"):
