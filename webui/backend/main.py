@@ -707,22 +707,9 @@ def report_file(key: UUID, job: UUID, filename: str):
     return FileResponse(path, filename=filename)
 
 
-@app.get("/api/topology/{asset}")
-def topology(asset: str):
-    """以白名单复用子模块的原生 2D/3D 路由日志查看器。"""
-    if asset not in (
-        "leoRoutingWebUI.html",
-        "leoRouting3DWebUI.html",
-        "map.jpg",
-        "leo_routing_adapter.js",
-        "leo_routing_3d.js",
-        "leo_routing_3d_math.js",
-    ):
-        raise HTTPException(404)
-    path = ROOT / "external" / "Satellate-2D-visualization" / asset
-    if not path.is_file():
-        raise HTTPException(404, "可视化子模块尚未安装")
-    return FileResponse(path)
+from .topology import router as topology_router
+
+app.include_router(topology_router)
 
 
 dist = ROOT / "webui" / "frontend" / "dist"

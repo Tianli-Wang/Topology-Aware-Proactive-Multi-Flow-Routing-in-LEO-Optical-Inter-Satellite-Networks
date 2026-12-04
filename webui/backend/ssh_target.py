@@ -128,6 +128,17 @@ async def relay(path: str, request: Request):
         or any(c in path for c in "\\%?#")
     ):
         raise HTTPException(404)
+    # 查看器的静态资源由本机提供；同目录的浏览和回放 API 才经 SSH 到远端。
+    if request.method == "GET" and path.startswith("topology/"):
+        from .topology import ASSETS, topology
+
+        asset = path.removeprefix("topology/")
+        if asset in ASSETS:
+            return await asyncio.to_thread(topology, asset)
+    if path in {"topology/directories", "topology/route-files"}:
+        # 用户可以从书签直接打开远程查看器，首次读取时建立同一条 SSH 隧道。
+        if child is None or child.poll() is not None:
+            await open_tunnel()
     url = "http://" + endpoint() + "/api/" + path
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
