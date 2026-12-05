@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from array import array
+from collections.abc import Callable
 from dataclasses import replace
 from heapq import heappop, heappush
 from itertools import count
@@ -586,6 +587,7 @@ def path_readiness_features(
     path: Path,
     *,
     use_lookahead: bool = True,
+    cdf_evaluators: dict[ConditionalRemCDF, Callable[[float], float]] | None = None,
 ) -> dict[str, float]:
     """按式(13)–(14)计算候选路径的可见寿命、窗口联合就绪概率与条件就绪时长分布特征。
 
@@ -626,7 +628,9 @@ def path_readiness_features(
     # 多跳并行建链：必须依据各非激活跳的条件联合 CDF 乘积 F_P(t) = prod_e F_e(t)
     # 精确求路径最大就绪时长 T_P^ready = max_e T_e^rem 的条件期望与 P90 分位数，
     # 而非对逐跳期望或逐跳 P90 直接取最大值。
-    expected_ready, p90_ready = joint_max_mean_and_quantile(hop_cdfs, 0.9)
+    expected_ready, p90_ready = joint_max_mean_and_quantile(
+        hop_cdfs, 0.9, cdf_evaluators=cdf_evaluators
+    )
     return {
         "min_lifetime_s": min_lifetime if use_lookahead else 0.0,
         "ready_prob": ready_prob if use_lookahead else 0.0,

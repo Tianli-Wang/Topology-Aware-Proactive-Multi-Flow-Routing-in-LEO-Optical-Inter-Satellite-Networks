@@ -263,6 +263,10 @@ def compute_endpoint_avail_ratios(snapshot: Snapshot) -> dict[int, float]:
     }
 
 
+# 路径特征和单跳 CDF 共用调用方传入的轮内缓存。独立键避免与路径签名冲突。
+_CDF_EVALUATORS = object()
+
+
 def _cached_path_readiness(
     snapshot: Snapshot,
     path: tuple,
@@ -289,7 +293,12 @@ def _cached_path_readiness(
     key = (snapshot.time, snapshot.horizon, use_lookahead, path, state_sig)
     cached = readiness_cache.get(key)
     if cached is None:
-        cached = path_readiness_features(snapshot, path, use_lookahead=use_lookahead)
+        cached = path_readiness_features(
+            snapshot,
+            path,
+            use_lookahead=use_lookahead,
+            cdf_evaluators=readiness_cache.setdefault(_CDF_EVALUATORS, {}),
+        )
         readiness_cache[key] = cached
     return cached
 
@@ -329,6 +338,7 @@ class RoundGraphCache:
         self.dirty_terminals: set[tuple[int, int]] = set()
         self.topology_overflow: bool = False
         self._pending_mask: torch.Tensor | None = None
+        self._demand_terminals: torch.Tensor | None = None
         for fid, flow in snapshot.flows.items():
             for edge in flow.target_path or ():
                 self.targets_by_edge[edge].add(fid)
@@ -736,56 +746,64 @@ class RoundGraphCache:
             )
             return local_graph, 0
 
+        own_edges = d_edge[own_d]
         own_edge_mask = torch.zeros((num_edges,), dtype=torch.bool, device=dev)
-        own_edge_mask[d_edge[own_d]] = True
+        own_edge_mask[own_edges] = True
+        shares_resource = own_edge_mask[d_edge]
         if num_terms > 0:
+            # 轮内需求两端的终端编号固定，后续流只需重新判断端口冲突与未决状态。
+            if self._demand_terminals is None:
+                self._demand_terminals = edge_terms.index_select(0, d_edge)
             own_term_mask = torch.zeros((num_terms,), dtype=torch.bool, device=dev)
-            own_term_mask[edge_terms[own_edge_mask].reshape(-1)] = True
-            keep_d = d_pending & (
-                own_d
-                | own_edge_mask[d_edge]
-                | own_term_mask[edge_terms[d_edge, 0]]
-                | own_term_mask[edge_terms[d_edge, 1]]
-            )
-        else:
-            keep_d = d_pending & (own_d | own_edge_mask[d_edge])
+            own_term_mask[self._demand_terminals[own_d].flatten()] = True
+            term0, term1 = self._demand_terminals.unbind(1)
+            shares_resource |= own_term_mask[term0] | own_term_mask[term1]
+        keep_d = d_pending & shares_resource
+        demand_ids = keep_d.nonzero().flatten()
+        local_d_flows = d_flow.index_select(0, demand_ids)
+        local_d_edges = d_edge.index_select(0, demand_ids)
 
         keep_f = torch.zeros((num_flows,), dtype=torch.bool, device=dev)
         keep_f[flow_index] = True
-        keep_f[d_flow[keep_d]] = True
-
+        keep_f[local_d_flows] = True
         keep_p = p_pending & keep_f[base.path_owner_flow]
-        keep_pe = keep_d[base.pe_demand_idx]
+        hop_ids = keep_d[base.pe_demand_idx].nonzero().flatten()
         keep_e = torch.zeros((num_edges,), dtype=torch.bool, device=dev)
-        keep_e[d_edge[keep_d]] = True
+        keep_e[local_d_edges] = True
+        edge_ids = keep_e.nonzero().flatten()
+        local_edge_terms = edge_terms.index_select(0, edge_ids)
         keep_t = torch.zeros((num_terms,), dtype=torch.bool, device=dev)
         if num_terms > 0:
-            keep_t[edge_terms[keep_e].reshape(-1)] = True
+            keep_t[local_edge_terms.flatten()] = True
 
+        # 一个实体集合只压缩一次索引，特征和关系切片都复用它，并保持原图的稳定顺序。
+        flow_ids = keep_f.nonzero().flatten()
+        path_ids = keep_p.nonzero().flatten()
+        term_ids = keep_t.nonzero().flatten()
         f_map = keep_f.long().cumsum(0) - 1
         p_map = keep_p.long().cumsum(0) - 1
         e_map = keep_e.long().cumsum(0) - 1
         d_map = keep_d.long().cumsum(0) - 1
         t_map = keep_t.long().cumsum(0) - 1
 
-        kept_f_indices = torch.nonzero(keep_f, as_tuple=False).squeeze(-1).tolist()
+        kept_f_indices = flow_ids.tolist()
         local_graph = HeteroGraphInput(
-            flow_features=self.cur_flow_features[keep_f],
-            path_features=self.cur_path_features[keep_p],
-            edge_features=self.cur_edge_features[keep_e],
-            terminal_features=self.cur_terminal_features[keep_t],
+            flow_features=self.cur_flow_features.index_select(0, flow_ids),
+            path_features=self.cur_path_features.index_select(0, path_ids),
+            edge_features=self.cur_edge_features.index_select(0, edge_ids),
+            terminal_features=self.cur_terminal_features.index_select(0, term_ids),
             global_features=base.global_features,
             flow_ids=tuple(base.flow_ids[i] for i in kept_f_indices),
             actions=tuple(self.cur_actions[i] for i in kept_f_indices),
-            path_owner_flow=f_map[base.path_owner_flow[keep_p]],
-            path_action_slot=base.path_action_slot[keep_p],
-            pe_path_idx=p_map[base.pe_path_idx[keep_pe]],
-            pe_edge_idx=e_map[base.pe_edge_idx[keep_pe]],
-            pe_demand_idx=d_map[base.pe_demand_idx[keep_pe]],
-            pe_features=base.pe_features[keep_pe],
-            demand_flow_idx=f_map[d_flow[keep_d]],
-            demand_edge_idx=e_map[d_edge[keep_d]],
-            edge_terminal_idx=t_map[edge_terms[keep_e]],
+            path_owner_flow=f_map.index_select(0, base.path_owner_flow.index_select(0, path_ids)),
+            path_action_slot=base.path_action_slot.index_select(0, path_ids),
+            pe_path_idx=p_map.index_select(0, base.pe_path_idx.index_select(0, hop_ids)),
+            pe_edge_idx=e_map.index_select(0, base.pe_edge_idx.index_select(0, hop_ids)),
+            pe_demand_idx=d_map.index_select(0, base.pe_demand_idx.index_select(0, hop_ids)),
+            pe_features=base.pe_features.index_select(0, hop_ids),
+            demand_flow_idx=f_map.index_select(0, local_d_flows),
+            demand_edge_idx=e_map.index_select(0, local_d_edges),
+            edge_terminal_idx=t_map[local_edge_terms],
             flow_counts=base.flow_counts,
             has_cancel=tuple(self.cur_has_cancel[i] for i in kept_f_indices),
         )

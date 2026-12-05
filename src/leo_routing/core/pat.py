@@ -11,8 +11,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cache
 import math
 import random
 
@@ -105,8 +106,14 @@ class ConditionalRemCDF:
 def joint_max_mean_and_quantile(
     cdfs: Sequence[ConditionalRemCDF],
     quantile: float = 0.9,
+    *,
+    cdf_evaluators: dict[ConditionalRemCDF, Callable[[float], float]] | None = None,
 ) -> tuple[float, float]:
-    """根据各独立跳的条件 CDF 乘积 F_P(t) = prod_e F_e(t)，精确求路径最大就绪时长的期望与分位数。"""
+    """根据各独立跳的条件 CDF 乘积求最大就绪时长的期望与分位数。
+
+    同一决策轮内，多条路径常共享物理边和求积节点。可按完整条件分布与求值时刻
+    复用单跳 CDF，保留原始分段、求积顺序和二分判定。
+    """
     if not cdfs:
         return 0.0, 0.0
     if len(cdfs) == 1:
@@ -128,10 +135,22 @@ def joint_max_mean_and_quantile(
                 raw_bps.add(bp)
     breakpoints = sorted(raw_bps)
 
+    def cdf_evaluator(cdf: ConditionalRemCDF) -> Callable[[float], float]:
+        # 每条路径只查一次分布对应的缓存，求积和二分循环复用实际求值函数。
+        if cdf_evaluators is None or not cdf.segments:
+            return cdf.cdf
+        evaluate = cdf_evaluators.get(cdf)
+        if evaluate is None:
+            evaluate = cache(cdf.cdf)
+            cdf_evaluators[cdf] = evaluate
+        return evaluate
+
+    evaluators = tuple(cdf_evaluator(cdf) for cdf in cdfs)
+
     def joint_cdf(t: float) -> float:
         prod = 1.0
-        for c in cdfs:
-            prod *= c.cdf(t)
+        for evaluate in evaluators:
+            prod *= evaluate(t)
         return prod
 
     def _gauss_legendre_tail(a: float, b: float) -> float:

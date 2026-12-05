@@ -419,6 +419,20 @@ def test_path_readiness_joint_cdf_matches_monte_carlo_and_beats_naive_max():
     snap_3.links[e3].status = LinkStatus.OFF
 
     feat_3 = path_readiness_features(snap_3, (e1, e2, e3), use_lookahead=True)
+    # 共享物理边的候选路径复用单跳求值，仍各自按完整路径做积分。
+    cdf_evaluators = {}
+    assert path_readiness_features(snap_3, (e1, e2, e3), cdf_evaluators=cdf_evaluators) == feat_3
+    assert cdf_evaluators
+    for path in ((e1, e2), (e2, e3)):
+        assert path_readiness_features(snap_3, path, cdf_evaluators=cdf_evaluators) == (
+            path_readiness_features(snap_3, path)
+        )
+    # PAT 已用时长改变后，即使复用缓存，也必须读取新的条件分布。
+    snap_3.pat_elapsed_s[e1] = 0.8
+    assert path_readiness_features(snap_3, (e1, e2, e3), cdf_evaluators=cdf_evaluators) == (
+        path_readiness_features(snap_3, (e1, e2, e3))
+    )
+    snap_3.pat_elapsed_s[e1] = 0.4
     naive_mean = max(
         desc1.conditional_stats(0.4, 30.0)[1],
         desc2.conditional_stats(0.0, 30.0)[1],
