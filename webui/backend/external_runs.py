@@ -22,6 +22,12 @@ def monitored_simulations(include_recent):
             if manifest.resolve() != manifest or manifest.stat().st_size > 64 * 1024:
                 continue
             state = json.loads(manifest.read_text(encoding="utf-8"))
+            # 显示名独立保存，运行中可改名，进度写入也不会覆盖它。
+            label_path = manifest.with_name("display_name.txt")
+            if label_path.resolve() == label_path and label_path.is_file() and label_path.stat().st_size <= 1024:
+                label = label_path.read_text(encoding="utf-8").strip()
+                if label:
+                    state["name"] = label
             status = state["status"]
             if status == "RUNNING":
                 try:

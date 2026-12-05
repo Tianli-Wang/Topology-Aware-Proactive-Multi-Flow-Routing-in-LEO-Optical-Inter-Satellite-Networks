@@ -91,7 +91,7 @@ export function ExternalRuns({
             >
               {jobs.map((j) => (
                 <option key={j.output} value={j.output}>
-                  {j.method} · {j.output.split("/").slice(-4).join("/")} ·{" "}
+                  {j.kind ? j.name : j.method + " · " + j.output.split("/").slice(-4).join("/")} ·{" "}
                   {j.pid ? "运行中" : j.status === "FAILED" ? "失败" : "已完成"}
                 </option>
               ))}
