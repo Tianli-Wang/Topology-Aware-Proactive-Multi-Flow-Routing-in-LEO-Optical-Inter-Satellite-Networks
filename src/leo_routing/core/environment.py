@@ -102,6 +102,7 @@ class RoutingEnv:
         # 逐流累计初次等待物理流秒，确保 Proto-Order 顺位等待归因与环境总等待完全守恒。
         self.flow_waiting_seconds: dict[int, float] = defaultdict(float)
         self.interruption_seconds = 0.0
+        self.integration_observer = None
         self.active_slot_seconds = 0.0
         self.used_slot_seconds = 0.0
         self.capacity_slot_seconds = 0.0
@@ -559,6 +560,9 @@ class RoutingEnv:
         内置 ContactPlan 距离分段常数，传播时延积分精确。自定义连续变化的
         distance 接口时采用区间中点求积，若要求更高精度需增加几何积分事件。
         """
+        if self.integration_observer is not None and duration > 0:
+            # 诊断只读取结算前的真实服务状态，与中断成本使用同一积分区间。
+            self.integration_observer(self, duration)
         if duration > 0:
             active_slots = sum(len(flow.service_path) for flow in self.flows.values() if flow.service_path)
             used_slots = sum(self._slot_counts().values())

@@ -1468,9 +1468,15 @@ def train_parallel_mappo(
     normalize_per_env: bool = True,
     show_progress: bool = False,
     observer=None,
+    checkpoint_updates: tuple[int, ...] = (),
 ) -> dict:
     """运行多进程并行采集 + GPU 合批更新的连续时间 MAPPO 训练并保存标准检查点。"""
     output_dir = Path(output_dir)
+    stages = set(checkpoint_updates)
+    if any(update < 0 or update >= config.updates for update in stages):
+        raise ValueError("阶段检查点须早于最后一次更新，0 表示 BC 结束")
+    if 0 in stages and config.bc_warmup_steps <= 0:
+        raise ValueError("保存 BC 后检查点需要启用 BC")
     output_dir.mkdir(parents=True, exist_ok=True)
     artifacts = [output_dir / name for name in ("checkpoint.pt", "training.jsonl", "summary.json")]
     if any(path.exists() for path in artifacts):
@@ -1497,6 +1503,25 @@ def train_parallel_mappo(
         )
         actor_optimizer = torch.optim.Adam(actor_params, lr=config.learning_rate)
         critic_optimizer = torch.optim.Adam(critic_params, lr=critic_lr)
+        algo_name = f"continuous_time_sequential_{config.arch}_mappo"
+
+        def save_checkpoint(path, summary):
+            # 所有阶段复用标准格式，评估器可以像加载最终权重一样直接加载。
+            temporary = path.with_suffix(".pt.tmp")
+            torch.save(
+                {
+                    "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    "optimizer_state": {"actor": actor_optimizer.state_dict(), "critic": critic_optimizer.state_dict()},
+                    "config": asdict(config),
+                    "environment_config": env_config_dict,
+                    "scenario_config": scenario_config_dict,
+                    "allow_rejection": allow_rej,
+                    "summary": summary,
+                },
+                temporary,
+            )
+            temporary.replace(path)
+
         if observer:
             # 可选续训只载入模型和优化器；新任务仍按原有方式初始化各条环境轨迹。
             observer.initialize(model, actor_optimizer, critic_optimizer)
@@ -1541,6 +1566,8 @@ def train_parallel_mappo(
                     f"time={bc_warmup_stats['bc_seconds']:.2f}s",
                     flush=True,
                 )
+                if 0 in stages:
+                    save_checkpoint(output_dir / "after_bc.pt", {"algorithm": algo_name, "update": 0})
             for update_index in range(config.updates):
                 # 工作台通过可选观察器记录采样阶段。命令行调用默认跳过全部回调。
                 if observer:
@@ -1583,6 +1610,10 @@ def train_parallel_mappo(
                                    actor_parameter_l2_change=float((torch.cat([p.detach().flatten() for p in actor_params])-initial_actor).norm().cpu()))
                 log_file.write(json.dumps(metrics, ensure_ascii=False, allow_nan=False) + "\n")
                 log_file.flush()
+                if update_index + 1 in stages:
+                    completed = update_index + 1
+                    save_checkpoint(output_dir / f"update-{completed:04d}.pt",
+                                    {"algorithm": algo_name, "update": completed})
                 pbar.set_postfix(
                     ev=f"{metrics['explained_variance']:.2f}",
                     r=f"{metrics['mean_reward']:.1f}",
@@ -1599,7 +1630,6 @@ def train_parallel_mappo(
 
         final = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
         final_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
-        algo_name = f"continuous_time_sequential_{config.arch}_mappo"
         summary = {
             "algorithm": algo_name,
             "config": asdict(config),
@@ -1633,21 +1663,7 @@ def train_parallel_mappo(
             + "\n",
             encoding="utf-8",
         )
-        torch.save(
-            {
-                "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                "optimizer_state": {
-                    "actor": actor_optimizer.state_dict(),
-                    "critic": critic_optimizer.state_dict(),
-                },
-                "config": asdict(config),
-                "environment_config": env_config_dict,
-                "scenario_config": scenario_config_dict,
-                "allow_rejection": allow_rej,
-                "summary": summary,
-            },
-            artifacts[0],
-        )
+        save_checkpoint(artifacts[0], summary)
         artifacts[2].write_text(
             json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False),
             encoding="utf-8",

@@ -21,7 +21,9 @@ def main():
     shell.add_argument("argv", nargs=argparse.REMAINDER)
     evaluation = commands.add_parser("eval")
     evaluation.add_argument("--config", type=Path, required=True)
-    evaluation.add_argument("--checkpoint", type=Path, required=True)
+    evaluation.add_argument("--checkpoint", action="append", default=[],
+                            help="检查点路径或名称=路径，可重复")
+    evaluation.add_argument("--include-btrdr-rand", action="store_true")
     evaluation.add_argument("--mode", choices=("none", "measured"), required=True)
     evaluation.add_argument("--seeds", type=int, nargs="+", default=[201, 202, 203, 204, 205])
     evaluation.add_argument("--order-seeds", type=int, nargs="+", default=[17, 29, 43])
@@ -32,6 +34,23 @@ def main():
         parser.error("任务名须为单个目录名")
     if args.kind == "command" and not args.argv:
         parser.error("command 需要指定可执行命令")
+    methods = {}
+    if args.kind == "eval":
+        if args.include_btrdr_rand:
+            methods["btrdr_rand"] = {"kind": "btrdr_rand", "use_lookahead": True}
+        for spec in args.checkpoint:
+            name, separator, path = spec.partition("=")
+            if not separator:
+                name, path = "hetero_mappo", spec
+            if not name or not path or name in methods:
+                parser.error("检查点需要非空且唯一的名称和有效路径")
+            methods[name] = {
+                "kind": "checkpoint",
+                "path": str(Path(path).resolve()),
+                "action_digest": args.mode == "none",
+            }
+        if not methods:
+            parser.error("eval 需要 --checkpoint 或 --include-btrdr-rand")
 
     folder = args.project.resolve() / "outputs" / "studio_jobs" / args.job
     folder.mkdir(parents=True)
@@ -43,7 +62,7 @@ def main():
         "workers": args.workers,
         "status": "RUNNING",
         "completed": 0,
-        "total": len(args.seeds) * len(args.order_seeds) if args.kind == "eval" else None,
+        "total": len(methods) * len(args.seeds) * len(args.order_seeds) if args.kind == "eval" else None,
     }
 
     def publish(**values):
@@ -62,11 +81,7 @@ def main():
             _ensure_cpp_backend(True)
             report = evaluate_methods_parallel(
                 _load_raw_config(args.config),
-                {"hetero_mappo": {
-                    "kind": "checkpoint",
-                    "path": str(args.checkpoint.resolve()),
-                    "action_digest": args.mode == "none",
-                }},
+                methods,
                 args.seeds,
                 order_seeds=args.order_seeds,
                 until_s=args.until,

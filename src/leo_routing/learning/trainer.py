@@ -202,6 +202,7 @@ def sample_round(
     readiness_cache: dict | None = None,
     round_cache: RoundGraphCache | None = None,
     save_forced_graph: bool = True,
+    decision_observer=None,
 ):
     """按给定轮内顺位逐流生成动作，每步后立即刷新临时资源记录与图消息。"""
     del arch
@@ -275,6 +276,11 @@ def sample_round(
             choice = distribution.probs.argmax() if deterministic else distribution.sample()
             action_index = int(choice)
             old_log_prob = float(distribution.log_prob(choice))
+
+        if decision_observer is not None:
+            # 这里的可行性与分数已经包含前序流对端口与信道的占用。
+            decision_observer(snapshot, fid, options, valid_flags, action_index,
+                              None if forced else distribution.probs.tolist())
 
         total_cand = sum(1 for opt in options if opt.kind == ActionKind.ROUTE)
         masked_cand = sum(
@@ -746,6 +752,7 @@ class LoadedPolicy:
         self.btrdr_candidates = btrdr_candidates
         self.arch = arch
         self.use_lookahead = use_lookahead
+        self.decision_observer = None
 
     def decide(self, env, snapshot):
         """生成当前轮的 (order, actions) 决策并更新轮内诊断，便于计入计算时延后校验提交。"""
@@ -769,6 +776,7 @@ class LoadedPolicy:
                 use_lookahead=self.use_lookahead,
                 compact_edges=(len(snapshot.links) > 500),
                 save_forced_graph=False,
+                decision_observer=self.decision_observer,
             )
         self.last_round_stats = {
             "k_flows": len(samples),

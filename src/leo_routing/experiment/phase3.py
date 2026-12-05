@@ -246,6 +246,7 @@ def run_train_method(
     phase_stride_s: float = 30.0,
     population_size: int | None = None,
     show_progress: bool = True,
+    checkpoint_updates: tuple[int, ...] = (),
 ) -> dict:
     """按方法名称启动 Phase 3 并行训练并落盘标准检查点。"""
     raw = _load_raw_config(config_path)
@@ -270,7 +271,11 @@ def run_train_method(
             num_workers=workers,
             phase_stride_s=phase_stride_s,
             show_progress=show_progress,
+            checkpoint_updates=checkpoint_updates,
         )
+
+    if checkpoint_updates:
+        raise ValueError("阶段检查点仅支持 MAPPO 训练方法")
 
     if method == "parallel_arb":
         p_cfg = ParallelArbTrainConfig(
@@ -597,6 +602,8 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--workers", type=int, default=4)
     p_train.add_argument("--seed", type=int, default=7)
     p_train.add_argument("--updates", type=int, default=None)
+    p_train.add_argument("--checkpoint-updates", type=int, nargs="+", default=(),
+                         help="额外保存指定更新后的权重，0 表示 BC 结束")
     p_train.add_argument("--rollout-steps", type=int, default=None)
     p_train.add_argument(
         "--population-size",
@@ -685,6 +692,7 @@ def main(argv: list[str] | None = None) -> None:
             phase_stride_s=args.phase_stride_s,
             population_size=args.population_size,
             show_progress=not args.no_progress,
+            checkpoint_updates=tuple(args.checkpoint_updates),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.command == "eval":

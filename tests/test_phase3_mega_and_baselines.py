@@ -212,9 +212,13 @@ def test_parallel_mappo_grouting_dga_ies_and_paired_eval_smoke(tmp_path: Path) -
         device=dev,
     )
     m_sum = train_parallel_mappo(
-        raw_cfg, m_cfg, mappo_dir, num_workers=2, phase_stride_s=20.0
+        raw_cfg, m_cfg, mappo_dir, num_workers=2, phase_stride_s=20.0,
+        checkpoint_updates=(1,),
     )
     assert (mappo_dir / "checkpoint.pt").exists()
+    stage = torch.load(mappo_dir / "update-0001.pt", map_location="cpu", weights_only=True)
+    assert stage["summary"]["update"] == 1
+    assert stage["model_state"]
     assert m_sum["last_update"]["total_invalid"] == 0
     assert math.isfinite(m_sum["parameter_l2_change"])
 
