@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from copy import deepcopy
 import csv
 from dataclasses import asdict, is_dataclass, replace
@@ -1815,6 +1815,8 @@ def _eval_single_seed_with_env(
         raise ValueError(f"未知评测策略类型：{kind}")
 
     observed: dict[int, tuple] = {}
+    # 仅按需记录无延迟轨迹的动作指纹，将序列化留在决策计时区间之外。
+    action_digest = hashlib.sha256() if policy_spec.get("action_digest") else None
     snapshot = env.observe()
     _record_arrivals_for_fingerprint(snapshot, observed)
     total_cost = 0.0
@@ -1904,6 +1906,17 @@ def _eval_single_seed_with_env(
                 round_ms_list.append(decide_s * 1000.0)
                 _accumulate_stats()
                 _record_first_ranks(order, cur_snap.flows.keys())
+
+        if action_digest is not None:
+            # 用终端对表示每一跳，保留物理路径中的平行链路与跳序。
+            decision = [
+                (fid, act.kind.value, [edge.endpoints for edge in act.path] if act.path is not None else None)
+                for fid, act in sorted(actions.items())
+            ]
+            action_digest.update(json.dumps(
+                [float(cur_snap.time).hex(), order, decision], separators=(",", ":")
+            ).encode("utf-8"))
+            action_digest.update(b"\n")
 
         res = (
             env.step(actions, order=order, until=cur_until)
@@ -2006,6 +2019,11 @@ def _eval_single_seed_with_env(
         "only_keep_or_cancel_ratio": (only_kc_cnt / k_flows_sum) if k_flows_sum > 0 else 0.0,
         "masked_candidate_ratio": (cand_masked / cand_total) if cand_total > 0 else 0.0,
         "mean_step_wall_ms": (sum(round_ms_list) / len(round_ms_list)) if round_ms_list else 0.0,
+        "p90_step_wall_ms": (
+            sorted(round_ms_list)[math.ceil(0.9 * len(round_ms_list)) - 1]
+            if round_ms_list else 0.0
+        ),
+        "actions_sha256": action_digest.hexdigest() if action_digest is not None else None,
         "elapsed_seconds": float(elapsed),
         "actual_arrivals_sha256": fingerprint,
         "_arrival_rows": arrival_rows,
@@ -2029,6 +2047,7 @@ def evaluate_methods_parallel(
     max_replans: int = 3,
     allow_truncated_in_summary: bool = False,
     show_progress: bool = False,
+    on_run_complete=None,
 ) -> dict:
     """在配对随机种子上并行评测多类路由方法并检验外生到达序列完全一致。"""
     if not methods:
@@ -2069,7 +2088,10 @@ def evaluate_methods_parallel(
             enabled=show_progress,
         ) as pbar:
             for task in tasks:
-                runs.append(_eval_single_seed_worker(task))
+                row = _eval_single_seed_worker(task)
+                runs.append(row)
+                if on_run_complete is not None:
+                    on_run_complete(len(runs), len(tasks))
                 pbar.update(1)
     else:
         ctx = multiprocessing.get_context("spawn")
@@ -2084,9 +2106,16 @@ def evaluate_methods_parallel(
                 unit="run",
                 enabled=show_progress,
             ) as pbar:
-                for row in pool.map(_eval_single_seed_worker, mp_tasks):
+                # 按实际完成顺序刷新进度；最终报告仍使用固定顺序。
+                for future in as_completed(pool.submit(_eval_single_seed_worker, task) for task in mp_tasks):
+                    row = future.result()
                     runs.append(row)
+                    if on_run_complete is not None:
+                        on_run_complete(len(runs), len(tasks))
                     pbar.update(1)
+
+    task_order = {(task[0], task[3], task[7]): index for index, task in enumerate(tasks)}
+    runs.sort(key=lambda row: task_order[row["method"], row["seed"], row["order_seed"]])
 
     # 校验同一种子下外生到达序列一致性，并识别出现 hit_max_steps 截尾的待重跑配对组：
     # - 全部完整跑满 until_s（hit_max_steps=False）的运行必须具有完全一致的到达 SHA256；

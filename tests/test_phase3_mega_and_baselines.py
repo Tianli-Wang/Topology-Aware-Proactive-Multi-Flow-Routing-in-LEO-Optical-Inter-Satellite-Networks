@@ -257,16 +257,27 @@ def test_parallel_mappo_grouting_dga_ies_and_paired_eval_smoke(tmp_path: Path) -
     # 4. 五方配对并发评估（BTRDR-Rand + Hetero-MAPPO + GRouting + DGA-IES）
     methods = {
         "btrdr_rand": {"kind": "btrdr_rand", "order_seed": 17},
-        "hetero_mappo": {"kind": "checkpoint", "path": str(mappo_dir / "checkpoint.pt")},
+        "hetero_mappo": {
+            "kind": "checkpoint",
+            "path": str(mappo_dir / "checkpoint.pt"),
+            "action_digest": True,
+        },
         "grouting": {"kind": "checkpoint", "path": str(gr_dir / "checkpoint.pt")},
         "dga_ies": {"kind": "checkpoint", "path": str(dga_dir / "checkpoint.pt")},
     }
+    progress = []
     eval_rep = evaluate_methods_parallel(
-        raw_cfg, methods, [101, 102], until_s=20.0, order_seeds=[17], num_workers=2
+        raw_cfg, methods, [101, 102], until_s=20.0, order_seeds=[17], num_workers=2,
+        on_run_complete=lambda completed, total: progress.append((completed, total)),
     )
     assert eval_rep["total_invalid"] == 0
     assert eval_rep["paired_arrivals_verified"] is True
     assert len(eval_rep["summary"]) == 4
+    assert progress == [(i, 8) for i in range(1, 9)]
+    assert all(
+        len(row["actions_sha256"]) == 64
+        for row in eval_rep["runs"] if row["method"] == "hetero_mappo"
+    )
 
 
 def test_compute_delay_advance_and_deferred_invalidation() -> None:
