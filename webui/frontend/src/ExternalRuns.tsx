@@ -63,43 +63,19 @@ export function useExternalJobs(includeRecent: boolean) {
 /** 脚本训练没有 Studio 的生命周期回调，面板只展示训练进程实际写出的指标。 */
 export function ExternalRuns({
   monitor = false,
-  jobs: externalJobs,
-  error: externalError,
+  jobs,
+  error,
 }: {
   monitor?: boolean;
-  jobs?: ExternalJob[];
+  jobs: ExternalJob[];
   error?: string;
 }) {
-  const [chosen, choose] = useState("");
-  const own = useExternalJobs(externalJobs ? false : monitor);
-  const jobs = externalJobs ?? own.jobs;
-  const error = externalError ?? own.error;
-
   if (!jobs.length && !error) return null;
-  const selected = jobs.find((j) => j.output === chosen) ?? jobs[0];
 
   return (
     <div className="external-runs-wrap">
       {error && <p role="alert">{error}</p>}
-      {monitor && jobs.length > 1 && (
-        <div className="tools" style={{ marginBottom: 12 }}>
-          <label>
-            脚本实验{" "}
-            <select
-              value={selected?.output}
-              onChange={(e) => choose(e.target.value)}
-            >
-              {jobs.map((j) => (
-                <option key={j.output} value={j.output}>
-                  {j.kind ? j.name : j.method + " · " + j.output.split("/").slice(-4).join("/")} ·{" "}
-                  {j.pid ? "运行中" : j.status === "FAILED" ? "失败" : "已完成"}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-      )}
-      {(monitor ? (selected ? [selected] : []) : jobs).map((j) => {
+      {jobs.map((j) => {
         const m = j.metrics || {};
         // 独立仿真按轨迹或脚本状态展示，无需训练 Update 指标。
         if (j.kind) {

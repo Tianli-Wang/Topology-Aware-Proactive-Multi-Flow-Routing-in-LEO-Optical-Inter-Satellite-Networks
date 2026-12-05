@@ -35,7 +35,7 @@ systemd 模板见 rl-training-studio.service，安装前修改 User、WorkingDir
 
 打开 [本机工作台的服务器视图](http://127.0.0.1:8000/?target=asus-server)，或在页面顶部「运行目标」选择 asus-server。看到「SSH 已连接」即可新建实验、暂停、恢复、停止或查看服务器资源。原有本机实验可切换回「本机」查看。每个标签页独立选择目标。
 
-验证与全量仿真统一通过 WebUI 启动或登记。在项目根目录使用项目 Python 环境运行 `python scripts/studio_simulation.py --job <唯一任务名> --name <显示名> command -- <原命令及参数>` 可登记脚本仿真。独立 Phase 3 检查点评估可改用 `eval` 子命令，展示已完成轨迹数，参数见 `python scripts/studio_simulation.py --job help --name help eval --help`。Dashboard 显示运行中任务，Training Monitor 同时保留近期完成和失败任务。状态和独立评估文件写入 `outputs/studio_jobs/<唯一任务名>`。
+验证与全量仿真统一通过 WebUI 启动或登记。在项目根目录使用项目 Python 环境运行 `python scripts/studio_simulation.py --job <唯一任务名> --name <显示名> command -- <原命令及参数>` 可登记脚本仿真。独立 Phase 3 检查点评估可改用 `eval` 子命令，展示已完成轨迹数，参数见 `python scripts/studio_simulation.py --job help --name help eval --help`。Dashboard 显示运行中任务。Training Monitor 的顶部实验下拉框同时列出托管实验与 CLI 任务，包括近期完成和失败的 CLI 任务。状态和独立评估文件写入 `outputs/studio_jobs/<唯一任务名>`。
 
 本机 API 使用已配置的 OpenSSH 别名与密钥，在随机本机端口建立到服务器 127.0.0.1:18765 的 SSH 转发。HTTP 控制、日志、资源采样、报告下载和 WebSocket 训练事件经此通道传输。SSH 断线时远程页面暂停控制并自动重试，重连后补读服务器指标。模型与完整实验文件保存在服务器部署目录的 outputs/studio 下。训练控制页面只管理这个服务创建的实验。
 
