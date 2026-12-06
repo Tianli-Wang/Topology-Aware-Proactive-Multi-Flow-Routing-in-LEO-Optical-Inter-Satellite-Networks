@@ -249,19 +249,42 @@ def _warmup_env_with_btrdr(
         snap = res.snapshot
 
 
+def _compute_bc_class_accuracies(
+    correct_flags: list[bool],
+    bc_classes: list[int],
+) -> dict[str, float]:
+    """按 4 类行为标签汇总 BC Top-1 准确率（0=keep, 1=init, 2=recover, 3=proactive）。"""
+    ok_cnt = [0, 0, 0, 0]
+    tot_cnt = [0, 0, 0, 0]
+    for ok, cls_id in zip(correct_flags, bc_classes):
+        tot_cnt[cls_id] += 1
+        if ok:
+            ok_cnt[cls_id] += 1
+    route_tot = tot_cnt[1] + tot_cnt[2] + tot_cnt[3]
+    route_ok = ok_cnt[1] + ok_cnt[2] + ok_cnt[3]
+    return {
+        "keep_acc": (ok_cnt[0] / tot_cnt[0]) if tot_cnt[0] > 0 else 1.0,
+        "route_acc": (route_ok / route_tot) if route_tot > 0 else 1.0,
+        "route_init_acc": (ok_cnt[1] / tot_cnt[1]) if tot_cnt[1] > 0 else 1.0,
+        "route_recover_acc": (ok_cnt[2] / tot_cnt[2]) if tot_cnt[2] > 0 else 1.0,
+        "route_proactive_acc": (ok_cnt[3] / tot_cnt[3]) if tot_cnt[3] > 0 else 1.0,
+    }
+
+
 def _evaluate_bc_actor_chunks(
     model: torch.nn.Module,
     actor_chunks: list[tuple],
     chunk_meta: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
-) -> tuple[float, float, float]:
-    """在 eval 模式下统计 Actor 分块的加权平均交叉熵损失，以及 KEEP / ROUTE Top-1 准确率。"""
+) -> tuple[float, dict[str, float]]:
+    """在 eval 模式下统计 Actor 分块的加权平均交叉熵损失及 4 类 Top-1 准确率。"""
     was_training = model.training
     model.eval()
     w_loss_sum = 0.0
     w_total = 0.0
-    keep_ok = keep_tot = route_ok = route_tot = 0
+    ok_cnt = [0, 0, 0, 0]
+    tot_cnt = [0, 0, 0, 0]
     with torch.no_grad():
-        for chunk_data, (weights_t, is_route_t, acts_t) in zip(actor_chunks, chunk_meta):
+        for chunk_data, (weights_t, cls_t, acts_t) in zip(actor_chunks, chunk_meta):
             masked_logits, _, _ = _forward_actor_chunk_masked_logits(model, chunk_data)
             log_probs_all = masked_logits - masked_logits.logsumexp(dim=-1, keepdim=True)
             lps = log_probs_all.gather(1, acts_t.unsqueeze(1)).squeeze(1)
@@ -269,20 +292,24 @@ def _evaluate_bc_actor_chunks(
             correct = preds == acts_t
             w_loss_sum += float((-(weights_t * lps)).sum())
             w_total += float(weights_t.sum())
-            route_mask = is_route_t
-            keep_mask = ~is_route_t
-            if bool(keep_mask.any()):
-                keep_ok += int(correct[keep_mask].sum())
-                keep_tot += int(keep_mask.sum())
-            if bool(route_mask.any()):
-                route_ok += int(correct[route_mask].sum())
-                route_tot += int(route_mask.sum())
+            for cls_id in (0, 1, 2, 3):
+                cls_mask = cls_t == cls_id
+                if bool(cls_mask.any()):
+                    ok_cnt[cls_id] += int(correct[cls_mask].sum())
+                    tot_cnt[cls_id] += int(cls_mask.sum())
     if was_training:
         model.train()
     mean_loss = (w_loss_sum / w_total) if w_total > 0.0 else 0.0
-    keep_acc = (keep_ok / keep_tot) if keep_tot > 0 else 1.0
-    route_acc = (route_ok / route_tot) if route_tot > 0 else 1.0
-    return mean_loss, keep_acc, route_acc
+    route_tot = tot_cnt[1] + tot_cnt[2] + tot_cnt[3]
+    route_ok = ok_cnt[1] + ok_cnt[2] + ok_cnt[3]
+    accs = {
+        "keep_acc": (ok_cnt[0] / tot_cnt[0]) if tot_cnt[0] > 0 else 1.0,
+        "route_acc": (route_ok / route_tot) if route_tot > 0 else 1.0,
+        "route_init_acc": (ok_cnt[1] / tot_cnt[1]) if tot_cnt[1] > 0 else 1.0,
+        "route_recover_acc": (ok_cnt[2] / tot_cnt[2]) if tot_cnt[2] > 0 else 1.0,
+        "route_proactive_acc": (ok_cnt[3] / tot_cnt[3]) if tot_cnt[3] > 0 else 1.0,
+    }
+    return mean_loss, accs
 
 
 def _bc_warmup_actor_from_btrdr(
@@ -313,7 +340,10 @@ def _bc_warmup_actor_from_btrdr(
         )
         order_rng = random.Random(bc_order_seed)
         bc_samples: list[FlowSample] = []
-        is_route_flags: list[bool] = []
+        # 4 类行为标签：0=keep，1=初次接入 route_init，2=中断恢复 route_recover，3=主动预切 route_proactive
+        bc_classes: list[int] = []
+        # 标记 keep 样本是否为当前在传流，下采样时优先保留主动预切判定边界附近的样本
+        keep_is_active_service: list[bool] = []
 
         for _ in range(config.bc_warmup_steps):
             snap = env.observe()
@@ -411,6 +441,14 @@ def _bc_warmup_actor_from_btrdr(
 
                 if sum(valid_flags) > 1:
                     chosen_kind = options[expert_idx].kind
+                    if chosen_kind != ActionKind.ROUTE:
+                        cls_id = 0
+                    elif flow.service_path is not None:
+                        cls_id = 3
+                    elif flow.ever_served:
+                        cls_id = 2
+                    else:
+                        cls_id = 1
                     bc_samples.append(
                         FlowSample(
                             flow_id=fid,
@@ -421,7 +459,8 @@ def _bc_warmup_actor_from_btrdr(
                             old_log_prob=0.0,
                         )
                     )
-                    is_route_flags.append(chosen_kind == ActionKind.ROUTE)
+                    bc_classes.append(cls_id)
+                    keep_is_active_service.append(cls_id == 0 and flow.service_path is not None)
 
                 chosen = options[expert_idx]
                 actions[fid] = chosen
@@ -447,20 +486,72 @@ def _bc_warmup_actor_from_btrdr(
         return {
             "n_samples": 0,
             "n_keep": 0,
+            "n_keep_raw": 0,
             "n_route": 0,
+            "n_route_init": 0,
+            "n_route_recover": 0,
+            "n_route_proactive": 0,
             "route_weight": 1.0,
             "init_bc_loss": 0.0,
             "final_bc_loss": 0.0,
             "keep_acc": 1.0,
             "route_acc": 1.0,
+            "route_init_acc": 1.0,
+            "route_recover_acc": 1.0,
+            "route_proactive_acc": 1.0,
             "bc_seconds": perf_counter() - t_start,
         }
 
-    n_route = sum(1 for r in is_route_flags if r)
-    n_keep = len(bc_samples) - n_route
-    # 稳态下约 9 成样本为 KEEP，按样本比例上调 ROUTE 权重防止交叉熵被多数类淹没
-    route_weight = min(8.0, n_keep / max(1, n_route)) if n_route > 0 else 1.0
-    sample_weights = [route_weight if r else 1.0 for r in is_route_flags]
+    # 1. 保留 100% 全部 ROUTE 样本，并对过多的 KEEP 样本做确定性下采样（优先保留在服流 KEEP 边界样本）
+    route_indices = [idx for idx, cls_id in enumerate(bc_classes) if cls_id != 0]
+    active_keep_indices = [
+        idx for idx, (cls_id, is_srv) in enumerate(zip(bc_classes, keep_is_active_service))
+        if cls_id == 0 and is_srv
+    ]
+    other_keep_indices = [
+        idx for idx, (cls_id, is_srv) in enumerate(zip(bc_classes, keep_is_active_service))
+        if cls_id == 0 and not is_srv
+    ]
+    n_keep_raw = len(active_keep_indices) + len(other_keep_indices)
+    n_route_raw = len(route_indices)
+    if n_route_raw > 0 and n_keep_raw > max(512, 4 * n_route_raw):
+        target_keep = max(512, 4 * n_route_raw)
+        keep_rng = random.Random(bc_seed + 13)
+        if len(active_keep_indices) >= target_keep:
+            kept_keep_indices = keep_rng.sample(active_keep_indices, target_keep)
+        else:
+            need_other = target_keep - len(active_keep_indices)
+            kept_keep_indices = active_keep_indices + keep_rng.sample(other_keep_indices, need_other)
+    else:
+        kept_keep_indices = active_keep_indices + other_keep_indices
+
+    selected_indices = route_indices + kept_keep_indices
+    # 确定性打乱样本顺序，避免各类别集中分布在单个 minibatch 内影响梯度稳定性
+    random.Random(bc_seed + 29).shuffle(selected_indices)
+    bc_samples = [bc_samples[idx] for idx in selected_indices]
+    bc_classes = [bc_classes[idx] for idx in selected_indices]
+
+    cls_counts = [0, 0, 0, 0]
+    for cls_id in bc_classes:
+        cls_counts[cls_id] += 1
+    n_keep = cls_counts[0]
+    n_route_init = cls_counts[1]
+    n_route_recover = cls_counts[2]
+    n_route_proactive = cls_counts[3]
+    n_route = n_route_init + n_route_recover + n_route_proactive
+
+    # 2. 4 类精细平衡加权：将 KEEP 总权重均分给存在的各 ROUTE 子类，防止主动预切/恢复被多数类或初次接入淹没
+    if n_route > 0:
+        active_route_cls = [c for c in (1, 2, 3) if cls_counts[c] > 0]
+        target_per_route_cls = float(max(1, n_keep)) / float(len(active_route_cls))
+        cls_weights = {0: 1.0}
+        for c in active_route_cls:
+            cls_weights[c] = min(32.0, target_per_route_cls / float(cls_counts[c]))
+        sample_weights = [cls_weights[c] for c in bc_classes]
+        route_weight = sum(w for w, c in zip(sample_weights, bc_classes) if c != 0) / float(n_route)
+    else:
+        sample_weights = [1.0] * len(bc_samples)
+        route_weight = 1.0
 
     bc_optimizer = torch.optim.Adam(actor_params, lr=config.bc_learning_rate)
     n_mb_target = max(4, int(config.num_minibatches))
@@ -484,13 +575,13 @@ def _bc_warmup_actor_from_btrdr(
         chunk_meta: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         for s_start, s_end in spans:
             w_t = torch.tensor(sample_weights[s_start:s_end], dtype=torch.float32, device=device)
-            r_t = torch.tensor(is_route_flags[s_start:s_end], dtype=torch.bool, device=device)
+            c_t = torch.tensor(bc_classes[s_start:s_end], dtype=torch.long, device=device)
             a_t = torch.tensor(
                 [s.action_index for s in bc_samples[s_start:s_end]], dtype=torch.long, device=device
             )
-            chunk_meta.append((w_t, r_t, a_t))
+            chunk_meta.append((w_t, c_t, a_t))
 
-        init_bc_loss, _, _ = _evaluate_bc_actor_chunks(model, actor_chunks, chunk_meta)
+        init_bc_loss, _ = _evaluate_bc_actor_chunks(model, actor_chunks, chunk_meta)
         model.train()
         for _ in range(config.bc_epochs):
             for mb_indices in _partition_chunk_indices(len(actor_chunks), n_mb_target):
@@ -510,33 +601,24 @@ def _bc_warmup_actor_from_btrdr(
                 )
                 bc_optimizer.step()
 
-        final_bc_loss, keep_acc, route_acc = _evaluate_bc_actor_chunks(
-            model, actor_chunks, chunk_meta
-        )
+        final_bc_loss, accs = _evaluate_bc_actor_chunks(model, actor_chunks, chunk_meta)
     else:
         init_bc_loss = 0.0
         final_bc_loss = 0.0
-        keep_acc = 1.0
-        route_acc = 1.0
+        accs = _compute_bc_class_accuracies([], [])
         model.train()
         for ep in range(config.bc_epochs):
             bc_optimizer.zero_grad()
             w_sum = sum(sample_weights)
             losses = []
-            keep_ok = keep_tot = route_ok = route_tot = 0
-            for s, w, is_r in zip(bc_samples, sample_weights, is_route_flags):
+            correct_flags: list[bool] = []
+            for s, w in zip(bc_samples, sample_weights):
                 dist = model.masked_distribution(s.graph, s.flow_index, s.mask)
                 act_t = torch.tensor(s.action_index, dtype=torch.long, device=dist.logits.device)
                 lp = dist.log_prob(act_t)
                 losses.append(-w * lp)
                 if ep in (0, config.bc_epochs - 1):
-                    ok = int(dist.probs.argmax()) == s.action_index
-                    if is_r:
-                        route_tot += 1
-                        route_ok += int(ok)
-                    else:
-                        keep_tot += 1
-                        keep_ok += int(ok)
+                    correct_flags.append(int(dist.probs.argmax()) == s.action_index)
             total_loss = torch.stack(losses).sum() / max(w_sum, 1e-8)
             if ep == 0:
                 init_bc_loss = float(total_loss.detach())
@@ -546,18 +628,25 @@ def _bc_warmup_actor_from_btrdr(
             )
             bc_optimizer.step()
             final_bc_loss = float(total_loss.detach())
-            keep_acc = (keep_ok / keep_tot) if keep_tot > 0 else 1.0
-            route_acc = (route_ok / route_tot) if route_tot > 0 else 1.0
+            if ep == config.bc_epochs - 1:
+                accs = _compute_bc_class_accuracies(correct_flags, bc_classes)
 
     return {
         "n_samples": len(bc_samples),
         "n_keep": n_keep,
+        "n_keep_raw": n_keep_raw,
         "n_route": n_route,
+        "n_route_init": n_route_init,
+        "n_route_recover": n_route_recover,
+        "n_route_proactive": n_route_proactive,
         "route_weight": float(route_weight),
         "init_bc_loss": float(init_bc_loss),
         "final_bc_loss": float(final_bc_loss),
-        "keep_acc": float(keep_acc),
-        "route_acc": float(route_acc),
+        "keep_acc": float(accs["keep_acc"]),
+        "route_acc": float(accs["route_acc"]),
+        "route_init_acc": float(accs["route_init_acc"]),
+        "route_recover_acc": float(accs["route_recover_acc"]),
+        "route_proactive_acc": float(accs["route_proactive_acc"]),
         "bc_seconds": perf_counter() - t_start,
     }
 
@@ -1668,10 +1757,17 @@ def train_parallel_mappo(
                 print(
                     "[bc_warmup] "
                     f"samples={bc_warmup_stats['n_samples']} "
-                    f"(keep={bc_warmup_stats['n_keep']}, route={bc_warmup_stats['n_route']}, "
+                    f"(keep={bc_warmup_stats['n_keep']}/{bc_warmup_stats['n_keep_raw']}, "
+                    f"route={bc_warmup_stats['n_route']}"
+                    f"[init={bc_warmup_stats['n_route_init']}, "
+                    f"recover={bc_warmup_stats['n_route_recover']}, "
+                    f"proactive={bc_warmup_stats['n_route_proactive']}], "
                     f"w={bc_warmup_stats['route_weight']:.2f}) "
                     f"loss={bc_warmup_stats['init_bc_loss']:.3f}->{bc_warmup_stats['final_bc_loss']:.3f} "
-                    f"acc=(keep={bc_warmup_stats['keep_acc']:.3f}, route={bc_warmup_stats['route_acc']:.3f}) "
+                    f"acc=(keep={bc_warmup_stats['keep_acc']:.3f}, route={bc_warmup_stats['route_acc']:.3f} "
+                    f"[init={bc_warmup_stats['route_init_acc']:.3f}, "
+                    f"recover={bc_warmup_stats['route_recover_acc']:.3f}, "
+                    f"proactive={bc_warmup_stats['route_proactive_acc']:.3f}]) "
                     f"time={bc_warmup_stats['bc_seconds']:.2f}s",
                     flush=True,
                 )

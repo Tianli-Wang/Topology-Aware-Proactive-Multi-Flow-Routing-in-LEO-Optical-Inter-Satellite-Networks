@@ -388,17 +388,26 @@ def test_bc_warmup_actor_from_btrdr(tmp_path):
     for key in (
         "n_samples",
         "n_keep",
+        "n_keep_raw",
         "n_route",
+        "n_route_init",
+        "n_route_recover",
+        "n_route_proactive",
         "route_weight",
         "init_bc_loss",
         "final_bc_loss",
         "keep_acc",
         "route_acc",
+        "route_init_acc",
+        "route_recover_acc",
+        "route_proactive_acc",
         "bc_seconds",
     ):
         assert key in bc
         assert math.isfinite(bc[key]), key
     assert bc["n_samples"] > 0
+    assert bc["n_keep"] <= bc["n_keep_raw"]
+    assert bc["n_route"] == bc["n_route_init"] + bc["n_route_recover"] + bc["n_route_proactive"]
     assert bc["final_bc_loss"] < bc["init_bc_loss"]
     assert summary["actor_parameter_l2_change"] > 0.0
 

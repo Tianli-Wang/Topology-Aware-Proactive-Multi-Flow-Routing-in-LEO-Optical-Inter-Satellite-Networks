@@ -20,7 +20,10 @@
     "max_gsl_distance_km": 2800.0,
     "max_gsl_links_per_station": 6,
     "gsl_pat_duration": 0.0,
-    "data_range_bits": [15000000.0, 45000000.0],
+    "data_range_bits": [
+      15000000.0,
+      45000000.0
+    ],
     "rate_bps": 1000000.0
   },
   "environment": {
@@ -67,8 +70,8 @@
     "normalize_advantage": true,
     "use_lookahead": true,
     "warmup_seconds": 60.0,
-    "bc_warmup_steps": 180,
-    "bc_epochs": 12,
+    "bc_warmup_steps": 600,
+    "bc_epochs": 20,
     "bc_learning_rate": 0.002,
     "critic_steady_state_init": true,
     "critic_warmup_updates": 10,
