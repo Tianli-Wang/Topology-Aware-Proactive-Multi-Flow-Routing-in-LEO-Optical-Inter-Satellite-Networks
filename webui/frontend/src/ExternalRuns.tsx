@@ -15,6 +15,11 @@ export type ExternalJob = {
   reward_history: (number | null)[];
   history?: Record<string, number>[];
   evaluations?: [number, number][];
+  kind?: "command" | "eval";
+  status?: "RUNNING" | "COMPLETED" | "FAILED";
+  completed?: number;
+  total?: number | null;
+  error?: string;
 };
 
 /** 定时轮询外部命令行启动的 Phase 3 训练任务，供 Dashboard 与 Monitor 共享使用。 */
@@ -58,44 +63,45 @@ export function useExternalJobs(includeRecent: boolean) {
 /** 脚本训练没有 Studio 的生命周期回调，面板只展示训练进程实际写出的指标。 */
 export function ExternalRuns({
   monitor = false,
-  jobs: externalJobs,
-  error: externalError,
+  jobs,
+  error,
 }: {
   monitor?: boolean;
-  jobs?: ExternalJob[];
+  jobs: ExternalJob[];
   error?: string;
 }) {
-  const [chosen, choose] = useState("");
-  const own = useExternalJobs(externalJobs ? false : monitor);
-  const jobs = externalJobs ?? own.jobs;
-  const error = externalError ?? own.error;
-
   if (!jobs.length && !error) return null;
-  const selected = jobs.find((j) => j.output === chosen) ?? jobs[0];
 
   return (
     <div className="external-runs-wrap">
       {error && <p role="alert">{error}</p>}
-      {monitor && jobs.length > 1 && (
-        <div className="tools" style={{ marginBottom: 12 }}>
-          <label>
-            脚本实验{" "}
-            <select
-              value={selected?.output}
-              onChange={(e) => choose(e.target.value)}
-            >
-              {jobs.map((j) => (
-                <option key={j.output} value={j.output}>
-                  {j.method} · {j.output.split("/").slice(-4).join("/")} ·{" "}
-                  {j.pid ? "运行中" : "已完成"}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-      )}
-      {(monitor ? (selected ? [selected] : []) : jobs).map((j) => {
+      {jobs.map((j) => {
         const m = j.metrics || {};
+        // 独立仿真按轨迹或脚本状态展示，无需训练 Update 指标。
+        if (j.kind) {
+          return (
+            <section key={j.output} className="external-card">
+              <div className="section-head">
+                <div>
+                  <h2>{j.name}</h2>
+                  <small>{j.kind === "eval" ? "脚本评估" : "脚本仿真"}</small>
+                </div>
+                <StatusBadge status={j.status ?? "RUNNING"} />
+              </div>
+              {j.total ? (
+                <>
+                  <progress value={j.completed ?? 0} max={j.total} />
+                  <p className="muted-note">轨迹 {j.completed ?? 0} / {j.total}</p>
+                </>
+              ) : null}
+              {j.error && <p role="alert">{j.error}</p>}
+              <details className="path-details">
+                <summary>服务器输出目录</summary>
+                <pre>{j.output}</pre>
+              </details>
+            </section>
+          );
+        }
         return (
           <section key={j.output} className="external-card">
             <div className="section-head">

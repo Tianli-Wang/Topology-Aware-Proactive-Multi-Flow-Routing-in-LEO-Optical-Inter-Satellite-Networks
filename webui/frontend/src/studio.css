@@ -213,6 +213,11 @@ main {
   color: #8bc2f5;
 }
 
+/* 实验名可能较长，选择器仍须能在窄窗口内完整布局。 */
+.top select {
+  max-width: 100%;
+}
+
 .device-pill {
   margin-left: auto;
   font-size: 12px;
@@ -854,18 +859,6 @@ textarea {
 
 .compact-sys-bar strong {
   color: #7ee0e6;
-}
-
-.monitor-switcher {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 14px;
-}
-
-.monitor-switcher button.active {
-  background: #235fa8;
-  border-color: #3a7ed0;
-  color: #fff;
 }
 
 /* 指标六图与次要指标 */

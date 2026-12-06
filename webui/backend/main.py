@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from leo_routing.learning.trainer import TrainConfig
 from leo_routing.core.config import EnvConfig
-from .store import ACTIVE, DATA, ROOT, db, state, write_json
+from .store import ACTIVE, CONFIG_ROOT, DATA, PROJECT_ROOT, ROOT, db, state, write_json
 
 
 class Experiment(BaseModel):
@@ -75,15 +75,27 @@ def validated(spec):
             "mega_constellation",
         ):
             raise ValueError("未知场景")
+        if PROJECT_ROOT != ROOT and scenario["kind"] != "two_flow":
+            # 默认 CSV 也随模板来源移动；直接给定 stations/pairs 时仍由场景工厂优先使用。
+            mega = scenario["kind"] == "mega_constellation"
+            for key, inline, name in (
+                ("ground_stations_file", "stations", "ground_stations_global.csv" if mega else "ground_stations.csv"),
+                ("traffic_pairs_file", "pairs", "traffic_pairs_hot36.csv" if mega else "traffic_pairs.csv"),
+            ):
+                if inline not in scenario:
+                    scenario.setdefault(key, f"configs/{name}")
         for k in ("traffic_pairs_file", "ground_stations_file"):
             if k in scenario:
-                p = (ROOT / scenario[k]).resolve()
+                p = (PROJECT_ROOT / scenario[k]).resolve()
                 if (
-                    not p.is_relative_to(ROOT / "configs")
+                    not p.is_relative_to(CONFIG_ROOT)
                     or p.suffix != ".csv"
                     or not p.is_file()
                 ):
                     raise ValueError("场景 CSV 必须位于 configs 下")
+                if PROJECT_ROOT != ROOT:
+                    # 后续训练工作进程与评估独立启动，统一使用校验后的绝对路径。
+                    scenario[k] = str(p)
         json.dumps(data, allow_nan=False)
     except (ValueError, TypeError) as exc:
         raise HTTPException(422, str(exc))
@@ -338,7 +350,7 @@ def health():
 @app.get("/api/config/templates")
 def templates():
     results = {}
-    config_dir = ROOT / "configs"
+    config_dir = CONFIG_ROOT
     # 仓库中的命令行场景也用于工作台评估，沿用原来的模板名与三个场景配置段。
     for p in sorted(config_dir.glob("*.json")):
         d = json.loads(p.read_text(encoding="utf8"))
@@ -875,22 +887,9 @@ def report_file(key: UUID, job: UUID, filename: str):
     return FileResponse(path, filename=filename)
 
 
-@app.get("/api/topology/{asset}")
-def topology(asset: str):
-    """以白名单复用子模块的原生 2D/3D 路由日志查看器。"""
-    if asset not in (
-        "leoRoutingWebUI.html",
-        "leoRouting3DWebUI.html",
-        "map.jpg",
-        "leo_routing_adapter.js",
-        "leo_routing_3d.js",
-        "leo_routing_3d_math.js",
-    ):
-        raise HTTPException(404)
-    path = ROOT / "external" / "Satellate-2D-visualization" / asset
-    if not path.is_file():
-        raise HTTPException(404, "可视化子模块尚未安装")
-    return FileResponse(path)
+from .topology import router as topology_router
+
+app.include_router(topology_router)
 
 
 dist = ROOT / "webui" / "frontend" / "dist"

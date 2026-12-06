@@ -7,10 +7,51 @@ from pathlib import Path
 
 import psutil
 from fastapi import APIRouter
-from .store import ROOT
+from .store import PROJECT_ROOT, ROOT
 
 router = APIRouter()
 SOURCE = "Topology-Aware-Proactive-Multi-Flow-Routing-in-LEO-Optical-Inter-Satellite-Networks"
+
+
+def monitored_simulations(include_recent):
+    """读取可信项目下的任务状态，按进程启动时刻识别退出或重用的 PID。"""
+    base = PROJECT_ROOT / "outputs" / "studio_jobs"
+    active_jobs, recent_jobs = [], []
+    for manifest in base.glob("*/status.json"):
+        try:
+            if manifest.resolve() != manifest or manifest.stat().st_size > 64 * 1024:
+                continue
+            state = json.loads(manifest.read_text(encoding="utf-8"))
+            # 显示名独立保存，运行中可改名，进度写入也不会覆盖它。
+            label_path = manifest.with_name("display_name.txt")
+            if label_path.resolve() == label_path and label_path.is_file() and label_path.stat().st_size <= 1024:
+                label = label_path.read_text(encoding="utf-8").strip()
+                if label:
+                    state["name"] = label
+            status = state["status"]
+            if status == "RUNNING":
+                try:
+                    proc = psutil.Process(state["pid"])
+                    if abs(proc.create_time() - state["started"]) > 0.1 or proc.status() == psutil.STATUS_ZOMBIE:
+                        status = "FAILED"
+                except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                    status = "FAILED"
+                if status == "FAILED":
+                    state["error"] = "任务进程已退出，未写入最终状态"
+            job = dict(
+                state,
+                status=status,
+                output=str(manifest.parent),
+                method="Phase 3",
+                metrics={},
+                pid=state["pid"] if status == "RUNNING" else None,
+            )
+            (active_jobs if status == "RUNNING" else recent_jobs).append(job)
+        except (OSError, ValueError, TypeError, KeyError, psutil.Error):
+            continue
+    if include_recent:
+        active_jobs.extend(sorted(recent_jobs, key=lambda j: j["started"], reverse=True)[:8])
+    return active_jobs
 
 
 def latest_updates(path):
@@ -137,4 +178,4 @@ def active(include_recent: bool = False):
                                 )
                 except (OSError, ValueError):
                     pass
-    return jobs
+    return monitored_simulations(include_recent) + jobs

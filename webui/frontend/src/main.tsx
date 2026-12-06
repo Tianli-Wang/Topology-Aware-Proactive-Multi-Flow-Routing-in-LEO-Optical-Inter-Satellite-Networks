@@ -62,9 +62,7 @@ function App() {
   const [busyAction, setBusyAction] = useState("");
   const [draftSpec, setDraftSpec] = useState<Dict | null>(null);
   const [evalCkpt, setEvalCkpt] = useState("");
-  const [monitorSource, setMonitorSource] = useState<"studio" | "external">(
-    "studio",
-  );
+  const [cliOutput, selectCli] = useState("");
   const [logAutoRefresh, setLogAutoRefresh] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -94,15 +92,17 @@ function App() {
     sessionStorage.setItem("studio.run." + STORAGE_SCOPE, id);
   }, [id]);
 
-  // 外部 CLI 脚本探测：本机与远程均支持，无脚本运行时不占用 UI 空间。
-  const external = useExternalJobs(page === "Training Monitor");
-  useEffect(() => {
-    if (monitorSource === "external" && external.jobs.length === 0) {
-      setMonitorSource("studio");
-    }
-  }, [monitorSource, external.jobs.length]);
-
+  // 监控页还包含近期结束的 CLI 任务；其他页面继续使用托管实验 ID 调用 API。
+  const isMonitor = page === "Training Monitor";
+  const external = useExternalJobs(isMonitor);
   const run = runs.find((r) => r.id === id);
+  const cliJob = isMonitor
+    ? external.jobs.find((job) => job.output === cliOutput) ??
+      (run ? undefined : external.jobs[0])
+    : undefined;
+  const selectedStatus = cliJob
+    ? cliJob.status ?? (cliJob.pid ? "RUNNING" : "COMPLETED")
+    : run?.status;
   const rows = React.useMemo(
     () => events.filter((e) => e.event === "update_completed"),
     [events],
@@ -321,20 +321,35 @@ function App() {
       <main>
         <div className="top">
           <Activity size={15} />
-          <span className="top-status">{run?.status || "无活动任务"}</span>
+          <span className="top-status">{selectedStatus || "无活动任务"}</span>
           <select
             aria-label="当前选择实验"
-            value={id}
-            onChange={(e) => select(e.target.value)}
+            value={cliJob ? "cli:" + cliJob.output : id}
+            onChange={(e) => {
+              const value = e.target.value;
+              if (value.startsWith("cli:")) {
+                selectCli(value.slice(4));
+              } else {
+                selectCli("");
+                select(value);
+              }
+            }}
           >
             <option value="">选择实验</option>
             {runs.map((r) => (
               <option key={r.id} value={r.id}>
-                {r.name} · {r.id.slice(0, 8)} ({r.status})
+                {r.name} · {isMonitor && "Studio · "}{r.id.slice(0, 8)} ({r.status})
+              </option>
+            ))}
+            {isMonitor && external.jobs.map((job) => (
+              <option key={job.output} value={"cli:" + job.output}>
+                {job.kind ? job.name : job.method + " · " + job.output.split("/").slice(-4).join("/")} · CLI ({job.status ?? (job.pid ? "RUNNING" : "COMPLETED")})
               </option>
             ))}
           </select>
-          <b className="device-pill">{run?.config?.training?.device || "—"}</b>
+          <b className="device-pill">
+            {(cliJob ? cliJob.device : run?.config?.training?.device) || "—"}
+          </b>
         </div>
         <article>
           <div className="heading">
@@ -360,7 +375,7 @@ function App() {
                 ]);
                 select(createdRun.id);
                 setDraftSpec(null);
-                setMonitorSource("studio");
+                selectCli("");
                 setPage("Training Monitor");
               }}
             />
@@ -379,7 +394,7 @@ function App() {
               selectedId={id}
               onSelect={(runId) => {
                 select(runId);
-                setMonitorSource("studio");
+                selectCli("");
                 nav("Training Monitor");
               }}
               onAction={runAction}
@@ -397,13 +412,10 @@ function App() {
               busyAction={busyAction}
               onSelectRun={(runId) => {
                 select(runId);
-                setMonitorSource("studio");
+                selectCli("");
                 nav("Training Monitor");
               }}
-              onOpenMonitor={() => {
-                setMonitorSource("studio");
-                nav("Training Monitor");
-              }}
+              onOpenMonitor={() => nav("Training Monitor")}
               onOpenNew={() => nav("New Experiment")}
               onAction={(a) => id && runAction(id, a)}
               onTableAction={runAction}
@@ -413,30 +425,11 @@ function App() {
             />
           ) : page === "Training Monitor" ? (
             <>
-              {external.jobs.length > 0 && (
-                <div className="monitor-switcher">
-                  <button
-                    type="button"
-                    className={monitorSource === "studio" ? "active" : ""}
-                    onClick={() => setMonitorSource("studio")}
-                  >
-                    Studio 托管实验（{run?.name || "未选择"}）
-                  </button>
-                  <button
-                    type="button"
-                    className={monitorSource === "external" ? "active" : ""}
-                    onClick={() => setMonitorSource("external")}
-                  >
-                    外部 CLI 脚本（{external.jobs.length}）
-                  </button>
-                </div>
-              )}
-
-              {monitorSource === "external" && external.jobs.length > 0 ? (
+              {external.error && <p role="alert">{external.error}</p>}
+              {cliJob ? (
                 <ExternalRuns
                   monitor={true}
-                  jobs={external.jobs}
-                  error={external.error}
+                  jobs={[cliJob]}
                 />
               ) : (
                 <>

@@ -8,6 +8,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+# 部署副本运行代码，配置目录可指向原仿真项目，默认沿用当前仓库。
+PROJECT_ROOT = Path(os.environ.get("RL_STUDIO_PROJECT_ROOT", ROOT)).resolve()
+CONFIG_ROOT = (PROJECT_ROOT / "configs").resolve()
 DATA = Path(os.environ.get("RL_STUDIO_DATA", ROOT / "outputs" / "studio")).resolve()
 ACTIVE = ("STARTING", "RUNNING", "PAUSING", "PAUSED", "STOPPING", "FINALIZING")
 TERMINAL = ("STOPPED", "FAILED", "COMPLETED")

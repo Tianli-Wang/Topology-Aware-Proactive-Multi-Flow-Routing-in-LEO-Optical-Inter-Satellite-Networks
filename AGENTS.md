@@ -6,6 +6,7 @@
 - 本对话用于长期协助用户阅读已收集的论文，并将用户认可的相应记录汇总到 `C:\Users\Tianl\Documents\PhD\Papers\ArticleCollect`。
 - 主动管理 Git：每次完成阶段性代码、配置或文档修改并通过测试验证后，主动执行本地 Git 提交（如涉及子模块则先提交子模块再更新主仓指针；排除 `outputs/` 等临时产物、不擅自 push 到远端），无需等待用户每次提醒。
 - 进度条显示规范：运行测试或全量仿真时默认开启终端原地刷新进度条（不在常规运行命令与脚本中加 `--no-progress`；重定向到日志文件或非 TTY 管道时由 `core/progress.py` 的 `disable=None` 自动静默，避免日志刷屏）。
+- 所有仿真任务都要在 WebUI 中显示，包括验证、独立评估和全量仿真。通过 Studio 启动，或使用 `scripts/studio_simulation.py` 登记脚本任务，并在启动后确认任务卡可见。
 
 ## 阅读与归档
 

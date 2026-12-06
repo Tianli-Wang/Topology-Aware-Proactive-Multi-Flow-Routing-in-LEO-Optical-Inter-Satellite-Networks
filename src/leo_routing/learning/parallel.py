@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from copy import deepcopy
 import csv
 from dataclasses import asdict, is_dataclass, replace
@@ -1564,9 +1564,15 @@ def train_parallel_mappo(
     normalize_per_env: bool = True,
     show_progress: bool = False,
     observer=None,
+    checkpoint_updates: tuple[int, ...] = (),
 ) -> dict:
     """运行多进程并行采集 + GPU 合批更新的连续时间 MAPPO 训练并保存标准检查点。"""
     output_dir = Path(output_dir)
+    stages = set(checkpoint_updates)
+    if any(update < 0 or update >= config.updates for update in stages):
+        raise ValueError("阶段检查点须早于最后一次更新，0 表示 BC 结束")
+    if 0 in stages and config.bc_warmup_steps <= 0:
+        raise ValueError("保存 BC 后检查点需要启用 BC")
     output_dir.mkdir(parents=True, exist_ok=True)
     artifacts = [output_dir / name for name in ("checkpoint.pt", "training.jsonl", "summary.json")]
     if any(path.exists() for path in artifacts):
@@ -1593,6 +1599,25 @@ def train_parallel_mappo(
         )
         actor_optimizer = torch.optim.Adam(actor_params, lr=config.learning_rate)
         critic_optimizer = torch.optim.Adam(critic_params, lr=critic_lr)
+        algo_name = f"continuous_time_sequential_{config.arch}_mappo"
+
+        def save_checkpoint(path, summary):
+            # 所有阶段复用标准格式，评估器可以像加载最终权重一样直接加载。
+            temporary = path.with_suffix(".pt.tmp")
+            torch.save(
+                {
+                    "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    "optimizer_state": {"actor": actor_optimizer.state_dict(), "critic": critic_optimizer.state_dict()},
+                    "config": asdict(config),
+                    "environment_config": env_config_dict,
+                    "scenario_config": scenario_config_dict,
+                    "allow_rejection": allow_rej,
+                    "summary": summary,
+                },
+                temporary,
+            )
+            temporary.replace(path)
+
         if observer:
             # 可选续训只载入模型和优化器；新任务仍按原有方式初始化各条环境轨迹。
             observer.initialize(model, actor_optimizer, critic_optimizer)
@@ -1650,6 +1675,8 @@ def train_parallel_mappo(
                     f"time={bc_warmup_stats['bc_seconds']:.2f}s",
                     flush=True,
                 )
+                if 0 in stages:
+                    save_checkpoint(output_dir / "after_bc.pt", {"algorithm": algo_name, "update": 0})
             for update_index in range(config.updates):
                 # 工作台通过可选观察器记录采样阶段。命令行调用默认跳过全部回调。
                 if observer:
@@ -1705,6 +1732,10 @@ def train_parallel_mappo(
                                    actor_parameter_l2_change=float((torch.cat([p.detach().flatten() for p in actor_params])-initial_actor).norm().cpu()))
                 log_file.write(json.dumps(metrics, ensure_ascii=False, allow_nan=False) + "\n")
                 log_file.flush()
+                if update_index + 1 in stages:
+                    completed = update_index + 1
+                    save_checkpoint(output_dir / f"update-{completed:04d}.pt",
+                                    {"algorithm": algo_name, "update": completed})
                 pbar.set_postfix(
                     ev=f"{metrics['explained_variance']:.2f}",
                     r=f"{metrics['mean_reward']:.1f}",
@@ -1721,7 +1752,6 @@ def train_parallel_mappo(
 
         final = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
         final_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
-        algo_name = f"continuous_time_sequential_{config.arch}_mappo"
         summary = {
             "algorithm": algo_name,
             "config": asdict(config),
@@ -1757,21 +1787,7 @@ def train_parallel_mappo(
             + "\n",
             encoding="utf-8",
         )
-        torch.save(
-            {
-                "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                "optimizer_state": {
-                    "actor": actor_optimizer.state_dict(),
-                    "critic": critic_optimizer.state_dict(),
-                },
-                "config": asdict(config),
-                "environment_config": env_config_dict,
-                "scenario_config": scenario_config_dict,
-                "allow_rejection": allow_rej,
-                "summary": summary,
-            },
-            artifacts[0],
-        )
+        save_checkpoint(artifacts[0], summary)
         artifacts[2].write_text(
             json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False),
             encoding="utf-8",
@@ -1939,6 +1955,8 @@ def _eval_single_seed_with_env(
         raise ValueError(f"未知评测策略类型：{kind}")
 
     observed: dict[int, tuple] = {}
+    # 仅按需记录无延迟轨迹的动作指纹，将序列化留在决策计时区间之外。
+    action_digest = hashlib.sha256() if policy_spec.get("action_digest") else None
     snapshot = env.observe()
     _record_arrivals_for_fingerprint(snapshot, observed)
     total_cost = 0.0
@@ -2028,6 +2046,17 @@ def _eval_single_seed_with_env(
                 round_ms_list.append(decide_s * 1000.0)
                 _accumulate_stats()
                 _record_first_ranks(order, cur_snap.flows.keys())
+
+        if action_digest is not None:
+            # 用终端对表示每一跳，保留物理路径中的平行链路与跳序。
+            decision = [
+                (fid, act.kind.value, [edge.endpoints for edge in act.path] if act.path is not None else None)
+                for fid, act in sorted(actions.items())
+            ]
+            action_digest.update(json.dumps(
+                [float(cur_snap.time).hex(), order, decision], separators=(",", ":")
+            ).encode("utf-8"))
+            action_digest.update(b"\n")
 
         res = (
             env.step(actions, order=order, until=cur_until)
@@ -2131,6 +2160,11 @@ def _eval_single_seed_with_env(
         "only_keep_or_cancel_ratio": (only_kc_cnt / k_flows_sum) if k_flows_sum > 0 else 0.0,
         "masked_candidate_ratio": (cand_masked / cand_total) if cand_total > 0 else 0.0,
         "mean_step_wall_ms": (sum(round_ms_list) / len(round_ms_list)) if round_ms_list else 0.0,
+        "p90_step_wall_ms": (
+            sorted(round_ms_list)[math.ceil(0.9 * len(round_ms_list)) - 1]
+            if round_ms_list else 0.0
+        ),
+        "actions_sha256": action_digest.hexdigest() if action_digest is not None else None,
         "elapsed_seconds": float(elapsed),
         "actual_arrivals_sha256": fingerprint,
         "_arrival_rows": arrival_rows,
@@ -2154,6 +2188,7 @@ def evaluate_methods_parallel(
     max_replans: int = 3,
     allow_truncated_in_summary: bool = False,
     show_progress: bool = False,
+    on_run_complete=None,
 ) -> dict:
     """在配对随机种子上并行评测多类路由方法并检验外生到达序列完全一致。"""
     if not methods:
@@ -2194,7 +2229,10 @@ def evaluate_methods_parallel(
             enabled=show_progress,
         ) as pbar:
             for task in tasks:
-                runs.append(_eval_single_seed_worker(task))
+                row = _eval_single_seed_worker(task)
+                runs.append(row)
+                if on_run_complete is not None:
+                    on_run_complete(len(runs), len(tasks))
                 pbar.update(1)
     else:
         ctx = multiprocessing.get_context("spawn")
@@ -2209,9 +2247,16 @@ def evaluate_methods_parallel(
                 unit="run",
                 enabled=show_progress,
             ) as pbar:
-                for row in pool.map(_eval_single_seed_worker, mp_tasks):
+                # 按实际完成顺序刷新进度；最终报告仍使用固定顺序。
+                for future in as_completed(pool.submit(_eval_single_seed_worker, task) for task in mp_tasks):
+                    row = future.result()
                     runs.append(row)
+                    if on_run_complete is not None:
+                        on_run_complete(len(runs), len(tasks))
                     pbar.update(1)
+
+    task_order = {(task[0], task[3], task[7]): index for index, task in enumerate(tasks)}
+    runs.sort(key=lambda row: task_order[row["method"], row["seed"], row["order_seed"]])
 
     # 校验同一种子下外生到达序列一致性，并识别出现 hit_max_steps 截尾的待重跑配对组：
     # - 全部完整跑满 until_s（hit_max_steps=False）的运行必须具有完全一致的到达 SHA256；
