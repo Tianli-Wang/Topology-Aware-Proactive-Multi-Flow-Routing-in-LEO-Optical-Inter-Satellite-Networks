@@ -50,6 +50,8 @@ class EnvConfig:
     # 建链耗时模式：deterministic 沿用固定名义 PAT；fou 启用式(6)随机视场不确定度模型。
     pat_mode: str = "deterministic"
     fou_pat: dict | None = None
+    # 训练期可选：若设为非负秒数，则仅对无需主动预切的切换计入 switch 塑形惩罚，避免抑制濒断流前瞻预切
+    switch_shaping_exempt_proactive_s: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("delta_t", "lookahead", "latency_reference", "light_speed"):
@@ -74,6 +76,12 @@ class EnvConfig:
             raise ValueError("channel_slots 必须为正整数")
         if not math.isfinite(self.relay_processing_s) or self.relay_processing_s < 0:
             raise ValueError("relay_processing_s 必须是非负有限数")
+        if self.switch_shaping_exempt_proactive_s is not None and (
+            isinstance(self.switch_shaping_exempt_proactive_s, bool)
+            or not math.isfinite(self.switch_shaping_exempt_proactive_s)
+            or self.switch_shaping_exempt_proactive_s < 0
+        ):
+            raise ValueError("switch_shaping_exempt_proactive_s 必须是 None 或非负有限数")
         if self.switch_protocol not in ("make_before_break", "break_before_make"):
             raise ValueError("切换协议只能选择 make_before_break 或 break_before_make")
         if self.pat_mode not in ("deterministic", "fou"):

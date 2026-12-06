@@ -973,3 +973,74 @@ def test_substep_graph_and_local_actor_equivalence(arch, ablate_share, ablate_po
         assert nxt is not None
         cache.advance(snap, nxt, fid)
         snap = replace(nxt, candidates={k: v for k, v in snap.candidates.items() if k != fid})
+
+
+
+
+def test_switch_shaping_exempt_proactive_and_smooth_unfreeze(tmp_path):
+    """验证濒断主动预切豁免 switch 惩罚、检查点还原纯净权重，以及平滑解冻 + BC-KL 训练无 NaN。"""
+    import math
+    from leo_routing.core.config import CostWeights, EnvConfig
+    from leo_routing.core.environment import RoutingEnv
+    from leo_routing.learning.parallel import train_parallel_mappo
+    from leo_routing.learning.trainer import TrainConfig
+    from leo_routing.scenario.traffic import ScriptedTraffic
+
+    e_old = Edge(0, 0, 1, 0)
+    e_new = Edge(0, 1, 1, 1)
+    # 1) t=0 先接入 e_old（pat_duration=0 立即在传），t=1 时 e_old 剩余寿命=2.0 <= 阈值5.0 且剩余传输=9.0 > 2.0：切换应免罚但仍计入真实 switches
+    env_nec = RoutingEnv(
+        EnvConfig(
+            delta_t=1.0, pat_duration=0.0, lookahead=20.0, max_paths=2, max_hops=2,
+            event_driven=True, channel_slots=2,
+            weights=CostWeights(waiting=0.0, interruption=0.0, latency=0.0, rejection=0.0, switch=1.5, pat_start=0.0, invalid=0.0),
+            switch_shaping_exempt_proactive_s=5.0,
+        ),
+        TestGeometry((e_old, e_new), closes={e_old: 3.0, e_new: 20.0}),
+        ScriptedTraffic([task(0)]),
+    )
+    env_nec.step({0: Action.route((e_old,))}, order=(0,))
+    res_nec = env_nec.step({0: Action.route((e_new,))}, order=(0,))
+    assert res_nec.events["switches"] == 1
+    assert res_nec.components["switch"] == 0.0
+
+    # 2) t=1 时 e_old 剩余寿命=18.0 > 阈值5.0：多余切换应计入 switch 惩罚
+    env_unnec = RoutingEnv(
+        EnvConfig(
+            delta_t=1.0, pat_duration=0.0, lookahead=20.0, max_paths=2, max_hops=2,
+            event_driven=True, channel_slots=2,
+            weights=CostWeights(waiting=0.0, interruption=0.0, latency=0.0, rejection=0.0, switch=1.5, pat_start=0.0, invalid=0.0),
+            switch_shaping_exempt_proactive_s=5.0,
+        ),
+        TestGeometry((e_old, e_new), closes={e_old: 19.0, e_new: 20.0}),
+        ScriptedTraffic([task(0)]),
+    )
+    env_unnec.step({0: Action.route((e_old,))}, order=(0,))
+    res_unnec = env_unnec.step({0: Action.route((e_new,))}, order=(0,))
+    assert res_unnec.events["switches"] == 1
+    assert res_unnec.components["switch"] == pytest.approx(1.5)
+
+    # 3) 端到端验证 BC + Critic Warmup + Actor LR Warmup + BC-KL 训练与检查点权重隔离
+    raw_config = {
+        "scenario": {"kind": "small_constellation"},
+        "environment": {
+            "delta_t": 1.0, "pat_duration": 2.0, "lookahead": 20.0,
+            "max_paths": 4, "max_hops": 6, "switch_protocol": "make_before_break",
+            "allow_rejection": False, "event_driven": True, "channel_slots": 4,
+            "weights": {"waiting": 1.0, "interruption": 2.0, "latency": 0.1, "rejection": 0.0, "switch": 0.0, "pat_start": 0.0, "invalid": 0.0},
+        },
+    }
+    cfg = TrainConfig(
+        rollout_steps=4, updates=3, epochs=1, num_minibatches=2, hidden_dim=16,
+        arch="r3_hetero", btrdr_candidates=True, bc_warmup_steps=6, bc_epochs=4, bc_learning_rate=5e-3,
+        critic_warmup_updates=1, actor_warmup_updates=2, bc_kl_coef=0.05,
+        train_switch_weight=0.25, train_pat_start_weight=0.0, train_switch_exempt_proactive_s=15.0,
+        device="cpu",
+    )
+    out_dir = tmp_path / "smooth_unfreeze"
+    summary = train_parallel_mappo(raw_config, cfg, out_dir, num_workers=1)
+    assert math.isfinite(summary["last_update"]["loss"])
+    assert math.isfinite(summary["last_update"]["bc_kl"])
+    ckpt = torch.load(out_dir / "checkpoint.pt", map_location="cpu", weights_only=False)
+    assert ckpt["environment_config"]["weights"]["switch"] == 0.0
+    assert ckpt["environment_config"]["switch_shaping_exempt_proactive_s"] is None

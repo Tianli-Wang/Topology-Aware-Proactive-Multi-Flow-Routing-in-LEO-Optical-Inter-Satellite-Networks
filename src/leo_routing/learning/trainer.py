@@ -86,6 +86,11 @@ class TrainConfig:
     # 仅训练期生效的奖励塑形权重覆写（None 表示沿用环境原始 weights）；评估与落盘检查点始终保留纯净原始权重
     train_switch_weight: float | None = None
     train_pat_start_weight: float | None = None
+    # 训练期切换塑形豁免阈值（秒）：对服务路径剩余寿命 ≤ 该阈值且未传完的流免除 switch 惩罚
+    train_switch_exempt_proactive_s: float | None = None
+    # Actor 解冻后线性学习率预热轮数与逐步衰减的 BC 锚定 KL 正则系数
+    actor_warmup_updates: int = 0
+    bc_kl_coef: float = 0.0
     # 首个 rollout 后按经验成本率将 Critic 末层偏置对齐至稳态连续折扣价值 V0 = r_rate / beta，消除零初值乐观偏差与 Δt 套利
     critic_steady_state_init: bool = False
 
@@ -144,7 +149,7 @@ class TrainConfig:
         for name in ("entropy_coefficient", "value_coefficient"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} 必须是有限非负数")
-        for name in ("train_switch_weight", "train_pat_start_weight"):
+        for name in ("train_switch_weight", "train_pat_start_weight", "train_switch_exempt_proactive_s"):
             value = getattr(self, name)
             if value is not None and (
                 isinstance(value, bool)
@@ -153,6 +158,19 @@ class TrainConfig:
                 or value < 0.0
             ):
                 raise ValueError(f"{name} 必须是 None 或有限非负数")
+        if (
+            isinstance(self.actor_warmup_updates, bool)
+            or not isinstance(self.actor_warmup_updates, int)
+            or self.actor_warmup_updates < 0
+        ):
+            raise ValueError("actor_warmup_updates 必须是非负整数")
+        if (
+            isinstance(self.bc_kl_coef, bool)
+            or not isinstance(self.bc_kl_coef, (int, float))
+            or not math.isfinite(self.bc_kl_coef)
+            or self.bc_kl_coef < 0.0
+        ):
+            raise ValueError("bc_kl_coef 必须是有限非负数")
         if not isinstance(self.critic_steady_state_init, bool):
             raise ValueError("critic_steady_state_init 必须是布尔值")
 

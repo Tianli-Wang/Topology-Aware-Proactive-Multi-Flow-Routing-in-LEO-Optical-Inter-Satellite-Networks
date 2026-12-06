@@ -87,25 +87,32 @@ def apply_training_shaping_weights(
     *,
     switch_weight: float | None = None,
     pat_start_weight: float | None = None,
+    exempt_proactive_s: float | None = None,
 ) -> dict:
-    """生成仅用于训练环境采样的配置副本，在不改动原始配置的前提下覆写 switch / pat_start 塑形权重。"""
+    """生成仅用于训练环境采样的配置副本，在不改动原始配置的前提下覆写训练塑形权重与预切豁免阈值。"""
     cfg_copy = deepcopy(raw_config)
-    if switch_weight is None and pat_start_weight is None:
+    if switch_weight is None and pat_start_weight is None and exempt_proactive_s is None:
         return cfg_copy
     env_cfg = dict(cfg_copy.get("environment") or {})
-    weights = dict(env_cfg.get("weights") or {})
-    if switch_weight is not None:
-        weights["switch"] = float(switch_weight)
-    if pat_start_weight is not None:
-        weights["pat_start"] = float(pat_start_weight)
-    env_cfg["weights"] = weights
+    if switch_weight is not None or pat_start_weight is not None:
+        weights = dict(env_cfg.get("weights") or {})
+        if switch_weight is not None:
+            weights["switch"] = float(switch_weight)
+        if pat_start_weight is not None:
+            weights["pat_start"] = float(pat_start_weight)
+        env_cfg["weights"] = weights
+    if exempt_proactive_s is not None:
+        env_cfg["switch_shaping_exempt_proactive_s"] = float(exempt_proactive_s)
     cfg_copy["environment"] = env_cfg
     return cfg_copy
 
 
 def _restore_unshaped_weights(raw_config: dict, env_config_dict: dict) -> None:
-    """将落盘及检查点中的 environment_config.weights 还原为未含训练塑形的原始环境权重。"""
+    """将落盘及检查点中的 environment_config 塑形权重与豁免阈值还原为未含训练塑形的原始口径。"""
     orig_env = raw_config.get("environment") or {}
+    env_config_dict["switch_shaping_exempt_proactive_s"] = orig_env.get(
+        "switch_shaping_exempt_proactive_s"
+    )
     orig_weights = orig_env.get("weights")
     if isinstance(orig_weights, dict):
         env_config_dict["weights"] = asdict(CostWeights(**orig_weights))
@@ -1022,6 +1029,8 @@ def update_mappo_from_rollouts(
     actor_cuda_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] | None = None,
     coalesce_minibatches: bool = True,
     cache_r3_port: bool = True,
+    bc_ref_model=None,
+    bc_kl_coef: float = 0.0,
 ) -> dict:
     """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
     device = next(model.parameters()).device
@@ -1310,6 +1319,7 @@ def update_mappo_from_rollouts(
             actor_obj_terms: list[torch.Tensor] = []
             ent_terms: list[torch.Tensor] = []
             kl_terms: list[torch.Tensor] = []
+            bc_kl_terms: list[torch.Tensor] = []
             clip_flags_list: list[torch.Tensor] = []
             epoch_clip_k_labels: list[int] = []
             actor_norms: list[float] = []
@@ -1356,7 +1366,34 @@ def update_mappo_from_rollouts(
 
                     for chunk_data, meta in actor_items:
                         epoch_clip_k_labels.extend(meta["clip_k_labels"])
-                        new_lps, ents = _forward_actor_chunk(model, chunk_data)
+                        if bc_ref_model is not None and bc_kl_coef > 0.0:
+                            masked_logits, acts_t, masks_pad = _forward_actor_chunk_masked_logits(
+                                model, chunk_data
+                            )
+                            log_probs_all = masked_logits - masked_logits.logsumexp(
+                                dim=-1, keepdim=True
+                            )
+                            new_lps = log_probs_all.gather(1, acts_t.unsqueeze(1)).squeeze(1)
+                            probs_all = log_probs_all.exp()
+                            safe_log_probs = log_probs_all.masked_fill(~masks_pad, 0.0)
+                            ents = -(probs_all * safe_log_probs).sum(dim=-1)
+                            with torch.no_grad():
+                                ref_logits, _, _ = _forward_actor_chunk_masked_logits(
+                                    bc_ref_model, chunk_data
+                                )
+                                ref_log_probs = ref_logits - ref_logits.logsumexp(
+                                    dim=-1, keepdim=True
+                                )
+                                ref_probs = ref_log_probs.exp()
+                                safe_ref_lp = ref_log_probs.masked_fill(~masks_pad, 0.0)
+                            chunk_bc_kl_sum = (
+                                (ref_probs * (safe_ref_lp - safe_log_probs))
+                                .masked_fill(~masks_pad, 0.0)
+                                .sum()
+                            )
+                        else:
+                            new_lps, ents = _forward_actor_chunk(model, chunk_data)
+                            chunk_bc_kl_sum = None
                         log_diff = new_lps - meta["old_lp"]
                         ratio = log_diff.exp()
                         ent_sum = ents.sum()
@@ -1387,7 +1424,11 @@ def update_mappo_from_rollouts(
                                     (joint_ratio.detach() - 1.0).abs() > config.clip_epsilon
                                 )
 
-                        ((-actor_obj - config.entropy_coefficient * ent_sum) / mb_denom).backward()
+                        mb_loss_term = -actor_obj - config.entropy_coefficient * ent_sum
+                        if chunk_bc_kl_sum is not None:
+                            mb_loss_term = mb_loss_term + float(bc_kl_coef) * chunk_bc_kl_sum
+                            bc_kl_terms.append(chunk_bc_kl_sum.detach())
+                        (mb_loss_term / mb_denom).backward()
                         detached_obj = actor_obj.detach()
                         detached_ent = ent_sum.detach()
                         mb_actor_obj.append(detached_obj)
@@ -1469,6 +1510,11 @@ def update_mappo_from_rollouts(
                     for k, cnt in sorted(clipped_by_k.items(), key=lambda item: int(item[0]))
                 },
                 "approx_kl": (approx_kl_sum / total_flows) if total_flows > 0 else 0.0,
+                "bc_kl": (
+                    float(torch.stack(bc_kl_terms).sum()) / total_flows
+                    if (bc_kl_terms and total_flows > 0)
+                    else 0.0
+                ),
                 "joint_log_ratio_abs_mean": (
                     joint_abs_log_ratio_sum / non_empty_events if non_empty_events > 0 else 0.0
                 ),
@@ -1736,6 +1782,7 @@ def train_parallel_mappo(
             raw_config,
             switch_weight=config.train_switch_weight,
             pat_start_weight=config.train_pat_start_weight,
+            exempt_proactive_s=config.train_switch_exempt_proactive_s,
         )
         with ParallelRolloutPool(
             train_raw,
@@ -1752,10 +1799,12 @@ def train_parallel_mappo(
             if (
                 config.train_switch_weight is not None
                 or config.train_pat_start_weight is not None
+                or config.train_switch_exempt_proactive_s is not None
             ):
                 _restore_unshaped_weights(raw_config, env_config_dict)
             allow_rej = bool(env_config_dict.get("allow_rejection", False))
             bc_warmup_stats: dict | None = None
+            bc_ref_model = None
             if config.bc_warmup_steps > 0:
                 shared_spec = (
                     pool._shared_table.spec if pool._shared_table is not None else None
@@ -1785,6 +1834,11 @@ def train_parallel_mappo(
                     f"time={bc_warmup_stats['bc_seconds']:.2f}s",
                     flush=True,
                 )
+                if config.bc_kl_coef > 0.0:
+                    # 冻结 BC 锚定参考网络，防止 Actor 解冻初期因高方差策略梯度冲毁前瞻预切先验
+                    bc_ref_model = deepcopy(model).to(device).eval()
+                    for p in bc_ref_model.parameters():
+                        p.requires_grad_(False)
                 if 0 in stages:
                     save_checkpoint(output_dir / "after_bc.pt", {"algorithm": algo_name, "update": 0})
             for update_index in range(config.updates):
@@ -1810,6 +1864,19 @@ def train_parallel_mappo(
                 if observer:
                     observer.phase("rollout_completed", update_index + 1)
                     observer.phase("ppo_started", update_index + 1)
+                update_actor = update_index >= config.critic_warmup_updates
+                cur_bc_kl_coef = 0.0
+                if update_actor:
+                    actor_step = update_index - config.critic_warmup_updates + 1
+                    if config.actor_warmup_updates > 0:
+                        lr_scale = min(1.0, actor_step / float(config.actor_warmup_updates))
+                        for pg in actor_optimizer.param_groups:
+                            pg["lr"] = float(config.learning_rate) * lr_scale
+                    if config.bc_kl_coef > 0.0 and bc_ref_model is not None:
+                        decay_steps = max(10, int(config.actor_warmup_updates) * 2)
+                        cur_bc_kl_coef = float(config.bc_kl_coef) * max(
+                            0.0, 1.0 - float(actor_step - 1) / float(decay_steps)
+                        )
                 t1 = perf_counter()
                 metrics = update_mappo_from_rollouts(
                     model,
@@ -1822,7 +1889,9 @@ def train_parallel_mappo(
                     normalize_per_env=normalize_per_env,
                     epoch_callback=(lambda epoch: observer.phase("epoch_completed", update_index + 1,
                                     {"epoch":epoch})) if observer else None,
-                    update_actor=(update_index >= config.critic_warmup_updates),
+                    update_actor=update_actor,
+                    bc_ref_model=bc_ref_model,
+                    bc_kl_coef=cur_bc_kl_coef,
                 )
                 t_update = perf_counter() - t1
                 metrics.update(

@@ -107,6 +107,7 @@ class RoutingEnv:
         self.used_slot_seconds = 0.0
         self.capacity_slot_seconds = 0.0
         self._events = dict.fromkeys(self.totals, 0)
+        self._unnecessary_switches = 0
         if self.config.event_driven:
             self._read_arrivals(0.0, self.config.delta_t)
             self._register_arrivals()
@@ -422,6 +423,18 @@ class RoutingEnv:
         self._pat_success[edge] = success
         self._occupied.add(edge)
 
+    def _is_necessary_proactive_switch(self, flow: Flow) -> bool:
+        """判定当前在服流是否因服务路径濒临几何失效且余量不足而必须主动预切。"""
+        thresh = self.config.switch_shaping_exempt_proactive_s
+        if thresh is None or flow.service_path is None:
+            return False
+        min_life = min(
+            (self.geometry.lifetime(e, self.time, self.config.lookahead) for e in flow.service_path),
+            default=0.0,
+        )
+        rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+        return (min_life <= thresh) and (rem_tx > min_life)
+
     def _try_action(self, flow: Flow, action: Action) -> bool:
         """仅提交通过检查的选项。端口或容量冲突不会改变该流原有路径。"""
         fid = flow.id
@@ -458,6 +471,8 @@ class RoutingEnv:
         attempts = {edge: self._sample_attempt(edge) for edge in path
                     if self.links[edge].status == LinkStatus.OFF}
         if flow.service_path is not None and path != flow.service_path:
+            if not self._is_necessary_proactive_switch(flow):
+                self._unnecessary_switches += 1
             self._count("switches")
         flow.service_path = service
         flow.target_path = path
@@ -749,6 +764,8 @@ class RoutingEnv:
                 and target != old.target_path
                 and target != old.service_path
             ):
+                if not self._is_necessary_proactive_switch(old):
+                    self._unnecessary_switches += 1
                 self._count("switches")
             old.service_path, old.target_path = service, target
         self._cleanup()
@@ -766,6 +783,7 @@ class RoutingEnv:
             raise ValueError("物理时间折扣需要事件模式和有限正折扣率")
         start = self.time
         self._events = dict.fromkeys(self.totals, 0)
+        self._unnecessary_switches = 0
         self._settle()
         if order is None:
             self._execute(actions)
@@ -828,7 +846,12 @@ class RoutingEnv:
         scale = 1.0 if event_mode else self.config.delta_t
         components = {name: value / scale * getattr(weights, name) for name, value in integrals.items()}
         for name, event in (("rejection", "rejections"), ("switch", "switches"), ("pat_start", "pat_starts"), ("invalid", "invalid")):
-            components[name] = getattr(weights, name) * self._events[event]
+            count = (
+                self._unnecessary_switches
+                if (name == "switch" and self.config.switch_shaping_exempt_proactive_s is not None)
+                else self._events[event]
+            )
+            components[name] = getattr(weights, name) * count
             discounted_cost += components[name]
         cost = sum(components.values())
         self.total_cost += cost
@@ -854,6 +877,7 @@ class RoutingEnv:
 
         event_mode = self.config.event_driven
         self._events = dict.fromkeys(self.totals, 0)
+        self._unnecessary_switches = 0
         integrals = dict.fromkeys(("waiting", "interruption", "latency"), 0.0)
         if not event_mode:
             self._read_arrivals(self.time, target_t)

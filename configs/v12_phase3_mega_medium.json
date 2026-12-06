@@ -75,8 +75,11 @@
     "bc_learning_rate": 0.002,
     "critic_steady_state_init": true,
     "critic_warmup_updates": 10,
-    "train_switch_weight": 0.15,
-    "train_pat_start_weight": 0.05,
-    "device": "auto"
+    "train_switch_weight": 0.25,
+    "train_pat_start_weight": 0.0,
+    "device": "auto",
+    "train_switch_exempt_proactive_s": 15.0,
+    "actor_warmup_updates": 5,
+    "bc_kl_coef": 0.03
   }
 }
