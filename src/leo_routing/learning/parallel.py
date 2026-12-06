@@ -169,6 +169,19 @@ def calibrate_critic_steady_state_bias(
     }
 
 
+def _raise_nofile_limit(min_soft: int = 65536) -> None:
+    """在 POSIX 系统上适当抬高文件描述符软上限，防止 PyTorch 跨进程 DupFd 触发 EMFILE。"""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = min(hard, min_soft) if hard > 0 else min_soft
+        if soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ImportError, OSError, ValueError):
+        pass
+
+
 def _configure_worker_threads() -> None:
     """强制工作进程内 BLAS 与 PyTorch 单线程运行，防止多进程拉起过多线程争锁。"""
     os.environ["OMP_NUM_THREADS"] = "1"
@@ -974,6 +987,7 @@ class ParallelRolloutPool:
             self._single_env.geometry.close()
 
     def __enter__(self) -> ParallelRolloutPool:
+        _raise_nofile_limit()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -2293,6 +2307,7 @@ def evaluate_methods_parallel(
         raise ValueError("评测随机种子列表不能为空")
     if compute_delay_mode not in ("none", "measured", "per_flow"):
         raise ValueError("compute_delay_mode 必须是 none、measured 或 per_flow")
+    _raise_nofile_limit()
     o_seeds = list(order_seeds) if order_seeds else [17]
     tasks = []
     for method_name, spec in methods.items():
