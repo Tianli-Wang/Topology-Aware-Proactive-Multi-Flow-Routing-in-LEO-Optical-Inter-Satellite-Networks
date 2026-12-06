@@ -176,7 +176,7 @@ def calibrate_critic_steady_state_bias(
     }
 
 
-def _raise_nofile_limit(min_soft: int = 65536) -> None:
+def _raise_nofile_limit(min_soft: int = 262144) -> None:
     """在 POSIX 系统上适当抬高文件描述符软上限，防止 PyTorch 跨进程 DupFd 触发 EMFILE。"""
     try:
         import resource
@@ -191,6 +191,7 @@ def _raise_nofile_limit(min_soft: int = 65536) -> None:
 
 def _configure_worker_threads() -> None:
     """强制工作进程内 BLAS 与 PyTorch 单线程运行，防止多进程拉起过多线程争锁。"""
+    _raise_nofile_limit()
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"

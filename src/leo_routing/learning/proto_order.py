@@ -34,6 +34,7 @@ from .graph import HeteroGraphInput, build_hetero_graph, compute_endpoint_avail_
 from .hetero_model import HeteroFlowActorCritic, build_actor_critic
 from .parallel import (
     _configure_worker_threads,
+    _raise_nofile_limit,
     build_env_from_raw,
     calibrate_critic_steady_state_bias,
     update_mappo_from_rollouts,
@@ -309,6 +310,8 @@ def train_parallel_arb(
 
     random.seed(config.seed)
     torch.manual_seed(config.seed)
+    if num_workers > 1:
+        _raise_nofile_limit()
     device = _resolve_device(config.device)
     model = build_actor_critic(arch="r3_hetero", hidden_dim=config.hidden_dim).to(device)
     actor_params, critic_params = split_actor_critic_params(model)
@@ -831,6 +834,8 @@ def _cent_joint_worker_loop(
     env = None
     try:
         _configure_worker_threads()
+        if hasattr(torch.multiprocessing, "set_sharing_strategy"):
+            torch.multiprocessing.set_sharing_strategy("file_system")
         cfg = CentJointTrainConfig(**cfg_dict)
         seed = cfg.seed + worker_id * 1009
         random.seed(seed)
@@ -930,30 +935,78 @@ def _update_cent_joint_from_rollouts(
         flat_samples.extend(ev_s)
         event_ranges.append((st, len(flat_samples)))
 
-    critic_chunks = _prepare_critic_chunks(env_graphs, device, chunk_size=32, max_demands_per_chunk=4096)
-    # 预先合批并传输 Cent-Joint 样本分块超图到 GPU
-    cj_chunks = []
-    for start in range(0, len(flat_samples), 24):
-        sub = flat_samples[start : start + 24]
+    from leo_routing.learning.batching import (
+        _forward_critic_chunk,
+        _prepare_critic_chunks_cpu,
+        _split_graph_indices,
+    )
+
+    critic_chunks_cpu = _prepare_critic_chunks_cpu(
+        env_graphs, chunk_size=32, max_demands_per_chunk=4096
+    )
+    critic_slices: list[tuple[int, int]] = []
+    c_off = 0
+    for _, _, _, n_sub in critic_chunks_cpu:
+        critic_slices.append((c_off, c_off + n_sub))
+        c_off += n_sub
+
+    # 预先将每个扁平样本映射回所属事件的优势值，便于后续逐块梯度累积反向传播
+    sample_advs: list[torch.Tensor] = [actor_advantages[0].new_zeros(())] * len(flat_samples)
+    for (st, ed), adv in zip(event_ranges, actor_advantages):
+        for idx in range(st, ed):
+            sample_advs[idx] = adv
+
+    # 在 CPU 侧按样本数与需求边上限切分并预合并超图，避免多千个激活图同时驻留显存引发 OOM
+    cj_spans = _split_graph_indices(
+        [s.graph for s in flat_samples], chunk_size=12, max_demands_per_chunk=8192
+    )
+    cj_chunks_cpu = []
+    for st, ed in cj_spans:
+        sub = flat_samples[st:ed]
         bg, _, _, f_starts, p_slices = _merge_disjoint_graphs([s.graph for s in sub])
-        cj_chunks.append(
+        cj_chunks_cpu.append(
             (
-                _to_device_graph(bg, device),
+                bg,
                 sub,
                 f_starts,
                 p_slices,
-                [s.flat_mask.to(device) for s in sub],
-                [torch.tensor(s.flat_action_index, device=device) for s in sub],
+                [s.flat_mask for s in sub],
+                [torch.tensor(s.flat_action_index) for s in sub],
+                sample_advs[st:ed],
             )
         )
 
+    n_events = max(len(rewards_all), 1)
     model.train()
     last_diag: dict = {}
     for _ in range(config.epochs):
-        values = _batched_critic_values(model, env_graphs, prepared_chunks=critic_chunks)
-        new_lps_all: list[torch.Tensor] = []
-        ent_all: list[torch.Tensor] = []
-        for bg, sub, f_starts, p_slices, masks_dev, acts_dev in cj_chunks:
+        actor_opt.zero_grad()
+        critic_opt.zero_grad()
+
+        # 1) Critic 逐块前向 + 立即反向累积梯度并释放该块计算图
+        v_sq_sum = 0.0
+        for (bg_c, fgid_c, egid_c, _), (cs, ce) in zip(critic_chunks_cpu, critic_slices):
+            chunk_dev = (
+                (_to_device_graph(bg_c, device), fgid_c.to(device), egid_c.to(device), ce - cs)
+                if device.type != "cpu"
+                else (bg_c, fgid_c, egid_c, ce - cs)
+            )
+            v_chunk = _forward_critic_chunk(model, chunk_dev)
+            v_sq = (v_chunk - targets[cs:ce]).square().sum()
+            chunk_v_loss = config.value_coefficient * v_sq / n_events
+            if not torch.isfinite(chunk_v_loss):
+                actor_opt.zero_grad()
+                critic_opt.zero_grad()
+                raise FloatingPointError("Cent-Joint Critic 损失出现非有限值")
+            chunk_v_loss.backward()
+            v_sq_sum += float(v_sq.detach())
+
+        # 2) Actor 逐块按需迁入设备前向计算 + 立即反向累积梯度，确保显存峰值仅与单块规模成正比
+        actor_sum_val = 0.0
+        entropy_sum_val = 0.0
+        clipped_steps = 0
+        for bg_cpu, sub, f_starts, p_slices, masks_cpu, acts_cpu, advs_sub in cj_chunks_cpu:
+            bg = _to_device_graph(bg_cpu, device) if device.type != "cpu" else bg_cpu
             h_flow, h_path, _ = model.actor_encoder.encode(bg)
             owner = bg.path_owner_flow
             h_fn = model.actor_flow_norm(h_flow)
@@ -965,6 +1018,8 @@ def _update_cent_joint_from_rollouts(
                 if h_path.shape[0] > 0
                 else h_flow.new_zeros((0,))
             )
+            chunk_actor_sum = h_flow.new_zeros(())
+            chunk_entropy_sum = h_flow.new_zeros(())
             for i, s in enumerate(sub):
                 pa, pb = p_slices[i]
                 sub_owner = owner[pa:pb] if pb > pa else None
@@ -980,39 +1035,43 @@ def _update_cent_joint_from_rollouts(
                             fp.append(path_scores_all[pa:pb][pm])
                     parts.append(torch.cat(fp, dim=0) + prios_all[gf])
                 logits = torch.cat(parts, dim=0)
-                dist = Categorical(logits=logits.masked_fill(~masks_dev[i], -torch.inf))
-                new_lps_all.append(dist.log_prob(acts_dev[i]))
-                ent_all.append(dist.entropy())
-
-        actor_sum = values.new_zeros(())
-        entropy_sum = torch.stack(ent_all).sum() if ent_all else values.new_zeros(())
-        clipped_steps = 0
-        for (st, ed), adv in zip(event_ranges, actor_advantages):
-            for idx in range(st, ed):
-                ratio = (new_lps_all[idx] - flat_samples[idx].old_log_prob).exp()
+                mask_d = masks_cpu[i].to(device) if device.type != "cpu" else masks_cpu[i]
+                act_d = acts_cpu[i].to(device) if device.type != "cpu" else acts_cpu[i]
+                dist = Categorical(logits=logits.masked_fill(~mask_d, -torch.inf))
+                new_lp = dist.log_prob(act_d)
+                ent = dist.entropy()
+                ratio = (new_lp - s.old_log_prob).exp()
                 clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
-                actor_sum = actor_sum + torch.minimum(ratio * adv, clipped * adv)
+                adv = advs_sub[i]
+                chunk_actor_sum = chunk_actor_sum + torch.minimum(ratio * adv, clipped * adv)
+                chunk_entropy_sum = chunk_entropy_sum + ent
                 clipped_steps += int(abs(float(ratio.detach()) - 1.0) > config.clip_epsilon)
 
-        actor_loss = -actor_sum / len(rewards_all)
-        entropy = entropy_sum / len(rewards_all)
-        value_loss = (values - targets).square().mean()
-        loss = actor_loss + config.value_coefficient * value_loss - config.entropy_coefficient * entropy
-        if not torch.isfinite(loss):
+            chunk_actor_loss = (-chunk_actor_sum - config.entropy_coefficient * chunk_entropy_sum) / n_events
+            if not torch.isfinite(chunk_actor_loss):
+                actor_opt.zero_grad()
+                critic_opt.zero_grad()
+                raise FloatingPointError("Cent-Joint Actor 损失出现非有限值")
+            chunk_actor_loss.backward()
+            actor_sum_val += float(chunk_actor_sum.detach())
+            entropy_sum_val += float(chunk_entropy_sum.detach())
+
+        actor_loss_val = -actor_sum_val / n_events
+        entropy_val = entropy_sum_val / n_events
+        value_loss_val = v_sq_sum / n_events
+        loss_val = actor_loss_val + config.value_coefficient * value_loss_val - config.entropy_coefficient * entropy_val
+        if not math.isfinite(loss_val):
             raise FloatingPointError("Cent-Joint 损失出现非有限值")
-        actor_opt.zero_grad()
-        critic_opt.zero_grad()
-        loss.backward()
         actor_norm = torch.nn.utils.clip_grad_norm_(actor_params, config.max_grad_norm, error_if_nonfinite=True)
         critic_norm = torch.nn.utils.clip_grad_norm_(critic_params, config.max_grad_norm, error_if_nonfinite=True)
         actor_opt.step()
         critic_opt.step()
 
         last_diag = {
-            "loss": float(loss.detach()),
-            "actor_loss": float(actor_loss.detach()),
-            "value_loss": float(value_loss.detach()),
-            "entropy": float(entropy.detach()),
+            "loss": loss_val,
+            "actor_loss": actor_loss_val,
+            "value_loss": value_loss_val,
+            "entropy": entropy_val,
             "actor_gradient_norm": float(actor_norm),
             "critic_gradient_norm": float(critic_norm),
             "mean_reward": float(rewards_all.mean()),
@@ -1040,6 +1099,10 @@ def train_cent_joint(
 
     random.seed(config.seed)
     torch.manual_seed(config.seed)
+    if num_workers > 1:
+        _raise_nofile_limit()
+        if hasattr(torch.multiprocessing, "set_sharing_strategy"):
+            torch.multiprocessing.set_sharing_strategy("file_system")
     device = _resolve_device(config.device)
     model = CentJointActorCritic(hidden_dim=config.hidden_dim).to(device)
     actor_params, critic_params = split_actor_critic_params(model)
