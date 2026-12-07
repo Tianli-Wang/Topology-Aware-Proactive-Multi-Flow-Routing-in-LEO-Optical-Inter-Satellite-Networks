@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { RunHeader } from "./RunHeader";
 import { ExperimentsTable } from "./ExperimentsTable";
-import { ExternalRuns, type ExternalJob } from "./ExternalRuns";
+import { ExternalRuns, isJobRunning, type ExternalJob } from "./ExternalRuns";
 import {
   ACTIVE_STATUSES,
   api,
@@ -70,6 +70,8 @@ export function DashboardView({
   const activeCount = runs.filter(
     (r) => ACTIVE_STATUSES.has(r.status) || r.status === "QUEUED",
   ).length;
+  const activeExternalCount = externalJobs.filter(isJobRunning).length;
+  const totalActiveCount = activeCount + activeExternalCount;
   const completedCount = runs.filter((r) => r.status === "COMPLETED").length;
   const failedOrStoppedCount = runs.filter((r) =>
     ["FAILED", "STOPPED"].includes(r.status),
@@ -93,8 +95,11 @@ export function DashboardView({
           <strong>{runs.length}</strong>
         </div>
         <div>
-          <small>运行 / 排队中</small>
-          <strong>{activeCount}</strong>
+          <small>
+            运行 / 排队中
+            {activeExternalCount > 0 ? `（含 ${activeExternalCount} 个脚本任务）` : ""}
+          </small>
+          <strong>{totalActiveCount}</strong>
         </div>
         <div>
           <small>已完成</small>

@@ -1,5 +1,10 @@
 import { Target, apiBase, socketBase, remote } from "./Target";
-import { ExternalRuns, useExternalJobs } from "./ExternalRuns";
+import {
+  ExternalRuns,
+  isJobRunning,
+  isTrainingExternalJob,
+  useExternalJobs,
+} from "./ExternalRuns";
 import { MetricGrid } from "./MetricGrid";
 import { ExperimentEditor } from "./ExperimentEditor";
 import { TrainingChart } from "./TrainingChart";
@@ -98,20 +103,29 @@ function App() {
     sessionStorage.setItem("studio.cli." + STORAGE_SCOPE, cliOutput);
   }, [cliOutput]);
 
-  // 监控页还包含近期结束的 CLI 任务；其他页面继续使用托管实验 ID 调用 API。
+  // 监控页与日志页均需展示近期 CLI 任务；其他页面仅拉取运行中外部任务。
   const isMonitor = page === "Training Monitor";
-  const external = useExternalJobs(isMonitor);
+  const isMonitorOrLogs = isMonitor || page === "Logs";
+  const external = useExternalJobs(isMonitorOrLogs);
   const run = runs.find((r) => r.id === id);
-  // Training Monitor 默认优先选中带有训练曲线的 CLI 训练任务，避免落到无曲线的评估卡上。
-  const cliTrainJobs = external.jobs.filter((job) => job.kind !== "eval");
+  // 区分 CLI 训练任务（含曲线）、脚本仿真/诊断任务、以及 600 s 对比评估任务。
+  const cliTrainJobs = external.jobs.filter(
+    (job) => job.kind !== "eval" && isTrainingExternalJob(job),
+  );
+  const cliSimJobs = external.jobs.filter(
+    (job) => job.kind === "command" && !isTrainingExternalJob(job),
+  );
   const cliEvalJobs = external.jobs.filter((job) => job.kind === "eval");
+  // 默认优先选中正在运行的训练任务或正在运行的脚本任务，其次选最近带曲线的训练任务。
   const defaultCliJob =
+    cliTrainJobs.find(isJobRunning) ??
+    external.jobs.find(isJobRunning) ??
     cliTrainJobs.find(
       (job) => (job.history?.length ?? 0) > 0 || Boolean(job.total_updates),
     ) ??
     cliTrainJobs[0] ??
     external.jobs[0];
-  const cliJob = isMonitor
+  const cliJob = isMonitorOrLogs
     ? external.jobs.find((job) => job.output === cliOutput) ??
       (run ? undefined : defaultCliJob)
     : undefined;
@@ -356,7 +370,7 @@ function App() {
                 {r.name} · {isMonitor && "Studio · "}{r.id.slice(0, 8)} ({r.status})
               </option>
             ))}
-            {isMonitor && cliTrainJobs.length > 0 && (
+            {isMonitorOrLogs && cliTrainJobs.length > 0 && (
               <optgroup label="CLI 训练任务（含曲线）">
                 {cliTrainJobs.map((job) => {
                   const statusText = job.status ?? (job.pid ? "RUNNING" : "COMPLETED");
@@ -372,7 +386,20 @@ function App() {
                 })}
               </optgroup>
             )}
-            {isMonitor && cliEvalJobs.length > 0 && (
+            {isMonitorOrLogs && cliSimJobs.length > 0 && (
+              <optgroup label="CLI 脚本仿真 / 诊断任务">
+                {cliSimJobs.map((job) => {
+                  const statusText = job.status ?? (job.pid ? "RUNNING" : "COMPLETED");
+                  const prog = job.total ? `·${job.completed ?? 0}/${job.total}` : "";
+                  return (
+                    <option key={job.output} value={"cli:" + job.output}>
+                      [仿真{prog}] {job.name} ({statusText})
+                    </option>
+                  );
+                })}
+              </optgroup>
+            )}
+            {isMonitorOrLogs && cliEvalJobs.length > 0 && (
               <optgroup label="CLI 评估任务（600 s 对比评测）">
                 {cliEvalJobs.map((job) => {
                   const statusText = job.status ?? (job.pid ? "RUNNING" : "COMPLETED");
@@ -497,6 +524,7 @@ function App() {
           ) : page === "Logs" ? (
             <LogsView
               run={run}
+              cliJob={cliJob}
               text={extra}
               autoRefresh={logAutoRefresh}
               onToggleAutoRefresh={() => setLogAutoRefresh((v) => !v)}

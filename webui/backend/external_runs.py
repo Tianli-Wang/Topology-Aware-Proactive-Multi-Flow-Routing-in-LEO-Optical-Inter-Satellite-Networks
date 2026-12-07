@@ -4,6 +4,7 @@ import csv
 import json
 import os
 from pathlib import Path
+import time
 
 import psutil
 from fastapi import APIRouter
@@ -20,6 +21,29 @@ def _cli_option(argv: list[str], key: str) -> str | None:
             return argv[idx + 1]
         if token.startswith(f"{key}="):
             return token.split("=", 1)[1]
+    return None
+
+
+def _is_phase3_train_argv(argv: list[str]) -> bool:
+    """判断 Python 进程命令行是否为 Phase 3 训练入口，允许 -m 前存在 -u/-O 等短开关。"""
+    for idx in range(1, len(argv)):
+        token = argv[idx]
+        if token == "-m":
+            return argv[idx + 1 : idx + 3] == ["leo_routing.experiment.phase3", "train"]
+        if not token.startswith("-"):
+            return False
+    return False
+
+
+def _extract_script_label(argv: list[str]) -> str | None:
+    """从 Python 子进程命令行提取执行模块或脚本名称，用于前端卡片标识。"""
+    for idx in range(1, len(argv)):
+        token = argv[idx]
+        if token == "-m" and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if token.startswith("-"):
+            continue
+        return Path(token).name
     return None
 
 
@@ -111,12 +135,128 @@ def _read_eval_summary(folder: Path) -> list[dict]:
         return []
 
 
+def _read_log_tail(paths: list[Path], max_bytes: int = 16384, max_lines: int = 60) -> str | None:
+    """只读输出目录下非符号链接 output.log 的尾部有限字节，供前端查看最新脚本日志。"""
+    for folder in paths:
+        log_path = folder / "output.log"
+        try:
+            if not log_path.is_file() or log_path.resolve() != log_path:
+                continue
+            with log_path.open("rb") as stream:
+                size = stream.seek(0, 2)
+                stream.seek(max(0, size - max_bytes))
+                if stream.tell():
+                    stream.readline()
+                text = stream.read().decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            lines = text.splitlines()
+            return "\n".join(lines[-max_lines:])
+        except OSError:
+            continue
+    return None
+
+
+def _read_progress_file(paths: list[Path]) -> dict | None:
+    """读取可选的 progress.json，允许独立脚本上报 completed / total / last_message。"""
+    for folder in paths:
+        progress_path = folder / "progress.json"
+        try:
+            if (
+                not progress_path.is_file()
+                or progress_path.resolve() != progress_path
+                or progress_path.stat().st_size > 64 * 1024
+            ):
+                continue
+            data = json.loads(progress_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _read_analysis_summary(paths: list[Path]) -> tuple[dict | None, str | None]:
+    """读取分析脚本产出的 summary_table.json 与 summary_table.md，便于在 WebUI 展示结果。"""
+    analysis_summary: dict | None = None
+    summary_markdown: str | None = None
+    for folder in paths:
+        if analysis_summary is None:
+            json_path = folder / "summary_table.json"
+            try:
+                if (
+                    json_path.is_file()
+                    and json_path.resolve() == json_path
+                    and json_path.stat().st_size <= 256 * 1024
+                ):
+                    parsed = json.loads(json_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict) and (
+                        isinstance(parsed.get("rows"), list)
+                        or "total_decisions" in parsed
+                        or "num_replayed_states" in parsed
+                    ):
+                        analysis_summary = parsed
+            except (OSError, ValueError):
+                pass
+        if summary_markdown is None:
+            md_path = folder / "summary_table.md"
+            try:
+                if (
+                    md_path.is_file()
+                    and md_path.resolve() == md_path
+                    and md_path.stat().st_size <= 64 * 1024
+                ):
+                    text = md_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if text:
+                        summary_markdown = text
+            except OSError:
+                pass
+        if analysis_summary is not None and summary_markdown is not None:
+            break
+    return analysis_summary, summary_markdown
+
+
+def _collect_live_telemetry(live_proc: psutil.Process) -> dict:
+    """非阻塞采集存活任务的直接子进程数、总 RSS 内存及脚本标识，不阻塞接口响应。"""
+    telemetry: dict = {}
+    try:
+        children = live_proc.children(recursive=True)
+    except psutil.Error:
+        children = []
+    telemetry["live_children"] = len(children)
+    total_rss = 0
+    for proc in [live_proc, *children]:
+        try:
+            total_rss += proc.memory_info().rss
+        except psutil.Error:
+            continue
+    if total_rss > 0:
+        telemetry["rss_mb"] = round(total_rss / (1024 * 1024), 1)
+    try:
+        direct = live_proc.children(recursive=False)
+    except psutil.Error:
+        direct = []
+    for proc in direct:
+        try:
+            argv = proc.cmdline()
+        except (psutil.Error, OSError):
+            continue
+        script = _extract_script_label(argv)
+        if script:
+            telemetry["script"] = script
+        if _is_phase3_train_argv(argv):
+            telemetry["is_training"] = True
+            break
+    return telemetry
+
+
 def monitored_simulations(include_recent, roots: set[Path] | None = None):
     """读取可信项目下的任务状态，按进程启动时刻识别退出或重用的 PID。"""
     if roots is None:
         roots = {ROOT.resolve(), (ROOT.parent / SOURCE).resolve(), PROJECT_ROOT.resolve()}
     base = PROJECT_ROOT / "outputs" / "studio_jobs"
     active_jobs, recent_jobs = [], []
+    now = time.time()
     for manifest in base.glob("*/status.json"):
         try:
             if manifest.resolve() != manifest or manifest.stat().st_size > 64 * 1024:
@@ -133,7 +273,7 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
             if status == "RUNNING":
                 try:
                     proc = psutil.Process(state["pid"])
-                    if abs(proc.create_time() - state["started"]) > 0.1 or proc.status() == psutil.STATUS_ZOMBIE:
+                    if abs(proc.create_time() - state["started"]) > 0.5 or proc.status() == psutil.STATUS_ZOMBIE:
                         status = "FAILED"
                     else:
                         live_proc = proc
@@ -142,6 +282,13 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
                 if status == "FAILED":
                     state["error"] = "任务进程已退出，未写入最终状态"
             training_output = _find_training_output(state, live_proc, roots)
+            started = state.get("started")
+            finished = state.get("finished")
+            elapsed_seconds = None
+            if isinstance(started, (int, float)):
+                end_ts = finished if status != "RUNNING" and isinstance(finished, (int, float)) else now
+                elapsed_seconds = max(0.0, float(end_ts) - float(started))
+
             job = dict(
                 state,
                 status=status,
@@ -150,17 +297,56 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
                 metrics={},
                 pid=state["pid"] if status == "RUNNING" else None,
             )
+            if elapsed_seconds is not None:
+                job["elapsed_seconds"] = elapsed_seconds
             if training_output is not None:
                 job["training_output"] = training_output
+
+            candidate_dirs = [manifest.parent]
+            if training_output is not None:
+                candidate_dirs.insert(0, Path(training_output))
+
+            if live_proc is not None:
+                telemetry = _collect_live_telemetry(live_proc)
+                for key, val in telemetry.items():
+                    if key not in job or job[key] is None or key in ("live_children", "rss_mb"):
+                        job[key] = val
+
+            progress = _read_progress_file(candidate_dirs)
+            if progress:
+                if job.get("total") is None and isinstance(progress.get("total"), (int, float)):
+                    job["total"] = int(progress["total"])
+                if isinstance(progress.get("completed"), (int, float)):
+                    prog_done = int(progress["completed"])
+                    if prog_done > (job.get("completed") or 0):
+                        job["completed"] = prog_done
+                if not job.get("last_message"):
+                    msg = progress.get("last_message") or progress.get("stage")
+                    if isinstance(msg, str) and msg.strip():
+                        job["last_message"] = msg.strip()[:240]
+
+            log_tail = _read_log_tail([manifest.parent, *([Path(training_output)] if training_output else [])])
+            if log_tail:
+                job["log_tail"] = log_tail
+
             if state.get("kind") == "eval":
                 eval_summary = _read_eval_summary(manifest.parent)
                 if eval_summary:
                     job["eval_summary"] = eval_summary
+            else:
+                analysis_summary, summary_markdown = _read_analysis_summary(candidate_dirs)
+                if analysis_summary is not None:
+                    job["analysis_summary"] = analysis_summary
+                if summary_markdown is not None:
+                    job["summary_markdown"] = summary_markdown
+
             (active_jobs if status == "RUNNING" else recent_jobs).append(job)
         except (OSError, ValueError, TypeError, KeyError, psutil.Error):
             continue
+    # 活跃任务按启动时间倒序排列，确保新启动的任务总是排在首位。
+    active_jobs.sort(key=lambda j: j.get("started") or 0, reverse=True)
     if include_recent:
-        active_jobs.extend(sorted(recent_jobs, key=lambda j: j["started"], reverse=True)[:12])
+        active_jobs.extend(sorted(recent_jobs, key=lambda j: j.get("started") or 0, reverse=True)[:12])
     return active_jobs
 
 
@@ -193,7 +379,7 @@ def active(include_recent: bool = False):
             if hasattr(os, "getuid") and proc.uids().real != os.getuid():
                 continue
             argv = proc.cmdline()
-            if argv[1:4] != ["-m", "leo_routing.experiment.phase3", "train"]:
+            if not _is_phase3_train_argv(argv):
                 continue
             cwd = Path(proc.cwd()).resolve()
             if cwd not in roots:
@@ -313,6 +499,7 @@ def active(include_recent: bool = False):
                 m["reward_history"] = [r.get("mean_reward") for r in (m.get("history") or [])]
             if matched.get("method"):
                 m["method"] = matched["method"]
+            m["is_training"] = True
             merged_outputs.add(target)
         else:
             folder = Path(target)

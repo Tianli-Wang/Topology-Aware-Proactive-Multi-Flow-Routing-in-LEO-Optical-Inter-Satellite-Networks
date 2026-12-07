@@ -4,10 +4,20 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import time
 
 import psutil
+
+
+# 常见多进程或训练脚本输出的进度行格式（分片完成度 / Update 轮次 / 通用 [x/y] 计数）
+_PROGRESS_PATTERNS = (
+    re.compile(r"\bshard\s+(\d+)\s*/\s*(\d+)\b", re.IGNORECASE),
+    re.compile(r"\bUpdate\s+(\d+)\s*/\s*(\d+)\b", re.IGNORECASE),
+    re.compile(r"\[(\d+)\s*/\s*(\d+)\]"),
+)
 
 
 def _extract_cli_option(argv: list[str], flag: str) -> str | None:
@@ -18,6 +28,75 @@ def _extract_cli_option(argv: list[str], flag: str) -> str | None:
         if token.startswith(f"{flag}="):
             return token.split("=", 1)[1]
     return None
+
+
+def _detect_training_command(argv: list[str]) -> bool:
+    """判断子命令是否为 Phase 3 训练调用，兼容在 -m 前携带 -u / -O 等解释器参数。"""
+    for idx, token in enumerate(argv):
+        if token == "-m" and idx + 2 < len(argv):
+            return argv[idx + 1 : idx + 3] == ["leo_routing.experiment.phase3", "train"]
+    return False
+
+
+def _extract_script_label(argv: list[str]) -> str | None:
+    """从子命令中提取模块名或脚本文件名，便于 WebUI 区分训练与分析仿真。"""
+    for idx, token in enumerate(argv):
+        if token == "-m" and idx + 1 < len(argv):
+            return argv[idx + 1]
+    for token in argv:
+        if token.endswith(".py"):
+            return Path(token).name
+    return Path(argv[0]).name if argv else None
+
+
+def _run_command_with_log(command: list[str], log_path: Path, on_progress) -> None:
+    """以流式管道运行子命令，将标准输出同步写入 output.log 并节流上报进度。"""
+    proc = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    assert proc.stdout is not None
+    last_emit_at = 0.0
+    last_total: int | None = None
+    with log_path.open("a", encoding="utf-8") as log_file:
+        for raw_line in iter(proc.stdout.readline, b""):
+            text = raw_line.decode("utf-8", errors="replace")
+            # 先原样回显到终端，避免掩盖原生进度条或调试日志。
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            clean_line = text.rstrip("\r\n")
+            # 处理包含 \r 覆盖刷新的进度行，取最后一段有效文本持久化到日志。
+            if "\r" in clean_line:
+                clean_line = clean_line.rsplit("\r", 1)[-1]
+            if clean_line:
+                log_file.write(clean_line + "\n")
+                log_file.flush()
+                for pattern in _PROGRESS_PATTERNS:
+                    match = pattern.search(clean_line)
+                    if not match:
+                        continue
+                    done = int(match.group(1))
+                    total = int(match.group(2))
+                    if total <= 0:
+                        continue
+                    now = time.monotonic()
+                    if (
+                        now - last_emit_at >= 1.0
+                        or done >= total
+                        or total != last_total
+                    ):
+                        last_emit_at = now
+                        last_total = total
+                        on_progress(
+                            completed=done,
+                            total=total,
+                            last_message=clean_line[:240],
+                        )
+                    break
+    returncode = proc.wait()
+    if returncode != 0:
+        raise subprocess.CalledProcessError(returncode, command)
 
 
 def main():
@@ -66,8 +145,13 @@ def main():
     command = []
     training_output = None
     command_method = None
+    command_device = None
+    command_script = None
+    is_training_cmd = False
+    command_total_updates = None
     if args.kind == "command":
-        # 在写入初始状态前解析子命令的 --output 与 --method，便于 WebUI 直接关联训练曲线。
+        # 在写入初始状态前解析子命令的 --output / --method / --device / --updates / --config，
+        # 便于 WebUI 直接关联训练曲线、区分训练与分析仿真任务。
         command = args.argv[1:] if args.argv[0] == "--" else args.argv
         out_val = _extract_cli_option(command, "--output")
         if out_val:
@@ -75,6 +159,27 @@ def main():
             if resolved_out.is_relative_to(project_root / "outputs"):
                 training_output = str(resolved_out)
         command_method = _extract_cli_option(command, "--method")
+        command_device = _extract_cli_option(command, "--device")
+        command_script = _extract_script_label(command)
+        is_training_cmd = _detect_training_command(command)
+        updates_val = _extract_cli_option(command, "--updates")
+        if updates_val:
+            try:
+                command_total_updates = int(updates_val)
+            except ValueError:
+                command_total_updates = None
+        if command_total_updates is None and is_training_cmd:
+            cfg_val = _extract_cli_option(command, "--config")
+            if cfg_val:
+                try:
+                    cfg_path = (project_root / cfg_val).resolve()
+                    if cfg_path.is_relative_to(project_root / "configs") and cfg_path.is_file():
+                        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        raw_updates = cfg_data.get("training", {}).get("updates")
+                        if isinstance(raw_updates, int):
+                            command_total_updates = raw_updates
+                except (OSError, ValueError):
+                    pass
 
     total_eval_runs = (
         len(methods) * len(args.seeds) * len(args.order_seeds) if args.kind == "eval" else None
@@ -100,6 +205,14 @@ def main():
         state["training_output"] = training_output
     if command_method:
         state["method"] = command_method
+    if command_device:
+        state["device"] = command_device
+    if command_script:
+        state["script"] = command_script
+    if args.kind == "command":
+        state["is_training"] = is_training_cmd
+    if command_total_updates is not None:
+        state["total_updates"] = command_total_updates
 
     def publish(**values):
         # 原子替换保证 WebUI 轮询期间只能读到完整的状态文件。
@@ -129,8 +242,8 @@ def main():
             )
             write_eval_outputs(report, folder)
         else:
-            # 完整仿真脚本沿用原 CLI 和日志，工作台跟踪其实际退出状态。
-            subprocess.run(command, check=True)
+            # 完整仿真脚本保留原生 CLI 终端输出，同时镜像到 output.log 并上报进度。
+            _run_command_with_log(command, folder / "output.log", publish)
     except BaseException as error:
         publish(status="FAILED", finished=time.time(), error=f"{type(error).__name__}: {error}")
         raise

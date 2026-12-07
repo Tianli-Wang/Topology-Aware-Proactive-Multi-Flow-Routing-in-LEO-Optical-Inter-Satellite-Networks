@@ -1,17 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { apiBase } from "./Target";
 import { EmptyState } from "./components/StudioUI";
+import { type ExternalJob } from "./ExternalRuns";
 import { type Dict } from "./studioApi";
 
-/** 终端风格训练日志查看器：支持关键词过滤、暂停自动刷新、底部跟随与下载完整日志。 */
+/** 终端风格训练日志查看器：支持 Studio 托管实验日志与 CLI 脚本任务日志，支持关键词过滤与底部跟随。 */
 export function LogsView({
   run,
+  cliJob,
   text,
   autoRefresh,
   onToggleAutoRefresh,
   onCopy,
 }: {
   run: Dict | undefined;
+  cliJob?: ExternalJob;
   text: any;
   autoRefresh: boolean;
   onToggleAutoRefresh: () => void;
@@ -21,7 +24,11 @@ export function LogsView({
     [followTail, setFollowTail] = useState(true);
   const preRef = useRef<HTMLPreElement>(null);
 
-  const rawText = typeof text === "string" ? text : "";
+  const rawText = run
+    ? typeof text === "string"
+      ? text
+      : ""
+    : cliJob?.log_tail || cliJob?.summary_markdown || "";
   const displayed = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q || !rawText) return rawText;
@@ -37,7 +44,7 @@ export function LogsView({
     }
   }, [displayed, followTail]);
 
-  if (!run) {
+  if (!run && !cliJob) {
     return (
       <section>
         <EmptyState
@@ -48,12 +55,20 @@ export function LogsView({
     );
   }
 
+  const isCli = !run && Boolean(cliJob);
+
   return (
     <section>
       <div className="section-head">
         <div>
-          <h2>训练进程输出 · {run.name}</h2>
-          <small>展示 train.log 最新 64 KiB 内容，支持关键词过滤与全文下载</small>
+          <h2>
+            {isCli ? `脚本任务输出 · ${cliJob!.name}` : `训练进程输出 · ${run!.name}`}
+          </h2>
+          <small>
+            {isCli
+              ? "展示 studio_jobs/<job>/output.log 最新 60 行（未重定向标准输出的早期任务可能暂无日志）"
+              : "展示 train.log 最新 64 KiB 内容，支持关键词过滤与全文下载"}
+          </small>
         </div>
         <div className="tools">
           <input
@@ -70,9 +85,11 @@ export function LogsView({
             />
             跟随底部
           </label>
-          <button type="button" className="btn-sm" onClick={onToggleAutoRefresh}>
-            {autoRefresh ? "暂停轮询" : "恢复轮询"}
-          </button>
+          {!isCli && (
+            <button type="button" className="btn-sm" onClick={onToggleAutoRefresh}>
+              {autoRefresh ? "暂停轮询" : "恢复轮询"}
+            </button>
+          )}
           <button
             type="button"
             className="btn-sm"
@@ -81,17 +98,24 @@ export function LogsView({
           >
             复制当前日志
           </button>
-          <a
-            className="download-pill"
-            href={apiBase + "runs/" + run.id + "/logs/download"}
-            download
-          >
-            下载完整日志
-          </a>
+          {!isCli && run && (
+            <a
+              className="download-pill"
+              href={apiBase + "runs/" + run.id + "/logs/download"}
+              download
+            >
+              下载完整日志
+            </a>
+          )}
         </div>
       </div>
       <pre ref={preRef} className="terminal-log">
-        {displayed || (rawText ? "没有匹配关键词的日志行" : "暂无日志输出")}
+        {displayed ||
+          (rawText
+            ? "没有匹配关键词的日志行"
+            : isCli
+              ? "该脚本任务暂无 output.log 输出（可能尚未写入或启动时未接入日志镜像）。"
+              : "暂无日志输出")}
       </pre>
     </section>
   );

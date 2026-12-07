@@ -104,3 +104,217 @@ def test_eval_studio_job_loads_eval_summary(tmp_path, monkeypatch):
     assert job["eval_summary"][0]["method"] == "btrdr_rand"
     assert job["eval_summary"][0]["n_seeds"] == 5
     assert abs(job["eval_summary"][1]["cost_per_physical_second_mean"] - 74.310) < 1e-6
+
+
+def test_active_matches_python_flags_before_module(tmp_path, monkeypatch):
+    """带 -u/-O 等解释器参数启动的 phase3 train 进程应被正确识别。"""
+    monkeypatch.setattr(external_runs, "ROOT", tmp_path)
+    monkeypatch.setattr(external_runs, "PROJECT_ROOT", tmp_path)
+    cfg_dir = tmp_path / "configs"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "toy.json").write_text(json.dumps({"training": {"updates": 12}}), encoding="utf8")
+    out_dir = tmp_path / "outputs" / "phase3_u_flag" / "train" / "hetero_mappo" / "seed_7"
+    out_dir.mkdir(parents=True)
+    row = {"update": 1, "mean_reward": -2.0}
+    (out_dir / "training.jsonl").write_text(json.dumps(row) + "\n", encoding="utf8")
+
+    class _FakeProc:
+        pid = 424242
+        info = {"name": "python3"}
+
+        def uids(self):
+            class _U:
+                real = external_runs.os.getuid() if hasattr(external_runs.os, "getuid") else 0
+
+            return _U()
+
+        def cmdline(self):
+            return [
+                "python",
+                "-u",
+                "-O",
+                "-m",
+                "leo_routing.experiment.phase3",
+                "train",
+                "--config",
+                "configs/toy.json",
+                "--method",
+                "hetero_mappo",
+                "--output",
+                str(out_dir),
+                "--workers",
+                "8",
+                "--device",
+                "cuda:0",
+            ]
+
+        def cwd(self):
+            return str(tmp_path)
+
+        def create_time(self):
+            return 1234.5
+
+    monkeypatch.setattr(external_runs.psutil, "process_iter", lambda *_: [_FakeProc()])
+    items = external_runs.active(include_recent=False)
+    assert len(items) == 1
+    assert items[0]["pid"] == 424242
+    assert items[0]["total_updates"] == 12
+    assert items[0]["device"] == "cuda:0"
+
+
+def test_monitored_simulations_sorting_telemetry_and_analysis_summary(tmp_path, monkeypatch):
+    """验证活跃任务倒序排列、耗时/日志/进度读取，以及 counterfactual 分析摘要加载。"""
+    monkeypatch.setattr(external_runs, "ROOT", tmp_path)
+    monkeypatch.setattr(external_runs, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(external_runs.psutil, "process_iter", lambda *_: [])
+
+    class _FakeLiveProc:
+        def __init__(self, ctime):
+            self._ctime = ctime
+
+        def create_time(self):
+            return self._ctime
+
+        def status(self):
+            return external_runs.psutil.STATUS_RUNNING
+
+        def children(self, recursive=False):
+            return []
+
+        def memory_info(self):
+            class _Mem:
+                rss = 64 * 1024 * 1024
+
+            return _Mem()
+
+        def cmdline(self):
+            return ["python", "scripts/studio_simulation.py"]
+
+    procs = {1001: _FakeLiveProc(100.0), 1002: _FakeLiveProc(200.0)}
+
+    def _fake_process(pid):
+        if pid in procs:
+            return procs[pid]
+        raise external_runs.psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(external_runs.psutil, "Process", _fake_process)
+    monkeypatch.setattr(external_runs.time, "time", lambda: 265.0)
+
+    out_dir = tmp_path / "outputs" / "counterfactual_test"
+    out_dir.mkdir(parents=True)
+    (out_dir / "summary_table.json").write_text(
+        json.dumps(
+            {
+                "total_decisions": 1000,
+                "num_replayed_states": 14,
+                "max_self_crn_err": 0.0,
+                "rows": [{"category": "proactive_0_5", "n": 2, "mean_best_d60": 9.4}],
+            }
+        ),
+        encoding="utf8",
+    )
+    (out_dir / "summary_table.md").write_text("# summary\n| cat |\n", encoding="utf8")
+
+    older = tmp_path / "outputs" / "studio_jobs" / "job_old"
+    older.mkdir(parents=True)
+    (older / "status.json").write_text(
+        json.dumps({"name": "Old Active", "kind": "command", "pid": 1001, "started": 100.0, "status": "RUNNING"}),
+        encoding="utf8",
+    )
+
+    newer = tmp_path / "outputs" / "studio_jobs" / "job_new"
+    newer.mkdir(parents=True)
+    (newer / "status.json").write_text(
+        json.dumps(
+            {
+                "name": "New Counterfactual",
+                "kind": "command",
+                "pid": 1002,
+                "started": 200.0,
+                "workers": 16,
+                "status": "RUNNING",
+                "training_output": str(out_dir),
+            }
+        ),
+        encoding="utf8",
+    )
+    (newer / "output.log").write_text("line 1\nshard 3/16 done\n", encoding="utf8")
+    (newer / "progress.json").write_text(
+        json.dumps({"completed": 3, "total": 16, "stage": "running"}),
+        encoding="utf8",
+    )
+
+    items = external_runs.active(include_recent=False)
+    assert [it["name"] for it in items] == ["New Counterfactual", "Old Active"]
+    top = items[0]
+    assert abs(top["elapsed_seconds"] - 65.0) < 1e-6
+    assert top["completed"] == 3
+    assert top["total"] == 16
+    assert top["last_message"] == "running"
+    assert "shard 3/16 done" in top["log_tail"]
+    assert top["analysis_summary"]["total_decisions"] == 1000
+    assert top["analysis_summary"]["rows"][0]["category"] == "proactive_0_5"
+    assert "# summary" in top["summary_markdown"]
+    assert top["rss_mb"] == 64.0
+
+
+def test_studio_simulation_command_logs_progress_and_training_metadata(tmp_path, monkeypatch):
+    """验证 studio_simulation.py command 模式写入 output.log、解析分片进度并提取训练元数据。"""
+    import importlib.util
+    import sys
+
+    script_path = external_runs.Path(__file__).resolve().parents[2] / "scripts" / "studio_simulation.py"
+    spec = importlib.util.spec_from_file_location("studio_simulation", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    cfg_dir = tmp_path / "configs"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "demo.json").write_text(json.dumps({"training": {"updates": 42}}), encoding="utf8")
+
+    # 1) 验证标准脚本命令的日志镜像与进度解析。
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "studio_simulation.py",
+            "--project",
+            str(tmp_path),
+            "--job",
+            "demo-sim",
+            "--name",
+            "Demo Sim",
+            "--workers",
+            "4",
+            "command",
+            "--",
+            sys.executable,
+            "-c",
+            "print('[demo] shard 2/4 done', flush=True)",
+        ],
+    )
+    mod.main()
+    sim_dir = tmp_path / "outputs" / "studio_jobs" / "demo-sim"
+    status = json.loads((sim_dir / "status.json").read_text(encoding="utf8"))
+    assert status["status"] == "COMPLETED"
+    assert status["completed"] == 2
+    assert status["total"] == 4
+    assert status["is_training"] is False
+    assert "shard 2/4 done" in (sim_dir / "output.log").read_text(encoding="utf8")
+
+    # 2) 验证训练命令元数据提取辅助函数。
+    train_argv = [
+        sys.executable,
+        "-u",
+        "-m",
+        "leo_routing.experiment.phase3",
+        "train",
+        "--config",
+        "configs/demo.json",
+        "--device",
+        "cuda:4",
+    ]
+    assert mod._detect_training_command(train_argv) is True
+    assert mod._extract_script_label(train_argv) == "leo_routing.experiment.phase3"
+    assert mod._extract_cli_option(train_argv, "--device") == "cuda:4"
