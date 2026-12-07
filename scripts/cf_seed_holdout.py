@@ -20,6 +20,7 @@ def predict(sample, model, prior):
     mask = sample["mask"]
     if ref not in actions or not all(mask[k] for k in actions):
         raise ValueError("回放动作与合法掩码不一致")
+    alternative = None
     if model is None:
         slot = ref
         unrestricted = ref
@@ -34,11 +35,15 @@ def predict(sample, model, prior):
         scores = dist.logits.tolist()
         unrestricted = max((i for i, valid in enumerate(mask) if valid), key=scores.__getitem__)
         slot = max(sorted(actions), key=scores.__getitem__)
+        # 独立记录非基线候选的首选，即使最终沿用基线也能做跨策略组合诊断。
+        alternative = max((k for k in sorted(actions) if k != ref), key=scores.__getitem__, default=None)
     chosen = actions[slot]
     return {
         "seed": sample["seed"], "time": sample["time"], "category": sample["category"],
         "flow_id": sample["graph"].flow_ids[sample["flow_index"]], "slot": slot, "ref": ref,
         "unreplayed_choice": unrestricted not in actions, "deviated": slot != ref,
+        "alternative_slot": alternative,
+        "alternative_gain60": actions[alternative]["delta_c60"] if alternative is not None else None,
         "gain60": chosen["delta_c60"], "gain30": chosen["delta_c30"],
         "wait_gain60": chosen["delta_wait60"], "interruption_gain60": chosen["delta_int60"],
     }
