@@ -13,6 +13,7 @@ function median(values: number[]) {
 
 export const metricNotes: Record<string, string> = {
   mean_reward: "训练采样奖励越高越好，泛化表现需结合独立评估。",
+  raw_cost_per_physical_s: "同一成本口径和流量设置下，每物理秒的原始成本越低越好。",
   explained_variance: "越接近 1，Critic 对回报波动的解释越充分。",
   value_loss: "反映当前批次的价值误差，受回报尺度和样本难度影响。",
   entropy: "反映策略随机性，也受活跃流数和可用候选动作影响。",
@@ -53,6 +54,11 @@ export function trainingTrend(metric: string, points: Point[]): Verdict {
       down: "训练奖励走弱",
       flat: "暂无明确变化",
     },
+    raw_cost_per_physical_s: {
+      up: "单位时间成本升高",
+      down: "单位时间成本降低",
+      flat: "暂无明确变化",
+    },
     explained_variance: {
       up: "Critic 拟合改善",
       down: "Critic 拟合走弱",
@@ -72,11 +78,15 @@ export function trainingTrend(metric: string, points: Point[]): Verdict {
   };
   const directional =
     metric === "mean_reward" || metric === "explained_variance";
+  const lowerIsBetter = metric === "raw_cost_per_physical_s";
+  // 新增的监控指标可能还没有专用规则，仍应显示趋势方向并保留整页图表。
+  const genericLabels = { up: "指标上升", down: "指标下降", flat: "暂无明确变化" };
+  const metricLabels = Object.hasOwn(labels, metric) ? labels[metric] : genericLabels;
   return {
-    label: labels[metric][direction],
+    label: metricLabels[direction],
     tone:
-      directional && direction !== "flat"
-        ? direction === "up"
+      (directional || lowerIsBetter) && direction !== "flat"
+        ? direction === (lowerIsBetter ? "down" : "up")
           ? "positive"
           : "negative"
         : "neutral",
