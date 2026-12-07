@@ -894,4 +894,9 @@ app.include_router(topology_router)
 
 dist = ROOT / "webui" / "frontend" / "dist"
 if dist.is_dir():
+    @app.get("/", include_in_schema=False)
+    def studio_index():
+        """每次进入工作台重新验证入口，避免沿用指向旧构建资源的 HTML。"""
+        return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
+
     app.mount("/", StaticFiles(directory=dist, html=True), name="studio")

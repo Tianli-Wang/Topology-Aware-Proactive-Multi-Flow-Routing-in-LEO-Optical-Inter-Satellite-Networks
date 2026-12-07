@@ -55,7 +55,7 @@ const STORAGE_SCOPE = remote ? "asus-server" : "local";
 function App() {
   const [page, setPage] = useState<Page>(() => {
     const saved = sessionStorage.getItem("studio.page." + STORAGE_SCOPE);
-    return saved && saved in pages ? (saved as Page) : "Dashboard";
+    return saved && Object.hasOwn(pages, saved) ? (saved as Page) : "Dashboard";
   });
   const [runs, setRuns] = useState<Dict[]>([]);
   const [id, select] = useState(
@@ -556,8 +556,38 @@ function App() {
   );
 }
 
+// 页面渲染出错时保留顶部连接状态，提供返回总览的恢复入口。
+class PageBoundary extends React.Component<
+  { children: React.ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <section className="connection-panel" role="alert">
+        <h2>当前页面加载失败</h2>
+        <p>可以返回总览，重新加载当前目标的工作台。</p>
+        <button className="btn-secondary" onClick={() => {
+          // 仅清理当前目标记住的页面，保留实验选择和模板。
+          try {
+            sessionStorage.removeItem("studio.page." + STORAGE_SCOPE);
+          } finally {
+            location.reload();
+          }
+        }}>返回总览</button>
+      </section>
+    );
+  }
+}
+
 createRoot(document.getElementById("root")!).render(
   <Target>
-    <App />
+    <PageBoundary><App /></PageBoundary>
   </Target>,
 );

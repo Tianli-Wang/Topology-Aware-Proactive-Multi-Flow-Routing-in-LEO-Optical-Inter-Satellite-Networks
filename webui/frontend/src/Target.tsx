@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 
 // 每个标签页用 URL 固定目标。切换时重新装载页面，避免旧订阅或表单落到其他机器。
-export const remote =
-  new URLSearchParams(location.search).get("target") === "asus-server";
+const target = new URLSearchParams(location.search).get("target");
+export const remote = target === "asus-server";
 export const apiBase = remote ? "/api/ssh/remote/" : "/api/";
 export const socketBase = remote ? "/ws/ssh/remote/" : "/ws/";
 
@@ -91,6 +91,11 @@ export function Target({ children }: { children: React.ReactNode }) {
           )}
         </div>
       </div>
+      {target && target !== "local" && !remote && (
+        <div className="ssh-banner" role="alert">
+          地址中的运行目标无效。<a href="/?target=asus-server">打开服务器工作台</a>
+        </div>
+      )}
       {remote && !connected && hasConnectedOnce && (
         <div className="ssh-banner" role="alert">
           <span>
