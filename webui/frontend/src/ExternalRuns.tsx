@@ -20,6 +20,7 @@ export type ExternalJob = {
   completed?: number;
   total?: number | null;
   error?: string;
+  training_output?: string;
 };
 
 /** 定时轮询外部命令行启动的 Phase 3 训练任务，供 Dashboard 与 Monitor 共享使用。 */
@@ -77,8 +78,11 @@ export function ExternalRuns({
       {error && <p role="alert">{error}</p>}
       {jobs.map((j) => {
         const m = j.metrics || {};
-        // 独立仿真按轨迹或脚本状态展示，无需训练 Update 指标。
-        if (j.kind) {
+        const hasTrainingMetrics = Boolean(
+          j.history?.length || j.total_updates || Object.keys(m).length,
+        );
+        // 独立评估或尚无训练指标的脚本任务按简洁状态卡展示；已关联训练曲线的任务渲染完整监控图。
+        if (j.kind && !hasTrainingMetrics) {
           return (
             <section key={j.output} className="external-card">
               <div className="section-head">
@@ -112,7 +116,7 @@ export function ExternalRuns({
                   {j.pid ? `PID ${j.pid}` : "最近已完成"}
                 </small>
               </div>
-              <StatusBadge status={j.pid ? "RUNNING" : "COMPLETED"} />
+              <StatusBadge status={j.status ?? (j.pid ? "RUNNING" : "COMPLETED")} />
             </div>
             {j.total_updates && (
               <progress value={m.update ?? 0} max={j.total_updates} />
@@ -148,6 +152,7 @@ export function ExternalRuns({
                 ))}
               </div>
             )}
+            {j.error && <p role="alert">{j.error}</p>}
             <details className="path-details">
               <summary>服务器输出目录</summary>
               <pre>{j.output}</pre>
