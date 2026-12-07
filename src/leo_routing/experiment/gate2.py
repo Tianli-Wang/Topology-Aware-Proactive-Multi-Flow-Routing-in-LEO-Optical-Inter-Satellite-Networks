@@ -758,6 +758,8 @@ def train_multi_d_branch(
         normalize_advantage=True,
         clip_mode="per_flow",
         device="cpu",
+        # Gate 2 两流小场景校验启用 prefix_baseline 并对全量 samples 直接调用 _prepare_actor_chunks，保留强迫样本子图。
+        skip_forced_actor_samples=False,
     )
 
     envs: list[RoutingEnv] = []

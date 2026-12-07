@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -706,6 +706,11 @@ def _prepare_actor_chunks(
     )
 
 
+def is_trainable_actor_sample(sample) -> bool:
+    """仅当样本携带有效子步图且合法动作数 >= 2 时才存在非零 Actor 梯度。"""
+    return sample.graph is not None and int(sample.mask.sum()) > 1
+
+
 @dataclass
 class PackedRollout:
     """Worker 侧预分块合并并剥离无用字段后的轻量化跨进程回传结构。"""
@@ -729,6 +734,9 @@ class PackedRollout:
     distinct_node_sequences: int
     candidate_gen_ms: list[float]
     round_decode_ms: list[float]
+    # 可训练（多于 1 个合法动作）Actor 样本数与逐事件原始流数 K_e，供跳过零梯度样本后严格还原统计口径
+    active_flows: int = 0
+    event_total_k: list[int] = field(default_factory=list)
 
 
 def resolve_chunk_limits(arch: str, device: torch.device) -> tuple[int, int]:
@@ -765,8 +773,9 @@ def pack_rollout_for_ipc(
     clip_mode: str,
     chunk_size: int = 32,
     max_demands_per_chunk: int | None = None,
+    skip_forced: bool = True,
 ) -> PackedRollout:
-    """在采样进程内完成 Critic/Actor 分块超图合并并剥离 actions/flow_ids，大幅降低 Pipe 反序列化开销。"""
+    """在采样进程内完成 Critic/Actor 分块超图合并并剥离无用/零梯度样本，大幅降低 Pipe 反序列化与 GPU 算力开销。"""
     max_demands = (
         int(max_demands_per_chunk)
         if max_demands_per_chunk is not None
@@ -777,15 +786,33 @@ def pack_rollout_for_ipc(
         chunk_size=chunk_size,
         max_demands_per_chunk=max_demands,
     )
-    flat_samples: list = []
+    active_samples: list = []
     event_sample_ranges: list[tuple[int, int]] = []
+    event_total_k: list[int] = []
+    total_flows = 0
+    total_cand = 0
+    masked_cand = 0
+    only_keep_cnt = 0
+    only_kc_cnt = 0
+    seq_sum = 0
     for samples in rollout.flow_samples:
-        s_start = len(flat_samples)
-        flat_samples.extend(samples)
-        event_sample_ranges.append((s_start, len(flat_samples)))
+        event_total_k.append(len(samples))
+        total_flows += len(samples)
+        s_start = len(active_samples)
+        for s in samples:
+            total_cand += s.total_candidates
+            masked_cand += s.masked_candidates
+            if s.only_keep:
+                only_keep_cnt += 1
+            if s.only_keep_or_cancel:
+                only_kc_cnt += 1
+            seq_sum += s.distinct_node_sequences
+            if not skip_forced or is_trainable_actor_sample(s):
+                active_samples.append(s)
+        event_sample_ranges.append((s_start, len(active_samples)))
 
-    if flat_samples:
-        sample_graphs = [s.graph for s in flat_samples]
+    if active_samples:
+        sample_graphs = [s.graph for s in active_samples]
         actor_spans = (
             _split_event_sample_spans(
                 sample_graphs,
@@ -801,7 +828,7 @@ def pack_rollout_for_ipc(
             )
         )
         actor_chunks_cpu = _prepare_actor_chunks_cpu(
-            flat_samples,
+            active_samples,
             chunk_size=chunk_size,
             max_demands_per_chunk=max_demands,
             spans=actor_spans,
@@ -819,17 +846,19 @@ def pack_rollout_for_ipc(
         actor_chunks_cpu=actor_chunks_cpu,
         actor_spans=actor_spans,
         event_sample_ranges=event_sample_ranges,
-        sample_old_lps=[float(s.old_log_prob) for s in flat_samples],
-        total_flows=len(flat_samples),
+        sample_old_lps=[float(s.old_log_prob) for s in active_samples],
+        total_flows=total_flows,
         arch=arch,
         clip_mode=clip_mode,
-        total_candidates=sum(s.total_candidates for s in flat_samples),
-        masked_candidates=sum(s.masked_candidates for s in flat_samples),
-        only_keep_count=sum(1 for s in flat_samples if s.only_keep),
-        only_keep_or_cancel_count=sum(1 for s in flat_samples if s.only_keep_or_cancel),
-        distinct_node_sequences=sum(s.distinct_node_sequences for s in flat_samples),
+        total_candidates=total_cand,
+        masked_candidates=masked_cand,
+        only_keep_count=only_keep_cnt,
+        only_keep_or_cancel_count=only_kc_cnt,
+        distinct_node_sequences=seq_sum,
         candidate_gen_ms=list(rollout.candidate_gen_ms),
         round_decode_ms=list(rollout.round_decode_ms),
+        active_flows=len(active_samples),
+        event_total_k=event_total_k,
     )
 
 

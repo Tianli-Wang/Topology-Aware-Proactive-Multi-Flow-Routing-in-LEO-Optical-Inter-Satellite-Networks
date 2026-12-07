@@ -56,6 +56,7 @@ from .batching import (
     _prepare_critic_chunks,
     _split_event_sample_spans,
     _split_graph_indices,
+    is_trainable_actor_sample,
     pack_rollout_for_ipc,
     resolve_chunk_limits,
 )
@@ -753,6 +754,7 @@ def _rollout_worker_loop(
                     clip_mode=cfg.clip_mode,
                     chunk_size=pack_chunk_size,
                     max_demands_per_chunk=pack_max_demands,
+                    skip_forced=cfg.skip_forced_actor_samples,
                 )
                 if cfg.arch in _BATCHED_ARCHES
                 else rollout
@@ -1138,29 +1140,76 @@ def update_mappo_from_rollouts(
         else 0.0
     )
 
+    skip_forced = bool(getattr(config, "skip_forced_actor_samples", True))
+    all_raw_samples: list = []
     flat_samples: list = []
-    event_sample_ranges: list[tuple[int, int]] = []
+    active_event_ranges: list[tuple[int, int]] = []
+    event_total_k: list[int] = []
     if is_packed:
-        flow_offset = 0
+        active_offset = 0
+        total_flows = 0
         for r in rollouts:
             assert isinstance(r, PackedRollout)
+            r_k_list = (
+                r.event_total_k
+                if r.event_total_k
+                else [e - s for s, e in r.event_sample_ranges]
+            )
+            event_total_k.extend(r_k_list)
             for s_s, s_e in r.event_sample_ranges:
-                event_sample_ranges.append((flow_offset + s_s, flow_offset + s_e))
-            flow_offset += r.total_flows
-        total_flows = flow_offset
+                active_event_ranges.append((active_offset + s_s, active_offset + s_e))
+            active_offset += r.active_flows if r.event_total_k else r.total_flows
+            total_flows += r.total_flows
+        active_flows = active_offset
     else:
         for samples in env_samples:
+            all_raw_samples.extend(samples)
+            event_total_k.append(len(samples))
             s_start = len(flat_samples)
-            flat_samples.extend(samples)
-            event_sample_ranges.append((s_start, len(flat_samples)))
-        total_flows = len(flat_samples)
+            if skip_forced:
+                for s in samples:
+                    if is_trainable_actor_sample(s):
+                        flat_samples.append(s)
+            else:
+                flat_samples.extend(samples)
+            active_event_ranges.append((s_start, len(flat_samples)))
+        total_flows = len(all_raw_samples)
+        active_flows = len(flat_samples)
 
     # 按架构与设备显存自适应选择分块粒度；显式传入 chunk_size 时优先尊重调用方指定值
     default_chunk_size, max_demands = _configured_chunk_limits(config, device, arch=model.arch)
     eff_chunk_size = default_chunk_size if chunk_size is None else int(chunk_size)
     num_events = len(rewards_all)
-    non_empty_ev_ids = [idx for idx, (s, e) in enumerate(event_sample_ranges) if e > s]
+    non_empty_ev_ids = [idx for idx, k in enumerate(event_total_k) if k > 0]
     non_empty_events = len(non_empty_ev_ids)
+    active_non_empty_events = sum(1 for s, e in active_event_ranges if e > s)
+
+    # 计算被跳过的唯一合法动作（零梯度）样本在 Actor 损失与按流数统计中的精确常数补偿
+    forced_clip_k_counts: dict[str, int] = defaultdict(int)
+    if config.clip_mode == "per_flow":
+        forced_per_ev = [
+            event_total_k[e] - (active_event_ranges[e][1] - active_event_ranges[e][0])
+            for e in range(num_events)
+        ]
+        forced_const_obj = (
+            torch.tensor(forced_per_ev, dtype=torch.float32, device=device) * actor_advantages
+        ).sum().detach()
+        for e, f_cnt in enumerate(forced_per_ev):
+            if f_cnt > 0:
+                forced_clip_k_counts[str(event_total_k[e])] += f_cnt
+    else:
+        forced_joint_mask = [
+            1.0
+            if (event_total_k[e] > 0 and active_event_ranges[e][1] == active_event_ranges[e][0])
+            else 0.0
+            for e in range(num_events)
+        ]
+        forced_const_obj = (
+            torch.tensor(forced_joint_mask, dtype=torch.float32, device=device) * actor_advantages
+        ).sum().detach()
+        for e, flag in enumerate(forced_joint_mask):
+            if flag > 0.0:
+                forced_clip_k_counts[str(event_total_k[e])] += 1
 
     if model.arch in _BATCHED_ARCHES:
         if is_packed:
@@ -1168,15 +1217,15 @@ def update_mappo_from_rollouts(
             actor_chunks = []
             actor_spans: list[tuple[int, int]] = []
             sample_old_lps: list[float] = []
-            flow_offset = 0
+            active_offset = 0
             for r in rollouts:
                 assert isinstance(r, PackedRollout)
                 critic_chunks.extend(_move_critic_chunks(r.critic_chunks_cpu, device))
                 actor_chunks.extend(_move_actor_chunks(r.actor_chunks_cpu, device))
                 for a_s, a_e in r.actor_spans:
-                    actor_spans.append((flow_offset + a_s, flow_offset + a_e))
+                    actor_spans.append((active_offset + a_s, active_offset + a_e))
                 sample_old_lps.extend(r.sample_old_lps)
-                flow_offset += r.total_flows
+                active_offset += r.active_flows if r.event_total_k else r.total_flows
         else:
             # 启用多 minibatch 时收紧未打包分块粒度，确保单进程/小批量场景也可切分出足够的块
             critic_chunk_size = (
@@ -1200,7 +1249,7 @@ def update_mappo_from_rollouts(
                 actor_spans = (
                     _split_event_sample_spans(
                         sample_graphs,
-                        event_sample_ranges,
+                        active_event_ranges,
                         chunk_size=actor_chunk_size,
                         max_demands_per_chunk=max_demands,
                     )
@@ -1231,11 +1280,11 @@ def update_mappo_from_rollouts(
             critic_chunk_slices.append((ev_cursor, ev_cursor + n_sub))
             ev_cursor += n_sub
 
-        # 预先建立样本到事件/顺位流数/旧对数概率的映射，供分块梯度累积复用
-        sample_event_idx = [0] * total_flows
-        sample_k_flows = [0] * total_flows
-        for ev_idx, (s_start, s_end) in enumerate(event_sample_ranges):
-            k_f = s_end - s_start
+        # 预先建立可训练样本到事件/原始轮流数 K_e/旧对数概率的映射，供分块梯度累积复用
+        sample_event_idx = [0] * active_flows
+        sample_k_flows = [0] * active_flows
+        for ev_idx, (s_start, s_end) in enumerate(active_event_ranges):
+            k_f = event_total_k[ev_idx]
             for idx in range(s_start, s_end):
                 sample_event_idx[idx] = ev_idx
                 sample_k_flows[idx] = k_f
@@ -1248,10 +1297,7 @@ def update_mappo_from_rollouts(
             if config.clip_mode == "joint":
                 unique_ev, local_ev_idx = torch.unique(ev_idx_t, sorted=True, return_inverse=True)
                 ev_adv_t = actor_advantages[unique_ev]
-                ev_k_cpu = [
-                    event_sample_ranges[e_id][1] - event_sample_ranges[e_id][0]
-                    for e_id in unique_ev.tolist()
-                ]
+                ev_k_cpu = [event_total_k[e_id] for e_id in unique_ev.tolist()]
                 actor_chunk_meta.append({
                     "ev_idx": ev_idx_t,
                     "old_lp": old_lp_t,
@@ -1355,7 +1401,7 @@ def update_mappo_from_rollouts(
             actor_norms: list[float] = []
             event_log_diff_acc = torch.zeros((num_events,), dtype=torch.float32, device=device)
 
-            if update_actor:
+            if update_actor and actor_chunks:
                 if actor_cuda_events is not None:
                     # 诊断事件覆盖整个 Actor 区间，调用方在更新结束后统一同步。
                     actor_start = torch.cuda.Event(enable_timing=True)
@@ -1363,13 +1409,13 @@ def update_mappo_from_rollouts(
                 actor_mb_groups = _partition_chunk_indices(len(actor_chunks), config.num_minibatches)
                 for mb_indices in actor_mb_groups:
                     actor_optimizer.zero_grad()
-                    # 按 minibatch 所含流数/非空事件占比缩放全局事件分母，使梯度期望与全批完全同尺度
+                    # 按 minibatch 所含可训练流数/非空可训练事件占比缩放全局事件分母，使梯度期望与全批完全同尺度
                     if config.clip_mode == "per_flow":
                         mb_flows = sum(actor_chunk_meta[idx]["n_flows"] for idx in mb_indices)
-                        mb_denom = num_events * (mb_flows / total_flows)
+                        mb_denom = num_events * (mb_flows / active_flows)
                     else:
                         mb_ev_cnt = sum(actor_chunk_meta[idx]["n_ev"] for idx in mb_indices)
-                        mb_denom = num_events * (mb_ev_cnt / non_empty_events)
+                        mb_denom = num_events * (mb_ev_cnt / active_non_empty_events)
                     mb_actor_obj: list[torch.Tensor] = []
                     mb_ent: list[torch.Tensor] = []
 
@@ -1489,11 +1535,15 @@ def update_mappo_from_rollouts(
             value_loss_val = (
                 float(torch.stack(v_sq_terms).sum()) / num_events if v_sq_terms else 0.0
             )
-            actor_loss_val = (
-                -float(torch.stack(actor_obj_terms).sum()) / num_events
-                if actor_obj_terms
-                else 0.0
-            )
+            if update_actor:
+                actor_obj_total = (
+                    torch.stack(actor_obj_terms).sum()
+                    if actor_obj_terms
+                    else targets.new_zeros(())
+                ) + forced_const_obj
+                actor_loss_val = -float(actor_obj_total) / num_events
+            else:
+                actor_loss_val = 0.0
             entropy_val = (
                 float(torch.stack(ent_terms).sum()) / num_events if ent_terms else 0.0
             )
@@ -1524,6 +1574,9 @@ def update_mappo_from_rollouts(
                     slot = clipped_by_k[str(k_val)]
                     slot[0] += inc
                     slot[1] += 1
+            if update_actor:
+                for k_str, cnt in forced_clip_k_counts.items():
+                    clipped_by_k[k_str][1] += cnt
 
             last_diag = {
                 "loss": loss_val,
@@ -1577,19 +1630,23 @@ def update_mappo_from_rollouts(
             joint_abs_log_ratio_sum = 0.0
 
             if update_actor:
-                new_lps_all, ent_all = _batched_actor_logprobs_and_entropy(
-                    model,
-                    flat_samples,
-                    chunk_size=eff_chunk_size,
-                    max_demands_per_chunk=max_demands,
-                    prepared_chunks=None,
-                )
-                actor_sum = values.new_zeros(())
-                entropy_sum = ent_all.sum() if ent_all.numel() > 0 else values.new_zeros(())
+                if flat_samples:
+                    new_lps_all, ent_all = _batched_actor_logprobs_and_entropy(
+                        model,
+                        flat_samples,
+                        chunk_size=eff_chunk_size,
+                        max_demands_per_chunk=max_demands,
+                        prepared_chunks=None,
+                    )
+                    entropy_sum = ent_all.sum() if ent_all.numel() > 0 else values.new_zeros(())
+                else:
+                    new_lps_all = values.new_zeros((0,))
+                    entropy_sum = values.new_zeros(())
+                actor_sum = values.new_zeros(()) + forced_const_obj
 
-                for (s_start, s_end), adv in zip(event_sample_ranges, actor_advantages):
-                    k_flows = s_end - s_start
-                    if k_flows <= 0:
+                for ev_idx, ((s_start, s_end), adv) in enumerate(zip(active_event_ranges, actor_advantages)):
+                    k_flows = event_total_k[ev_idx]
+                    if s_end <= s_start:
                         continue
                     event_log_diff = values.new_zeros(())
                     for idx in range(s_start, s_end):
@@ -1617,6 +1674,8 @@ def update_mappo_from_rollouts(
                         clipped_flows += is_clipped
                         clipped_by_k[str(k_flows)][0] += is_clipped
                         clipped_by_k[str(k_flows)][1] += 1
+                for k_str, cnt in forced_clip_k_counts.items():
+                    clipped_by_k[k_str][1] += cnt
 
                 actor_loss = -actor_sum / len(rewards_all)
                 entropy = entropy_sum / len(rewards_all)
@@ -1630,13 +1689,18 @@ def update_mappo_from_rollouts(
                 actor_optimizer.zero_grad()
                 critic_optimizer.zero_grad()
                 loss.backward()
-                actor_norm = torch.nn.utils.clip_grad_norm_(
-                    actor_params, config.max_grad_norm, error_if_nonfinite=True
+                actor_norm = (
+                    torch.nn.utils.clip_grad_norm_(
+                        actor_params, config.max_grad_norm, error_if_nonfinite=True
+                    )
+                    if flat_samples
+                    else 0.0
                 )
                 critic_norm = torch.nn.utils.clip_grad_norm_(
                     critic_params, config.max_grad_norm, error_if_nonfinite=True
                 )
-                actor_optimizer.step()
+                if flat_samples:
+                    actor_optimizer.step()
                 critic_optimizer.step()
             else:
                 actor_loss = values.new_zeros(())
@@ -1712,14 +1776,14 @@ def update_mappo_from_rollouts(
         only_kc_cnt = sum(r.only_keep_or_cancel_count for r in rollouts)
         seq_sum = sum(r.distinct_node_sequences for r in rollouts)
     else:
-        total_cand = sum(s.total_candidates for s in flat_samples)
-        masked_cand = sum(s.masked_candidates for s in flat_samples)
-        only_keep_cnt = sum(1 for s in flat_samples if s.only_keep)
-        only_kc_cnt = sum(1 for s in flat_samples if s.only_keep_or_cancel)
-        seq_sum = sum(s.distinct_node_sequences for s in flat_samples)
+        total_cand = sum(s.total_candidates for s in all_raw_samples)
+        masked_cand = sum(s.masked_candidates for s in all_raw_samples)
+        only_keep_cnt = sum(1 for s in all_raw_samples if s.only_keep)
+        only_kc_cnt = sum(1 for s in all_raw_samples if s.only_keep_or_cancel)
+        seq_sum = sum(s.distinct_node_sequences for s in all_raw_samples)
     cand_ms = [ms for r in rollouts for ms in r.candidate_gen_ms]
     dec_ms = [ms for r in rollouts for ms in r.round_decode_ms]
-    num_events = len(event_sample_ranges)
+    num_events = len(event_total_k)
     last_diag.update(
         mean_k_flows=(total_flows / num_events) if num_events > 0 else 0.0,
         mean_candidates_per_flow=(total_cand / total_flows) if total_flows else 0.0,

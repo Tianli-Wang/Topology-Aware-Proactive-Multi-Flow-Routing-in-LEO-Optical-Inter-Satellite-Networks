@@ -101,6 +101,8 @@ class TrainConfig:
     btrdr_proactive_trigger_s: float = 5.0
     # 安全跳过阈值 τ_safe（秒）：在服无 target 且剩余寿命 > τ_safe 或能传完尾包时直接走 KEEP 快路径
     safe_keep_min_life_s: float | None = None
+    # 训练期跳过仅有唯一合法动作（num_valid == 1）的流：其 Actor 梯度严格为 0，省去构图/推理/IPC/反传开销
+    skip_forced_actor_samples: bool = True
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -187,6 +189,8 @@ class TrainConfig:
             raise ValueError("critic_steady_state_init 必须是布尔值")
         if not isinstance(self.use_amp_bf16, bool):
             raise ValueError("use_amp_bf16 必须是布尔值")
+        if not isinstance(self.skip_forced_actor_samples, bool):
+            raise ValueError("skip_forced_actor_samples 必须是布尔值")
 
 
 def split_actor_critic_params(
@@ -360,10 +364,12 @@ def sample_round(
             )
         mask = torch.tensor(valid_flags, dtype=torch.bool)
         num_valid = sum(valid_flags)
-        forced = deterministic and num_valid == 1
+        # 当唯一合法动作且处于确定性评估或无需保存强迫样本子图时，直接走无推理快路径
+        forced = num_valid == 1 and (deterministic or not save_forced_graph)
         graph = initial_graph
         use_direct_local = (
-            not forced
+            deterministic
+            and not forced
             and not save_forced_graph
             and getattr(model, "arch", None) == "r3_hetero"
             and round_cache.base is not None
@@ -371,9 +377,8 @@ def sample_round(
             and round_cache.base.flow_features.shape[0] > 4
         )
         if forced:
-            if actions and not save_forced_graph:
-                # 确定性评测只读取诊断量。唯一合法动作的概率恒为 1，
-                # 因此可直接提交该动作，省去这一步的整图组装与编码。
+            if not save_forced_graph:
+                # 唯一合法动作的概率恒为 1、梯度恒为 0，无需组装或保留子步图供 Actor 反传。
                 graph = None
             elif actions:
                 graph = round_cache.build_substep_graph(
@@ -478,10 +483,10 @@ def sample_round(
         round_cache.advance(snapshot, next_snapshot, fid)
         snapshot = next_snapshot
         # 已行动流只保留本轮确定的占用引用，撤去其未选候选需求，防止干扰后续流。
-        snapshot = replace(
-            snapshot,
-            candidates={key: paths for key, paths in snapshot.candidates.items() if key != fid},
-        )
+        if fid in snapshot.candidates:
+            new_cands = dict(snapshot.candidates)
+            del new_cands[fid]
+            snapshot = replace(snapshot, candidates=new_cands)
     return order, actions, samples
 
 
@@ -547,6 +552,7 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
                 compact_edges=use_compact,
                 readiness_cache=step_readiness_cache,
                 round_cache=round_cache,
+                save_forced_graph=not cfg.skip_forced_actor_samples,
                 btrdr_residual_prior=cfg.btrdr_residual_prior,
                 btrdr_proactive_trigger_s=cfg.btrdr_proactive_trigger_s,
                 safe_keep_min_life_s=cfg.safe_keep_min_life_s,
@@ -671,6 +677,13 @@ def _update(
             non_empty_events += 1
             event_log_diff = values.new_zeros(())
             for sample in samples:
+                if sample.graph is None or int(sample.mask.sum()) <= 1:
+                    # 唯一合法动作对 Actor 梯度严格为 0：跳过前向推理，仅保留常数目标与按流数统计。
+                    if config.clip_mode == "per_flow":
+                        actor_sum = actor_sum + adv.detach()
+                        clipped_by_k[str(k_flows)][1] += 1
+                    total_flows += 1
+                    continue
                 dist = model.masked_distribution(sample.graph, sample.flow_index, sample.mask)
                 action = torch.tensor(sample.action_index, device=device)
                 new_lp = dist.log_prob(action)

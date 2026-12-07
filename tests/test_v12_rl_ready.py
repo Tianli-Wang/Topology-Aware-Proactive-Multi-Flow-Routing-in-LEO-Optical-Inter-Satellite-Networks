@@ -1192,6 +1192,7 @@ def test_actor_score_anti_saturation_batched_equiv_and_saturation_logging(tmp_pa
         order_mode="random",
         arch="r3_hetero",
         btrdr_candidates=True,
+        skip_forced_actor_samples=False,
     )
     rollout = collect_rollout(env, model, 6, t_cfg, random.Random(5))
     flat_samples = [s for step_samples in rollout.flow_samples for s in step_samples]

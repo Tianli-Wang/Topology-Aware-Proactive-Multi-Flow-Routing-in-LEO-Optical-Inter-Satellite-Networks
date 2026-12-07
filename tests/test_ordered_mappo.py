@@ -1146,7 +1146,13 @@ def test_physical_time_monitoring_and_residual_prior_on_policy(tmp_path):
     ro = collect_rollout(env, model, 4, cfg, random.Random(17))
     flat = [s for step_samples in ro.flow_samples for s in step_samples]
     assert any(s.btrdr_ref_slot >= 0 for s in flat)
-    chunks = _prepare_actor_chunks(flat, torch.device("cpu"))
+    for s in flat:
+        if s.graph is None:
+            assert int(s.mask.sum()) == 1
+            assert s.old_log_prob == 0.0
+    trainable = [s for s in flat if s.graph is not None]
+    assert trainable
+    chunks = _prepare_actor_chunks(trainable, torch.device("cpu"))
     lps_list = []
     with torch.no_grad():
         for chunk in chunks:
@@ -1156,7 +1162,7 @@ def test_physical_time_monitoring_and_residual_prior_on_policy(tmp_path):
             log_probs = logits - logits.logsumexp(dim=-1, keepdim=True)
             lps_list.append(log_probs.gather(1, acts_t.unsqueeze(1)).squeeze(1))
     batched_lps = torch.cat(lps_list, dim=0)
-    for sample, batched_lp in zip(flat, batched_lps.tolist()):
+    for sample, batched_lp in zip(trainable, batched_lps.tolist()):
         assert sample.old_log_prob == pytest.approx(batched_lp, abs=1e-5)
 
 
@@ -1220,3 +1226,225 @@ def test_safe_keep_min_life_gate_and_residual_matches_btrdr():
     b_pol = BTRDRRandPolicy(order_seed=17, proactive_trigger_s=5.0)
     _, b_acts = b_pol.select_ordered(env, snap)
     assert actions[1] == b_acts[1]
+
+
+@pytest.mark.parametrize("clip_mode", ["per_flow", "joint"])
+def test_skip_forced_actor_samples_exact_equivalence(clip_mode):
+    """验证跳过 num_valid==1 强迫样本后（含打包/未打包与全批更新），参数与全部诊断指标严格等价。"""
+    from copy import deepcopy
+    from leo_routing.learning.batching import pack_rollout_for_ipc
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import update_mappo_from_rollouts
+    from leo_routing.learning.trainer import collect_rollout, split_actor_critic_params
+
+    e0 = Edge(0, 0, 1, 0)
+    e1 = Edge(0, 1, 1, 1)
+    e2 = Edge(0, 2, 1, 2)
+    e3 = Edge(0, 3, 1, 3)
+
+    def _build_mixed_env(seed_shift: int):
+        env = RoutingEnv(
+            EnvConfig(
+                delta_t=1.0,
+                pat_duration=0.0,
+                lookahead=40.0,
+                max_paths=2,
+                max_hops=2,
+                event_driven=True,
+                channel_slots=2,
+                weights=CostWeights(switch=0.0, pat_start=0.0, invalid=0.0, rejection=0.0),
+                allow_rejection=False,
+                generate_candidates=False,
+            ),
+            TestGeometry(
+                (e0, e1, e2, e3),
+                closes={e0: 35.0, e1: 4.0 + seed_shift, e2: 35.0, e3: 35.0},
+            ),
+            ScriptedTraffic([task(0), task(1)]),
+        )
+        # 步 0 让流 0 走长寿命边（触发 τ_safe=15.0 强制 KEEP），流 1 走短寿命边（存在多选重路由）
+        env.step({0: Action.route((e0,)), 1: Action.route((e1,))}, order=(0, 1))
+        return env
+
+    torch.manual_seed(29)
+    m_ref = build_actor_critic(arch="r3_hetero", hidden_dim=16)
+    m_skip_packed = deepcopy(m_ref)
+    m_skip_unpacked = deepcopy(m_ref)
+
+    cfg_ref = TrainConfig(
+        rollout_steps=3,
+        updates=1,
+        epochs=2,
+        num_minibatches=1,
+        hidden_dim=16,
+        order_mode="arrival",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        clip_mode=clip_mode,
+        device="cpu",
+        safe_keep_min_life_s=15.0,
+        btrdr_residual_prior=2.0,
+        skip_forced_actor_samples=False,
+    )
+    cfg_skip = TrainConfig(
+        rollout_steps=3,
+        updates=1,
+        epochs=2,
+        num_minibatches=1,
+        hidden_dim=16,
+        order_mode="arrival",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        clip_mode=clip_mode,
+        device="cpu",
+        safe_keep_min_life_s=15.0,
+        btrdr_residual_prior=2.0,
+        skip_forced_actor_samples=True,
+    )
+
+    # 在相同轨迹上先采样完整参考 Rollout（含被迫样本子图与多选样本子图）
+    r0_full = collect_rollout(_build_mixed_env(0), m_ref, 3, cfg_ref, random.Random(3))
+    r1_full = collect_rollout(_build_mixed_env(1), m_ref, 3, cfg_ref, random.Random(5))
+
+    # 验证训练期启用 skip_forced_actor_samples 时确实置空了强迫样本的子图（节省构图与传输）
+    r0_lean = collect_rollout(_build_mixed_env(0), m_ref, 3, cfg_skip, random.Random(3))
+    lean_samples = [s for step in r0_lean.flow_samples for s in step]
+    assert any(s.graph is None and int(s.mask.sum()) == 1 for s in lean_samples)
+    assert any(s.graph is not None and int(s.mask.sum()) > 1 for s in lean_samples)
+
+    packed_ref = [
+        pack_rollout_for_ipc(r, arch=cfg_ref.arch, clip_mode=cfg_ref.clip_mode, chunk_size=2, skip_forced=False)
+        for r in (r0_full, r1_full)
+    ]
+    packed_skip = [
+        pack_rollout_for_ipc(r, arch=cfg_skip.arch, clip_mode=cfg_skip.clip_mode, chunk_size=2, skip_forced=True)
+        for r in (r0_full, r1_full)
+    ]
+    assert all(p.active_flows < p.total_flows for p in packed_skip)
+
+    def _run_update(model, rollouts, cfg):
+        ap, cp = split_actor_critic_params(model)
+        ao = torch.optim.Adam(ap, lr=cfg.learning_rate)
+        co = torch.optim.Adam(cp, lr=cfg.learning_rate)
+        return update_mappo_from_rollouts(model, ao, co, ap, cp, rollouts, cfg, chunk_size=2)
+
+    diag_ref = _run_update(m_ref, packed_ref, cfg_ref)
+    diag_skip_packed = _run_update(m_skip_packed, packed_skip, cfg_skip)
+    diag_skip_unpacked = _run_update(m_skip_unpacked, [r0_full, r1_full], cfg_skip)
+
+    for target_model in (m_skip_packed, m_skip_unpacked):
+        for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), target_model.named_parameters()):
+            assert n1 == n2
+            torch.testing.assert_close(p1, p2, atol=1e-5, rtol=1e-5)
+
+    for diag_opt in (diag_skip_packed, diag_skip_unpacked):
+        for key in (
+            "loss",
+            "actor_loss",
+            "value_loss",
+            "entropy",
+            "actor_gradient_norm",
+            "critic_gradient_norm",
+            "clip_fraction",
+            "approx_kl",
+            "joint_log_ratio_abs_mean",
+            "mean_k_flows",
+            "only_keep_ratio",
+            "only_keep_or_cancel_ratio",
+        ):
+            assert diag_opt[key] == pytest.approx(diag_ref[key], abs=1e-5, rel=1e-5)
+        assert diag_opt["clip_fraction_by_k"] == pytest.approx(diag_ref["clip_fraction_by_k"], abs=1e-5)
+
+
+@pytest.mark.parametrize("clip_mode", ["per_flow", "joint"])
+def test_skip_forced_actor_samples_skips_model_inference_and_handles_all_forced_batch(clip_mode):
+    """验证训练期唯一合法动作不触发模型推理，且全批 100% 为强迫样本时 Critic 更新与诊断安全无报错。"""
+    from copy import deepcopy
+    from leo_routing.learning.batching import pack_rollout_for_ipc
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import update_mappo_from_rollouts
+    from leo_routing.learning.trainer import collect_rollout, split_actor_critic_params
+
+    # 1) 验证 sample_round(..., deterministic=False, save_forced_graph=False) 对强迫流不调用 masked_distribution
+    edge = Edge(0, 0, 1, 0)
+    env_single = make_round_env({edge: 2}, flows=[task(0), task(1)], heartbeat=1, slots=1)
+    snap = env_single.observe()
+    snap.candidates = {0: [(edge,)], 1: [(edge,)]}
+
+    class GuardedPolicy:
+        def masked_distribution(self, graph, index, mask):
+            assert graph.flow_ids[index] == 0
+            return torch.distributions.Categorical(logits=torch.tensor([-100.0, 100.0]))
+
+    order, actions, samples = sample_round(
+        env_single,
+        GuardedPolicy(),
+        snap,
+        random.Random(17),
+        "arrival",
+        deterministic=False,
+        save_forced_graph=False,
+    )
+    assert order == (0, 1)
+    assert actions[1] == Action.keep()
+    assert samples[1].graph is None
+    assert samples[1].old_log_prob == 0.0
+
+    # 2) 验证全批 100% 为强迫样本（active_flows == 0）时 Critic 正常更新、Actor 梯度为 0 且无空分块异常
+    e_long0 = Edge(0, 0, 1, 0)
+    e_long1 = Edge(0, 1, 1, 1)
+    env_all_forced = RoutingEnv(
+        EnvConfig(
+            delta_t=1.0,
+            pat_duration=0.0,
+            lookahead=40.0,
+            max_paths=2,
+            max_hops=2,
+            event_driven=True,
+            channel_slots=2,
+            weights=CostWeights(switch=0.0, pat_start=0.0, invalid=0.0, rejection=0.0),
+            allow_rejection=False,
+            generate_candidates=False,
+        ),
+        TestGeometry((e_long0, e_long1), closes={e_long0: 50.0, e_long1: 50.0}),
+        ScriptedTraffic([task(0), task(1)]),
+    )
+    env_all_forced.step({0: Action.route((e_long0,)), 1: Action.route((e_long1,))}, order=(0, 1))
+
+    torch.manual_seed(7)
+    model = build_actor_critic(arch="r3_hetero", hidden_dim=16)
+    init_actor = [p.detach().clone() for p in split_actor_critic_params(model)[0]]
+    init_critic = [p.detach().clone() for p in split_actor_critic_params(model)[1]]
+    cfg = TrainConfig(
+        rollout_steps=2,
+        updates=1,
+        epochs=2,
+        num_minibatches=4,
+        hidden_dim=16,
+        order_mode="arrival",
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        clip_mode=clip_mode,
+        device="cpu",
+        safe_keep_min_life_s=15.0,
+        skip_forced_actor_samples=True,
+    )
+    ro = collect_rollout(env_all_forced, model, 2, cfg, random.Random(11))
+    packed = pack_rollout_for_ipc(ro, arch=cfg.arch, clip_mode=cfg.clip_mode, chunk_size=2, skip_forced=True)
+    assert packed.total_flows > 0
+    assert packed.active_flows == 0
+    assert packed.actor_chunks_cpu == []
+
+    ap, cp = split_actor_critic_params(model)
+    ao = torch.optim.Adam(ap, lr=cfg.learning_rate)
+    co = torch.optim.Adam(cp, lr=cfg.learning_rate)
+    diag = update_mappo_from_rollouts(model, ao, co, ap, cp, [packed], cfg, chunk_size=2)
+    assert math.isfinite(diag["loss"])
+    assert math.isfinite(diag["value_loss"])
+    assert diag["actor_gradient_norm"] == 0.0
+    assert diag["entropy"] == 0.0
+    assert diag["only_keep_ratio"] == pytest.approx(1.0)
+    # Actor 参数保持零更新，Critic 参数正常更新
+    for p0, p1 in zip(init_actor, ap):
+        torch.testing.assert_close(p0, p1)
+    assert any(not torch.allclose(p0, p1) for p0, p1 in zip(init_critic, cp))
