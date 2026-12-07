@@ -16,6 +16,7 @@ NUMA_NODE="${NUMA_NODE:-1}"
 # 默认采用 preferred 内存策略，避免某节点 page cache 未回收时严格 membind 误触 OOM
 NUMA_MEM_POLICY="${NUMA_MEM_POLICY:-preferred}"
 WORKERS="${WORKERS:-32}"
+EVAL_WORKERS="${EVAL_WORKERS:-30}"
 SEEDS="${SEEDS:-7 17 42 73 101}"
 RUN_COMPUTE_DELAY="${RUN_COMPUTE_DELAY:-1}"
 RUN_PROTO_ORDER="${RUN_PROTO_ORDER:-1}"
@@ -73,7 +74,7 @@ for SEED in ${SEEDS}; do
   ${RUN_PREFIX} python -m leo_routing.experiment.phase3 eval \
     --config "${CONFIG}" \
     --output "${OUT_ROOT}/eval/train_seed_${SEED}" \
-    --workers "${WORKERS}" \
+    --workers "${EVAL_WORKERS}" \
     --until 600.0 \
     --require-cpp \
     --seeds 201 202 203 204 205 \
@@ -89,7 +90,7 @@ for SEED in ${SEEDS}; do
     ${RUN_PREFIX} python -m leo_routing.experiment.phase3 eval \
       --config "${CONFIG}" \
       --output "${OUT_ROOT}/eval_compute_delay/train_seed_${SEED}" \
-      --workers "${WORKERS}" \
+      --workers "${EVAL_WORKERS}" \
       --until 600.0 \
       --require-cpp \
       --seeds 201 202 203 204 205 \
@@ -119,7 +120,7 @@ for SEED in ${SEEDS}; do
     ${RUN_PREFIX} python -m leo_routing.experiment.phase3 eval \
       --config "${CONFIG}" \
       --output "${OUT_ROOT}/eval_proto/train_seed_${SEED}" \
-      --workers "${WORKERS}" \
+      --workers "${EVAL_WORKERS}" \
       --until 600.0 \
       --require-cpp \
       --seeds 201 202 203 204 205 \

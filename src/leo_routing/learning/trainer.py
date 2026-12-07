@@ -93,6 +93,8 @@ class TrainConfig:
     bc_kl_coef: float = 0.0
     # 首个 rollout 后按经验成本率将 Critic 末层偏置对齐至稳态连续折扣价值 V0 = r_rate / beta，消除零初值乐观偏差与 Δt 套利
     critic_steady_state_init: bool = False
+    # 在支持 BF16 的 CUDA 设备上启用混合精度前向（Tensor Core 加速），数值归约与损失仍保持 FP32
+    use_amp_bf16: bool = True
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -173,6 +175,8 @@ class TrainConfig:
             raise ValueError("bc_kl_coef 必须是有限非负数")
         if not isinstance(self.critic_steady_state_init, bool):
             raise ValueError("critic_steady_state_init 必须是布尔值")
+        if not isinstance(self.use_amp_bf16, bool):
+            raise ValueError("use_amp_bf16 必须是布尔值")
 
 
 def split_actor_critic_params(

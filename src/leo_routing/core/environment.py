@@ -59,6 +59,7 @@ class RoutingEnv:
         self._cached_frame_edges_ref: object | None = None
         self._cached_frame_edges_set: set[Edge] = set()
         self._cached_frame_edges_sorted: tuple[Edge, ...] = ()
+        self._cached_frame_off_links: dict[Edge, LinkState] = {}
         self.reset()
 
     def reset(self, seed: int | None = None) -> Snapshot:
@@ -69,6 +70,7 @@ class RoutingEnv:
         self._cached_frame_edges_ref = None
         self._cached_frame_edges_set = set()
         self._cached_frame_edges_sorted = ()
+        self._cached_frame_off_links = {}
         # 只在真实占用边上推进物理状态；数万条候选 OFF 边不需要逐事件扫描。
         self._occupied: set[Edge] = set()
         self.flows: dict[int, Flow] = {}
@@ -173,13 +175,16 @@ class RoutingEnv:
             pat_descriptors = frame_data["pat_descriptors"]
             btrdr_frame = frame_data.get("btrdr_frame")
             if frame_edges is not self._cached_frame_edges_ref:
-                # 仅在几何帧切换时重建帧边集合与排序结果，并对新帧边按需注册
+                # 仅在几何帧切换时重建帧边集合、排序结果与 OFF 基准 LinkState 映射，并对新帧边按需注册
                 frame_set = set(frame_edges)
+                off_links: dict[Edge, LinkState] = {}
                 for e in frame_edges:
                     self._ensure_link(e)
+                    off_links[e] = LinkState(e, LinkStatus.OFF, 0.0)
                 self._cached_frame_edges_ref = frame_edges
                 self._cached_frame_edges_set = frame_set
                 self._cached_frame_edges_sorted = tuple(sorted(frame_set))
+                self._cached_frame_off_links = off_links
 
             frame_set = self._cached_frame_edges_set
             extra_occupied = [e for e in self._occupied if e not in frame_set]
@@ -222,9 +227,9 @@ class RoutingEnv:
                 elif e not in nominal:
                     nominal[e] = nom_pat
 
-            # 仅为可见/占用边构造独立 LinkState 副本（无需 deepcopy 上万 OFF 边）
-            links = {}
-            for e in ordered_edges:
+            # 浅拷贝帧级 OFF 基准字典，再仅覆盖当前活跃占用边（约数十条），避免每步实例化上万 LinkState
+            links = self._cached_frame_off_links.copy()
+            for e in self._occupied:
                 orig = self.links[e]
                 links[e] = LinkState(e, orig.status, orig.remaining_pat)
         else:
@@ -635,6 +640,8 @@ class RoutingEnv:
         switch_protocol: str,
         channel_slots: int | None,
         action: Action,
+        *,
+        need_slots: bool = True,
     ) -> tuple[bool, bool, Path | None, Path | None, Counter[Edge] | None]:
         """纯物理合法性核验：返回 (是否合法, 是否状态不变, 新service_path, 新target_path, 新槽位计数)。"""
         if action.kind == ActionKind.KEEP:
@@ -651,12 +658,38 @@ class RoutingEnv:
         else:
             return False, False, None, None, None
 
-        # 按当前流引用的差集更新槽位。新旧路径重合时依旧只占一槽。
+        # 按当前流引用的差集校验或更新槽位；新旧路径重合时依旧只占一槽。
         old_edges = set((flow.service_path or ()) + (flow.target_path or ()))
         new_edges = set((service or ()) + (target or ()))
+        removed = old_edges - new_edges
+        added = new_edges - old_edges
+
+        if not need_slots:
+            if added:
+                if channel_slots is not None:
+                    for edge in added:
+                        if occupied_slots.get(edge, 0) >= channel_slots:
+                            return False, False, None, None, None
+                # 仅检查新增边内部与保留占边之间的终端互斥，免去克隆整网 Counter 与 +slots
+                added_terms: set[tuple[int, int]] = set()
+                for edge in added:
+                    t0 = (edge.i, edge.k)
+                    t1 = (edge.j, edge.m)
+                    if t0 in added_terms or t1 in added_terms:
+                        return False, False, None, None, None
+                    added_terms.add(t0)
+                    added_terms.add(t1)
+                for edge2, cnt in occupied_slots.items():
+                    if edge2 in added:
+                        continue
+                    if cnt > (1 if edge2 in removed else 0):
+                        if (edge2.i, edge2.k) in added_terms or (edge2.j, edge2.m) in added_terms:
+                            return False, False, None, None, None
+            return True, False, service, target, None
+
         slots = Counter(occupied_slots)
-        slots.subtract(old_edges - new_edges)
-        slots.update(new_edges - old_edges)
+        slots.subtract(removed)
+        slots.update(added)
         slots = +slots
         if not self._fits(slots) or (
             channel_slots is not None and any(count > channel_slots for count in slots.values())
@@ -665,13 +698,14 @@ class RoutingEnv:
         return True, False, service, target, slots
 
     def can_preview_action(self, snapshot: Snapshot, fid: int, action: Action) -> bool:
-        """轻量物理可行性核验：仅校验几何、终端互斥与槽位上限，不拷贝万级链路快照。"""
+        """轻量物理可行性核验：增量校验几何、终端互斥与槽位上限，不拷贝链路与槽位表。"""
         valid, _, _, _, _ = self._validate_preview_action(
             snapshot.flows[fid],
             snapshot.occupied_slots,
             snapshot.switch_protocol,
             snapshot.channel_slots,
             action,
+            need_slots=False,
         )
         return valid
 

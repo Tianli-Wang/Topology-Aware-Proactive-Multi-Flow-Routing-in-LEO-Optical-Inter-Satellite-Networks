@@ -52,6 +52,14 @@ def main():
         if not methods:
             parser.error("eval 需要 --checkpoint 或 --include-btrdr-rand")
 
+    total_eval_runs = (
+        len(methods) * len(args.seeds) * len(args.order_seeds) if args.kind == "eval" else None
+    )
+    eval_workers = (
+        args.workers
+        if args.workers is not None
+        else min(30, total_eval_runs or 1, os.cpu_count() or 1)
+    )
     folder = args.project.resolve() / "outputs" / "studio_jobs" / args.job
     folder.mkdir(parents=True)
     state = {
@@ -59,10 +67,10 @@ def main():
         "kind": args.kind,
         "pid": os.getpid(),
         "started": psutil.Process().create_time(),
-        "workers": args.workers,
+        "workers": eval_workers if args.kind == "eval" else args.workers,
         "status": "RUNNING",
         "completed": 0,
-        "total": len(methods) * len(args.seeds) * len(args.order_seeds) if args.kind == "eval" else None,
+        "total": total_eval_runs,
     }
 
     def publish(**values):
@@ -86,7 +94,7 @@ def main():
                 order_seeds=args.order_seeds,
                 until_s=args.until,
                 max_steps=args.max_steps,
-                num_workers=args.workers or 1,
+                num_workers=eval_workers,
                 compute_delay_mode=args.mode,
                 show_progress=True,
                 on_run_complete=lambda count, total: publish(completed=count, total=total),

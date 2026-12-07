@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 import math
 import random
@@ -40,6 +40,18 @@ class ConditionalRemCDF:
     point_rem: float
     max_rem: float
     breakpoints: tuple[float, ...]
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # 预计算哈希值，避免在路径特征缓存查询时重复递归哈希整棵分段元组树
+        object.__setattr__(
+            self,
+            "_cached_hash",
+            hash((self.segments, self.point_prob, self.point_rem, self.max_rem, self.breakpoints)),
+        )
+
+    def __hash__(self) -> int:
+        return self._cached_hash
 
     @classmethod
     def deterministic(cls, rem_s: float) -> ConditionalRemCDF:
@@ -135,19 +147,35 @@ def joint_max_mean_and_quantile(
                 raw_bps.add(bp)
     breakpoints = sorted(raw_bps)
 
+    # 确定性跳在 t < t_det_max 时恒有 F_e(t)=0，因此联合 CDF 在 [0, t_det_max) 恒为 0，
+    # 对应尾积分贡献恒等于 t_det_max，可直接跳过该区间的全部求积与二分求值。
+    t_det_max = max((c.point_rem for c in cdfs if not c.segments), default=0.0)
+
     def cdf_evaluator(cdf: ConditionalRemCDF) -> Callable[[float], float]:
-        # 每条路径只查一次分布对应的缓存，求积和二分循环复用实际求值函数。
-        if cdf_evaluators is None or not cdf.segments:
+        # 每条路径只查一次分布对应的缓存，用轻量 dict 替代 functools.cache 减少调用栈开销。
+        if cdf_evaluators is None:
             return cdf.cdf
         evaluate = cdf_evaluators.get(cdf)
         if evaluate is None:
-            evaluate = cache(cdf.cdf)
+            memo: dict[float, float] = {}
+            raw_cdf = cdf.cdf
+
+            def _memo_cdf(t: float) -> float:
+                val = memo.get(t)
+                if val is None:
+                    val = raw_cdf(t)
+                    memo[t] = val
+                return val
+
+            evaluate = _memo_cdf
             cdf_evaluators[cdf] = evaluate
         return evaluate
 
-    evaluators = tuple(cdf_evaluator(cdf) for cdf in cdfs)
+    evaluators = tuple(cdf_evaluator(cdf) for cdf in cdfs if cdf.segments)
 
     def joint_cdf(t: float) -> float:
+        if t < t_det_max:
+            return 0.0
         prod = 1.0
         for evaluate in evaluators:
             prod *= evaluate(t)
@@ -165,12 +193,14 @@ def joint_max_mean_and_quantile(
     # 1. 尾积分 E[T_P^ready] = \int_0^{t_max} (1 - F_P(t)) dt。
     # 5 点高斯–勒让德对 <=9 跳精确；跳数超过 9 时将子区间二等分一次维持极高精度。
     bisect_subinterval = len(cdfs) > 9
-    expected_ready = 0.0
+    expected_ready = min(t_det_max, t_max)
     for idx in range(len(breakpoints) - 1):
         a = breakpoints[idx]
         b = breakpoints[idx + 1]
-        if b - a <= 1e-15:
+        if b <= t_det_max or b - a <= 1e-15:
             continue
+        if a < t_det_max:
+            a = t_det_max
         if bisect_subinterval:
             m = 0.5 * (a + b)
             expected_ready += _gauss_legendre_tail(a, m) + _gauss_legendre_tail(m, b)
@@ -187,6 +217,8 @@ def joint_max_mean_and_quantile(
     for idx in range(len(breakpoints) - 1):
         a = breakpoints[idx]
         b = breakpoints[idx + 1]
+        if b < t_det_max:
+            continue
         if joint_cdf(b) >= quantile:
             if joint_cdf(a) >= quantile:
                 q_ready = a

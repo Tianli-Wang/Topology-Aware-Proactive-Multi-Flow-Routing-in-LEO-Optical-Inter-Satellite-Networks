@@ -1044,3 +1044,31 @@ def test_switch_shaping_exempt_proactive_and_smooth_unfreeze(tmp_path):
     ckpt = torch.load(out_dir / "checkpoint.pt", map_location="cpu", weights_only=False)
     assert ckpt["environment_config"]["weights"]["switch"] == 0.0
     assert ckpt["environment_config"]["switch_shaping_exempt_proactive_s"] is None
+
+
+def test_can_preview_action_matches_preview_on_shared_edge_and_constellation():
+    """验证多流合法共享同一物理边槽位及小星座多步推进下，can_preview_action 与 preview_action 严格等价。"""
+    from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
+    from leo_routing.core.candidates import btrdr_candidate_snapshot
+    from leo_routing.learning.parallel import build_env_from_raw
+
+    edge = Edge(0, 0, 1, 0)
+    env = make_round_env({edge: 4}, flows=[task(0), task(1)], heartbeat=1, slots=4)
+    snap = env.observe()
+    snap_after = env.preview_action(snap, 0, Action.route((edge,)))
+    assert snap_after is not None
+    # 第 2 条流复用同边剩余槽位时，can_preview_action 必须与 preview_action 同为 True
+    assert env.can_preview_action(snap_after, 1, Action.route((edge,))) is True
+    assert env.preview_action(snap_after, 1, Action.route((edge,))) is not None
+
+    sc_env = build_env_from_raw(7, {"scenario": {"kind": "small_constellation"}, "environment": {"event_driven": True}})
+    pol = BTRDRRandPolicy(order_seed=17)
+    s = sc_env.observe()
+    for _ in range(15):
+        s_cand = btrdr_candidate_snapshot(s, max_paths=sc_env.config.max_paths, use_lookahead=True, max_hops=sc_env.config.max_hops)
+        for fid, cands in s_cand.candidates.items():
+            for p in cands:
+                act = Action.route(p)
+                assert sc_env.can_preview_action(s_cand, fid, act) == (sc_env.preview_action(s_cand, fid, act) is not None)
+        order, acts = pol.select_ordered(sc_env, s)
+        s = sc_env.step(acts, order=order).snapshot

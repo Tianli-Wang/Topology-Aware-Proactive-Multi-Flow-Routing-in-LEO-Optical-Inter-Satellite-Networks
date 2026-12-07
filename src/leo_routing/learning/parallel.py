@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import contextlib
 from copy import deepcopy
 import csv
 from dataclasses import asdict, is_dataclass, replace
@@ -174,6 +175,13 @@ def calibrate_critic_steady_state_bias(
         "cur_v0": float(cur_v0),
         "shift": float(shift),
     }
+
+
+def _amp_bf16_context(device: torch.device, enabled: bool):
+    """在支持 BF16 的 CUDA 设备上启用混合精度前向，数值归约保持 FP32。"""
+    if enabled and device.type == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
 
 
 def _raise_nofile_limit(min_soft: int = 262144) -> None:
@@ -611,7 +619,13 @@ def _bc_warmup_actor_from_btrdr(
                 mb_loss_val = 0.0
                 for idx in mb_indices:
                     w_t = chunk_meta[idx][0]
-                    lps, _ = _forward_actor_chunk(model, actor_chunks[idx])
+                    with _amp_bf16_context(device, config.use_amp_bf16):
+                        masked_logits, acts_t, _ = _forward_actor_chunk_masked_logits(
+                            model, actor_chunks[idx]
+                        )
+                    masked_logits = masked_logits.float()
+                    log_probs_all = masked_logits - masked_logits.logsumexp(dim=-1, keepdim=True)
+                    lps = log_probs_all.gather(1, acts_t.unsqueeze(1)).squeeze(1)
                     chunk_loss = -(w_t * lps).sum() / max(mb_w_sum, 1e-8)
                     chunk_loss.backward()
                     mb_loss_val += float(chunk_loss.detach())
@@ -1299,8 +1313,9 @@ def update_mappo_from_rollouts(
                         for idx in mb_indices
                     )
                 for chunk, target_slice in critic_items:
-                    v_chunk = _forward_critic_chunk(model, chunk)
-                    v_sq = (v_chunk - target_slice).square().sum()
+                    with _amp_bf16_context(device, config.use_amp_bf16):
+                        v_chunk = _forward_critic_chunk(model, chunk)
+                    v_sq = (v_chunk.float() - target_slice).square().sum()
                     (config.value_coefficient * v_sq / mb_events).backward()
                     mb_v_sq.append(v_sq.detach())
                     v_sq_terms.append(v_sq.detach())
@@ -1367,33 +1382,35 @@ def update_mappo_from_rollouts(
 
                     for chunk_data, meta in actor_items:
                         epoch_clip_k_labels.extend(meta["clip_k_labels"])
-                        if bc_ref_model is not None and bc_kl_coef > 0.0:
+                        with _amp_bf16_context(device, config.use_amp_bf16):
                             masked_logits, acts_t, masks_pad = _forward_actor_chunk_masked_logits(
                                 model, chunk_data
                             )
-                            log_probs_all = masked_logits - masked_logits.logsumexp(
-                                dim=-1, keepdim=True
-                            )
-                            new_lps = log_probs_all.gather(1, acts_t.unsqueeze(1)).squeeze(1)
-                            probs_all = log_probs_all.exp()
-                            safe_log_probs = log_probs_all.masked_fill(~masks_pad, 0.0)
-                            ents = -(probs_all * safe_log_probs).sum(dim=-1)
-                            with torch.no_grad():
+                        masked_logits = masked_logits.float()
+                        log_probs_all = masked_logits - masked_logits.logsumexp(
+                            dim=-1, keepdim=True
+                        )
+                        new_lps = log_probs_all.gather(1, acts_t.unsqueeze(1)).squeeze(1)
+                        probs_all = log_probs_all.exp()
+                        safe_log_probs = log_probs_all.masked_fill(~masks_pad, 0.0)
+                        ents = -(probs_all * safe_log_probs).sum(dim=-1)
+                        if bc_ref_model is not None and bc_kl_coef > 0.0:
+                            with torch.no_grad(), _amp_bf16_context(device, config.use_amp_bf16):
                                 ref_logits, _, _ = _forward_actor_chunk_masked_logits(
                                     bc_ref_model, chunk_data
                                 )
-                                ref_log_probs = ref_logits - ref_logits.logsumexp(
-                                    dim=-1, keepdim=True
-                                )
-                                ref_probs = ref_log_probs.exp()
-                                safe_ref_lp = ref_log_probs.masked_fill(~masks_pad, 0.0)
+                            ref_logits = ref_logits.float()
+                            ref_log_probs = ref_logits - ref_logits.logsumexp(
+                                dim=-1, keepdim=True
+                            )
+                            ref_probs = ref_log_probs.exp()
+                            safe_ref_lp = ref_log_probs.masked_fill(~masks_pad, 0.0)
                             chunk_bc_kl_sum = (
                                 (ref_probs * (safe_ref_lp - safe_log_probs))
                                 .masked_fill(~masks_pad, 0.0)
                                 .sum()
                             )
                         else:
-                            new_lps, ents = _forward_actor_chunk(model, chunk_data)
                             chunk_bc_kl_sum = None
                         log_diff = new_lps - meta["old_lp"]
                         ratio = log_diff.exp()

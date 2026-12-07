@@ -752,10 +752,13 @@ class WalkerMegaGeometry:
         # 按帧内偏移校准连续剩余几何寿命，确保同一帧内不同时刻查询精确一致
         step_s = self.geometry_step_seconds
         base_life_offset = frame * step_s - time
-        life_map = {
-            e: min(horizon, max(0.0, kf * step_s + base_life_offset))
-            for e, kf in life_frames_m.items()
-        }
+        # 按离散剩余帧数提前建表，将上万条边逐一 min/max 浮点计算转为一次列表下标索引
+        max_kf = max(life_frames_m.values(), default=0)
+        life_by_kf = [
+            min(horizon, max(0.0, kf * step_s + base_life_offset))
+            for kf in range(max_kf + 1)
+        ]
+        life_map = {e: life_by_kf[kf] for e, kf in life_frames_m.items()}
         return {
             "edges": edges_t,
             "available": dict(avail_m),
