@@ -708,6 +708,7 @@ def _prepare_cf_entries(
 
         # 双窗方向明显相反的动作保留真实收益供评估，但不据此监督策略偏好。
         ambiguous_slots = set()
+        slot_gain30 = {ref_slot: 0.0}
         slot_gains: dict[int, float] = {ref_slot: 0.0}
         slot_gain60: dict[int, float] = {ref_slot: 0.0}
         for ea in it.get("eval_actions", ()):
@@ -723,6 +724,7 @@ def _prepare_cf_entries(
                 g = min(d30, d60)
                 if g <= 0.0 and max(d30, d60) > gain_thr:
                     ambiguous_slots.add(s)
+                slot_gain30[s] = d30
                 slot_gains[s] = g
                 slot_gain60[s] = d60
 
@@ -751,6 +753,17 @@ def _prepare_cf_entries(
         else:
             target_probs[ref_slot] = 1.0
             raw_w = 1.0
+
+        if config.cf_long_horizon_ranking:
+            # 对所有已回放的动作直接构造同状态排序。先减最大值再做 softmax，
+            # 保留大收益/大损失的相对次序。未回放的合法动作不参与任一窗口的监督。
+            def window_target(gains):
+                values = torch.tensor([gains[s] for s in eval_slots], dtype=torch.float64)
+                return torch.softmax((values - values.max()) / temp, dim=0).float()
+
+            # 混合目标的交叉熵等于两个窗口交叉熵的加权和；权重事先固定。
+            target_probs[eval_slots] = 0.9 * window_target(slot_gain60) + 0.1 * window_target(slot_gain30)
+            loss_mask = eval_mask.clone()
 
         sample = FlowSample(
             flow_id=0,

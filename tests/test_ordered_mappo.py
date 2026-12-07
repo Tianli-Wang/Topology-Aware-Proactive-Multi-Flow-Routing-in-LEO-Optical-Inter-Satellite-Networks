@@ -1358,3 +1358,13 @@ def test_cf_double_window_labels_and_unreplayed_actions():
         assert entry["eval_mask"].tolist() == [True, True, True, False]
         assert entry["loss_mask"].tolist() == [True, True, False, False]
         assert entry["target_probs"][2:].tolist() == [0, 0]
+
+    # 长窗模式应让 60 秒更好的跨窗反转动作参与排序，继续排除未回放槽位。
+    config = TrainConfig(cf_long_horizon_ranking=True, cf_temperature=10.0)
+    _, long_val = _prepare_cf_entries(items, config, val_seed=101)
+    entry = long_val[0]
+    assert entry["loss_mask"].tolist() == [True, True, True, False]
+    expected = (0.9 * torch.softmax(torch.tensor([0., 7., 9.]) / 10, 0)
+                + 0.1 * torch.softmax(torch.tensor([0., 3., -1.]) / 10, 0))
+    torch.testing.assert_close(entry["target_probs"][:3], expected)
+    assert entry["target_probs"][3] == 0

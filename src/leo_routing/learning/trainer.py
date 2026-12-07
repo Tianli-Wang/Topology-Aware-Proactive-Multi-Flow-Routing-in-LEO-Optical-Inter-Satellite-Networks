@@ -106,6 +106,8 @@ class TrainConfig:
     cf_pretrain_epochs: int = 25
     cf_pretrain_lr: float = 1e-3
     cf_gain_threshold: float = 2.0
+    # 双窗标签用于原始方案；长期优先方案独立计算两窗排序损失。
+    cf_long_horizon_ranking: bool = False
     cf_temperature: float = 10.0
     cf_residual_l2: float = 1e-3
     cf_kl_coef: float = 0.0

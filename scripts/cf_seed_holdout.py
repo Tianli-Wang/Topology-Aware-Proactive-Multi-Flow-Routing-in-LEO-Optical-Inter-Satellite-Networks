@@ -61,6 +61,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--long-horizon-ranking", action="store_true", help="采用 60 秒主排序与 30 秒辅助监督")
     args = parser.parse_args()
     torch.set_num_threads(1)
     device = torch.device(args.device)
@@ -72,6 +73,7 @@ def main():
         raise ValueError("外层测试和内部选轮至少需要三个独立流量种子")
     args.output.mkdir(parents=True, exist_ok=True)
     cfg = TrainConfig(arch="r3_hetero", seed=7, hidden_dim=64, device=device.type,
+                      cf_long_horizon_ranking=args.long_horizon_ranking,
                       cf_pretrain_epochs=args.epochs, btrdr_residual_prior=1.25, use_amp_bf16=False)
     summaries, diagnostics, all_predictions = [], [], []
     for fold, test_seed in enumerate(seeds):
