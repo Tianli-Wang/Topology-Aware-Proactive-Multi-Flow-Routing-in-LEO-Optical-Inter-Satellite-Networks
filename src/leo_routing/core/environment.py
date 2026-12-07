@@ -110,6 +110,9 @@ class RoutingEnv:
         self.capacity_slot_seconds = 0.0
         self._events = dict.fromkeys(self.totals, 0)
         self._unnecessary_switches = 0
+        # 统计“确有切换需求时，在旧路失效前备路及时就绪 vs 旧路断时未就绪”次数（支撑机制三对比）
+        self.handover_timely_ready = 0
+        self.handover_missed_expiry = 0
         if self.config.event_driven:
             self._read_arrivals(0.0, self.config.delta_t)
             self._register_arrivals()
@@ -559,7 +562,17 @@ class RoutingEnv:
                     failed.add(edge)
                     self._count("pat_failures")
         for flow in self.flows.values():
-            if flow.service_path and any(self.links[e].status != LinkStatus.ACTIVE for e in flow.service_path):
+            had_service = flow.service_path is not None
+            old_broke = had_service and any(self.links[e].status != LinkStatus.ACTIVE for e in flow.service_path)
+            old_min_life = 0.0
+            old_rem_tx = 0.0
+            if had_service and not old_broke:
+                old_min_life = min(
+                    (self.geometry.lifetime(e, self.time, self.config.lookahead) for e in flow.service_path),
+                    default=0.0,
+                )
+                old_rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+            if old_broke:
                 flow.service_path = None
                 should_decide = True
             if flow.target_path and any(
@@ -567,9 +580,15 @@ class RoutingEnv:
             ):
                 flow.target_path = None
             if flow.target_path and all(self.links[e].status == LinkStatus.ACTIVE for e in flow.target_path):
+                # 仅在旧路正失效或剩余寿命<=15s且确实不足以传完余量时计入及时备路就绪
+                if old_broke or (had_service and old_min_life < old_rem_tx - EPS and old_min_life <= 15.0 + EPS):
+                    self.handover_timely_ready += 1
                 flow.service_path = flow.target_path
                 flow.target_path = None
                 flow.ever_served = True
+            elif old_broke:
+                # 旧在服路径失效时备路尚未就绪（无target或仍在PAT），计入错失切换事件
+                self.handover_missed_expiry += 1
         self._cleanup()
         released = self.config.event_driven and sum(self._slot_counts().values()) < slots_before
         return should_decide or bool(failed) or released
@@ -1035,5 +1054,12 @@ class RoutingEnv:
             "interruption_flow_seconds": self.interruption_seconds,
             "tx_utilization": self.active_slot_seconds / self.capacity_slot_seconds if self.capacity_slot_seconds > 0 else None,
             "used_utilization": self.used_slot_seconds / self.capacity_slot_seconds if self.capacity_slot_seconds > 0 else None,
+            "handover_timely_ready": int(self.handover_timely_ready),
+            "handover_missed_expiry": int(self.handover_missed_expiry),
+            "proactive_timely_ready_rate": (
+                self.handover_timely_ready / (self.handover_timely_ready + self.handover_missed_expiry)
+                if (self.handover_timely_ready + self.handover_missed_expiry) > 0
+                else None
+            ),
             'per_pair': per_pair,
         }

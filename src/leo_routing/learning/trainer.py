@@ -101,6 +101,14 @@ class TrainConfig:
     btrdr_proactive_trigger_s: float = 5.0
     # 安全跳过阈值 τ_safe（秒）：在服无 target 且剩余寿命 > τ_safe 或能传完尾包时直接走 KEEP 快路径
     safe_keep_min_life_s: float | None = None
+    # 反事实成对排序预训练数据路径与超参数（None 表示关闭）
+    cf_dataset_path: str | None = None
+    cf_pretrain_epochs: int = 25
+    cf_pretrain_lr: float = 1e-3
+    cf_gain_threshold: float = 2.0
+    cf_temperature: float = 10.0
+    cf_residual_l2: float = 1e-3
+    cf_kl_coef: float = 0.0
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -187,6 +195,18 @@ class TrainConfig:
             raise ValueError("critic_steady_state_init 必须是布尔值")
         if not isinstance(self.use_amp_bf16, bool):
             raise ValueError("use_amp_bf16 必须是布尔值")
+        if self.cf_dataset_path is not None and (not isinstance(self.cf_dataset_path, str) or not self.cf_dataset_path.strip()):
+            raise ValueError("cf_dataset_path 必须是 None 或非空字符串")
+        if isinstance(self.cf_pretrain_epochs, bool) or not isinstance(self.cf_pretrain_epochs, int) or self.cf_pretrain_epochs <= 0:
+            raise ValueError("cf_pretrain_epochs 必须是正整数")
+        for name in ("cf_pretrain_lr", "cf_temperature"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{name} 必须是有限正数")
+        for name in ("cf_gain_threshold", "cf_residual_l2", "cf_kl_coef"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} 必须是有限非负数")
 
 
 def split_actor_critic_params(
