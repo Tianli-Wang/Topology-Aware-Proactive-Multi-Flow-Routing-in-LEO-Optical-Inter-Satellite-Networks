@@ -313,9 +313,12 @@ def run_counterfactual_branch(
     order_seed: int,
     h1_s: float = 30.0,
     h2_s: float = 60.0,
+    observer=None,
 ) -> dict:
     """执行单个动作在 `[t0, t0+h1]` 与 `[t0, t0+h2]` 的物理秒对齐反事实回放。"""
     b_env = clone_env_for_counterfactual(env)
+    # 可选观察器只读取积分区间，不参与物理事件或策略决策。
+    b_env.integration_observer = observer
     b_snap = clone_snapshot_for_branch(snap_before_fid)
     t0 = b_env.time
     base_cost = b_env.total_cost

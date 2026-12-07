@@ -22,7 +22,7 @@ def key(row):
     return int(row["seed"]), float(row["time"]), int(row["flow_id"])
 
 
-def sample_states(root):
+def sample_states(root, extend=None):
     """按场景与旧标签/模型偏离分层；保存总体层大小，以便还原 1532 状态的权重。"""
     source = root / "counterfactual_heavy_v6"
     records = [json.loads(line) for line in (source / "replay_records.jsonl").read_text().splitlines()]
@@ -40,10 +40,14 @@ def sample_states(root):
         group = "model_deviates" if any(a != rec["btrdr_action"] for a in rec["models"].values()) else (
             "strong" if strong else "other")
         strata[rec["category"], group].append(rec)
-    rng = random.Random(20261207)
+    rng = random.Random(20261208 if extend else 20261207)
+    # 在原样本以外再按层等概率抽取，合并后重算原总体权重。
+    previous = {key(r) for r in json.loads((extend/"states.json").read_text())} if extend else set()
     result = []
     for (cat, group), rows in sorted(strata.items()):
-        picks = rng.sample(rows, min(2, len(rows)))
+        retained = [r for r in rows if key(r) in previous]
+        remaining = [r for r in rows if key(r) not in previous]
+        picks = retained + rng.sample(remaining, min(2, len(remaining)))
         for r in picks:
             result.append(dict(r, stratum=group, weight=len(rows)/len(picks)))
     return result
@@ -72,7 +76,7 @@ def future_env(env, seed):
     return fork, hashlib.sha256(repr(arrivals).encode()).hexdigest()
 
 
-def run_group(raw, spec, rec, indices):
+def run_group(raw, spec, rec, indices, inspect=None):
     """沿原始 BTRDR 顺序重建焦点状态，先核对旧标签，再在各复制内共享外生未来。"""
     cf._configure_worker_threads()
     env = cf.build_env_from_raw(rec["seed"], raw, shared_table_spec=spec)
@@ -90,6 +94,9 @@ def run_group(raw, spec, rec, indices):
                 if env.time == rec["time"] and fid == rec["flow_id"]:
                     options = {cf.action_label(a, valid): a for a in [base, Action.keep(), *map(Action.route, valid)]}
                     assert cf.action_label(base, valid) == rec["btrdr_action"]
+                    # 案例模式复用相同的轨迹前缀，保证追踪针对同一个决策点。
+                    if inspect is not None:
+                        return inspect(env, work, order, idx, prefix, fid, options, rec, indices)
                     def replay(start):
                         return {lbl: cf.run_counterfactual_branch(start, work, order, idx, prefix, fid,
                                                                   options[lbl], order_seed=order_seed)
@@ -126,18 +133,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=48)
+    parser.add_argument("--extend", type=Path, help="复用同协议首轮回放并补抽新状态")
     args = parser.parse_args()
     torch.set_num_threads(1)
     cf._ensure_cpp_backend(True)
     raw = cf._load_raw_config(Path("configs/v12_phase3_mega_heavy.json"))
-    states = sample_states(Path("outputs"))
+    states = sample_states(Path("outputs"), args.extend)
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output/"states.json").write_text(json.dumps(states))
     results = defaultdict(list)
+    if args.extend:
+        old_states = json.loads((args.extend/"states.json").read_text())
+        old_rows = json.loads((args.extend/"paired_futures.json").read_text())
+        cached = {key(old_states[row["state"]]):row["copies"] for row in old_rows}
+        for i, rec in enumerate(states):
+            if key(rec) in cached:
+                results[i] = cached[key(rec)]
     with cf.SharedWalkerGeometryTable(raw, enabled=True) as table, ProcessPoolExecutor(
             max_workers=args.workers, mp_context=mp.get_context("fork")) as pool:
-        jobs = {pool.submit(run_group, raw, table.spec, rec, range(start, start+8)): i
-                for i,rec in enumerate(states) for start in (0,8)}
+        jobs = {pool.submit(run_group, raw, table.spec, rec, range(start, start+4)): i
+                for i,rec in enumerate(states) if i not in results for start in range(0,16,4)}
         for n, task in enumerate(as_completed(jobs), 1):
             results[jobs[task]].extend(task.result())
             print(f"[{n}/{len(jobs)}] 完成多未来配对回放", flush=True)
