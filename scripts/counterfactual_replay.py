@@ -842,14 +842,14 @@ def main() -> None:
             for ea in item["eval_actions"]:
                 if int(ea["slot"]) == ref_s:
                     continue
-                g = min(ea["delta_c30"], ea["delta_c60"]) if (ea["delta_c30"] > 0.0 and ea["delta_c60"] > 0.0) else ea["delta_c60"]
+                g = min(ea["delta_c30"], ea["delta_c60"])
                 if g > best_g:
                     best_g = g
             if best_g > 2.0:
                 pos_cnt += 1
         print(
             f"[counterfactual] saved dataset={args.save_dataset} n_samples={len(all_dataset_samples)} "
-            f"pos_gain_gt2={pos_cnt} stay_btrdr={len(all_dataset_samples) - pos_cnt}",
+            f"pos_gain_gt2={pos_cnt} no_strong_double_window_gain={len(all_dataset_samples) - pos_cnt}",
             flush=True,
         )
     print(f"\n[counterfactual] wall={summary['wall_seconds']:.1f}s max_self_crn_err={max_self_err:.3e}")

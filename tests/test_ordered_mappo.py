@@ -1263,7 +1263,8 @@ def test_eval_p90_handover_metrics_and_cf_pretraining_smoke(tmp_path):
         num_workers=1,
     )
     s_row = res_eval["summary"][0]
-    assert "p90_step_wall_ms_mean" in s_row and s_row["p90_step_wall_ms_mean"] >= s_row["mean_step_wall_ms_mean"] - 1e-9
+    # 极慢的少数轮次可将均值拉高至 P90 以上，此处直接核对唯一一次运行的 P90。
+    assert s_row["p90_step_wall_ms_mean"] == pytest.approx(res_eval["runs"][0]["p90_step_wall_ms"])
     assert "handover_timely_ready_mean" in s_row
     assert "proactive_timely_ready_rate_mean" in s_row
 
@@ -1334,3 +1335,26 @@ def test_eval_p90_handover_metrics_and_cf_pretraining_smoke(tmp_path):
     )
     assert (out_dir / "after_cf.pt").exists()
     assert "cf_pretrain" in summary
+
+
+def test_cf_double_window_labels_and_unreplayed_actions():
+    """方向反转仍保留真实 60 秒收益，训练掩码只保留具有明确监督信息的动作。"""
+    from leo_routing.learning.parallel import _prepare_cf_entries
+    from leo_routing.learning.trainer import TrainConfig
+
+    # 第 3 槽物理上合法但从未回放；第 2 槽晚期才获益；第 1 槽两窗均获益。
+    items = [{
+        "seed": seed, "mask": torch.ones(4, dtype=torch.bool), "flow_index": 0,
+        "graph": None, "btrdr_ref_slot": 0,
+        "eval_actions": [{"slot": 0, "delta_c30": 0, "delta_c60": 0},
+                         {"slot": 1, "delta_c30": 3, "delta_c60": 7},
+                         {"slot": 2, "delta_c30": -1, "delta_c60": 9}],
+    } for seed in (101, 102)]
+    train, val = _prepare_cf_entries(items, TrainConfig(), val_seed=101)
+    assert [entry["seed"] for entry in train] == [102]
+    assert [entry["seed"] for entry in val] == [101]
+    for entry in (train[0], val[0]):
+        assert entry["slot_gains"][2] == -1 and entry["slot_gain60"][2] == 9
+        assert entry["eval_mask"].tolist() == [True, True, True, False]
+        assert entry["loss_mask"].tolist() == [True, True, False, False]
+        assert entry["target_probs"][2:].tolist() == [0, 0]
