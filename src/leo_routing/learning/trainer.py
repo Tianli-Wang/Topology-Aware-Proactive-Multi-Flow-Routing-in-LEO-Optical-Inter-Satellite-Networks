@@ -95,6 +95,12 @@ class TrainConfig:
     critic_steady_state_init: bool = False
     # 在支持 BF16 的 CUDA 设备上启用混合精度前向（Tensor Core 加速），数值归约与损失仍保持 FP32
     use_amp_bf16: bool = True
+    # 基线引导残差 Actor 先验偏置 β0 (>0 时在当前 BTRDR 参考动作槽注入 β0，使起点等价 BTRDR-Rand)
+    btrdr_residual_prior: float = 0.0
+    # 构造 BTRDR 参考动作所用的主动切换触发阈值（秒）
+    btrdr_proactive_trigger_s: float = 5.0
+    # 安全跳过阈值 τ_safe（秒）：在服无 target 且剩余寿命 > τ_safe 或能传完尾包时直接走 KEEP 快路径
+    safe_keep_min_life_s: float | None = None
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -151,7 +157,11 @@ class TrainConfig:
         for name in ("entropy_coefficient", "value_coefficient"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} 必须是有限非负数")
-        for name in ("train_switch_weight", "train_pat_start_weight", "train_switch_exempt_proactive_s"):
+        for name in ("btrdr_residual_prior", "btrdr_proactive_trigger_s"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} 必须是有限非负数")
+        for name in ("train_switch_weight", "train_pat_start_weight", "train_switch_exempt_proactive_s", "safe_keep_min_life_s"):
             value = getattr(self, name)
             if value is not None and (
                 isinstance(value, bool)
@@ -215,6 +225,7 @@ class FlowSample:
     masked_candidates: int = 0
     total_candidates: int = 0
     distinct_node_sequences: int = 0
+    btrdr_ref_slot: int = -1
 
 
 def _resolve_device(device_spec: str) -> torch.device:
@@ -224,6 +235,52 @@ def _resolve_device(device_spec: str) -> torch.device:
     if device_spec == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("配置指定 device='cuda'，但当前环境中 CUDA 不可用")
     return torch.device(device_spec)
+
+
+def _is_safe_stable_keep(
+    snapshot,
+    fid: int,
+    safe_keep_min_life_s: float | None,
+    use_lookahead: bool,
+) -> bool:
+    """判断在服稳态流是否可安全走 KEEP 快路径（跳过 8 路预检与子图 GNN 推理）。"""
+    if safe_keep_min_life_s is None or not use_lookahead:
+        return False
+    flow = snapshot.flows.get(fid)
+    if flow is None or flow.service_path is None or flow.target_path is not None:
+        return False
+    min_life = min(
+        (snapshot.future_lifetime.get(e, 0.0) for e in flow.service_path),
+        default=0.0,
+    )
+    rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+    return min_life > float(safe_keep_min_life_s) or rem_tx <= min_life
+
+
+def _btrdr_ref_action_index(
+    snapshot,
+    fid: int,
+    options,
+    valid_flags: list[bool],
+    proactive_trigger_s: float,
+    use_lookahead: bool,
+) -> int:
+    """结合已有候选池与物理掩码在 O(1) 内查询当前顺位下的 BTRDR 参考动作槽位。"""
+    flow = snapshot.flows[fid]
+    if flow.target_path is not None:
+        return 0
+    if flow.service_path is not None and use_lookahead:
+        min_life = min(
+            (snapshot.future_lifetime.get(e, 0.0) for e in flow.service_path),
+            default=0.0,
+        )
+        rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+        if min_life > proactive_trigger_s or rem_tx <= min_life:
+            return 0
+    for idx, (opt, ok) in enumerate(zip(options, valid_flags)):
+        if ok and opt.kind == ActionKind.ROUTE:
+            return idx
+    return 0
 
 
 def sample_round(
@@ -241,6 +298,9 @@ def sample_round(
     round_cache: RoundGraphCache | None = None,
     save_forced_graph: bool = True,
     decision_observer=None,
+    btrdr_residual_prior: float = 0.0,
+    btrdr_proactive_trigger_s: float = 5.0,
+    safe_keep_min_life_s: float | None = None,
 ):
     """按给定轮内顺位逐流生成动作，每步后立即刷新临时资源记录与图消息。"""
     del arch
@@ -279,13 +339,25 @@ def sample_round(
             )
         index = initial_graph.flow_ids.index(fid)
         options = initial_graph.actions[index]
-        # 掩码构建阶段优先使用轻量物理校验，仅对最终选中动作生成下一轮内快照
-        if can_preview is not None:
+        # 掩码构建阶段先检查 τ_safe 稳态流快路径，避免无谓的 8 路预检与子图推理
+        if _is_safe_stable_keep(snapshot, fid, safe_keep_min_life_s, use_lookahead):
             previews = None
-            valid_flags = [can_preview(snapshot, fid, option) for option in options]
+            valid_flags = [True] + [False] * (len(options) - 1)
+            ref_slot = 0 if btrdr_residual_prior > 0.0 else -1
         else:
-            previews = [env.preview_action(snapshot, fid, option) for option in options]
-            valid_flags = [preview is not None for preview in previews]
+            if can_preview is not None:
+                previews = None
+                valid_flags = [can_preview(snapshot, fid, option) for option in options]
+            else:
+                previews = [env.preview_action(snapshot, fid, option) for option in options]
+                valid_flags = [preview is not None for preview in previews]
+            ref_slot = (
+                _btrdr_ref_action_index(
+                    snapshot, fid, options, valid_flags, btrdr_proactive_trigger_s, use_lookahead
+                )
+                if btrdr_residual_prior > 0.0
+                else -1
+            )
         mask = torch.tensor(valid_flags, dtype=torch.bool)
         num_valid = sum(valid_flags)
         forced = deterministic and num_valid == 1
@@ -325,7 +397,13 @@ def sample_round(
                 endpoint_avail_ratios=ep_ratios,
                 readiness_cache=local_readiness_cache,
             )
-            distribution = model.masked_distribution(graph, score_index, mask, _is_local=True)
+            distribution = (
+                model.masked_distribution(
+                    graph, score_index, mask, _is_local=True, prior_slot=ref_slot, prior_bonus=btrdr_residual_prior
+                )
+                if btrdr_residual_prior != 0.0
+                else model.masked_distribution(graph, score_index, mask, _is_local=True)
+            )
             choice = distribution.probs.argmax() if deterministic else distribution.sample()
             action_index = int(choice)
             old_log_prob = float(distribution.log_prob(choice))
@@ -340,7 +418,13 @@ def sample_round(
                     readiness_cache=local_readiness_cache,
                 )
             # 随机采样保留原先的随机数消耗，包括只有一个合法动作的情况。
-            distribution = model.masked_distribution(graph, index, mask)
+            distribution = (
+                model.masked_distribution(
+                    graph, index, mask, prior_slot=ref_slot, prior_bonus=btrdr_residual_prior
+                )
+                if btrdr_residual_prior != 0.0
+                else model.masked_distribution(graph, index, mask)
+            )
             choice = distribution.probs.argmax() if deterministic else distribution.sample()
             action_index = int(choice)
             old_log_prob = float(distribution.log_prob(choice))
@@ -382,6 +466,7 @@ def sample_round(
                 masked_candidates=masked_cand,
                 total_candidates=total_cand,
                 distinct_node_sequences=distinct_seqs,
+                btrdr_ref_slot=ref_slot,
             )
         )
         actions[fid] = options[action_index]
@@ -462,10 +547,24 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
                 compact_edges=use_compact,
                 readiness_cache=step_readiness_cache,
                 round_cache=round_cache,
+                btrdr_residual_prior=cfg.btrdr_residual_prior,
+                btrdr_proactive_trigger_s=cfg.btrdr_proactive_trigger_s,
+                safe_keep_min_life_s=cfg.safe_keep_min_life_s,
             )
             rollout.round_decode_ms.append((perf_counter() - t_start) * 1000.0)
             started = perf_counter() if timings is not None else 0.0
             result = env.step(actions, order=order, discount_rate=cfg.discount_rate)
+            rollout.batch_events += 1
+            rollout.batch_physical_s += float(result.duration_s)
+            w_c = float(result.components.get("waiting", 0.0))
+            i_c = float(result.components.get("interruption", 0.0))
+            l_c = float(result.components.get("latency", 0.0))
+            sw_c = float(result.components.get("switch", 0.0))
+            rollout.waiting_cost_sum += w_c
+            rollout.interruption_cost_sum += i_c
+            rollout.latency_cost_sum += l_c
+            rollout.raw_cost_sum += w_c + i_c + l_c
+            rollout.non_exempt_switch_penalty_sum += sw_c
             if timings is not None:
                 timings["env_step_s"] += perf_counter() - started
             rollout.flow_samples.append(samples)
@@ -809,6 +908,9 @@ class LoadedPolicy:
         *,
         arch: str = "r3_hetero",
         use_lookahead: bool = True,
+        btrdr_residual_prior: float = 0.0,
+        btrdr_proactive_trigger_s: float = 5.0,
+        safe_keep_min_life_s: float | None = None,
     ):
         self.model = model.eval()
         self.allow_rejection = allow_rejection
@@ -821,6 +923,9 @@ class LoadedPolicy:
         self.arch = arch
         self.use_lookahead = use_lookahead
         self.decision_observer = None
+        self.btrdr_residual_prior = float(btrdr_residual_prior)
+        self.btrdr_proactive_trigger_s = float(btrdr_proactive_trigger_s)
+        self.safe_keep_min_life_s = safe_keep_min_life_s
 
     def decide(self, env, snapshot):
         """生成当前轮的 (order, actions) 决策并更新轮内诊断，便于计入计算时延后校验提交。"""
@@ -845,6 +950,9 @@ class LoadedPolicy:
                 compact_edges=(len(snapshot.links) > 500),
                 save_forced_graph=False,
                 decision_observer=self.decision_observer,
+                btrdr_residual_prior=self.btrdr_residual_prior,
+                btrdr_proactive_trigger_s=self.btrdr_proactive_trigger_s,
+                safe_keep_min_life_s=self.safe_keep_min_life_s,
             )
         self.last_round_stats = {
             "k_flows": len(samples),
@@ -939,4 +1047,7 @@ def load_policy(
         saved["config"].get("btrdr_candidates", True),
         arch=config.arch,
         use_lookahead=config.use_lookahead,
+        btrdr_residual_prior=config.btrdr_residual_prior,
+        btrdr_proactive_trigger_s=config.btrdr_proactive_trigger_s,
+        safe_keep_min_life_s=config.safe_keep_min_life_s,
     )

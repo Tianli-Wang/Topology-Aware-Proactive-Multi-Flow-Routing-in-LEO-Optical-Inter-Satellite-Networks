@@ -445,10 +445,15 @@ def _merge_actor_chunks(
     dst_s_parts: list[torch.Tensor] = []
     dst_slot_parts: list[torch.Tensor] = []
     src_idx_parts: list[torch.Tensor] = []
+    ref_slot_parts: list[torch.Tensor] = []
     s_off = 0
 
     for i, c in enumerate(chunks):
-        _, n_sub, m_act, gf_idx, hc_t, masks_pad, acts_t, dst_s, dst_slot, src_idx = c
+        if len(c) == 11:
+            _, n_sub, m_act, gf_idx, hc_t, masks_pad, acts_t, dst_s, dst_slot, src_idx, ref_slots_t = c
+        else:
+            _, n_sub, m_act, gf_idx, hc_t, masks_pad, acts_t, dst_s, dst_slot, src_idx = c
+            ref_slots_t = acts_t.new_full((int(n_sub),), -1)
         gf_parts.append(gf_idx + f_offs[i])
         hc_parts.append(hc_t)
         if int(m_act) < merged_max_actions:
@@ -457,6 +462,7 @@ def _merge_actor_chunks(
             )
         mask_parts.append(masks_pad)
         act_parts.append(acts_t)
+        ref_slot_parts.append(ref_slots_t)
         if src_idx.numel() > 0:
             dst_s_parts.append(dst_s + s_off)
             dst_slot_parts.append(dst_slot)
@@ -475,6 +481,7 @@ def _merge_actor_chunks(
         torch.cat(dst_s_parts, dim=0) if dst_s_parts else empty_long,
         torch.cat(dst_slot_parts, dim=0) if dst_slot_parts else empty_long,
         torch.cat(src_idx_parts, dim=0) if src_idx_parts else empty_long,
+        torch.cat(ref_slot_parts, dim=0),
     )
 
     merged_meta: dict = {
@@ -598,6 +605,7 @@ def _prepare_actor_chunks_cpu(
         gf_indices_list: list[int] = []
         has_cancel_list: list[bool] = []
         acts_list: list[int] = []
+        ref_slots_list: list[int] = []
         max_actions = max(int(s.mask.shape[0]) for s in sub)
         masks_pad = torch.zeros((n_sub, max_actions), dtype=torch.bool)
         path_dst_sample: list[int] = []
@@ -610,6 +618,7 @@ def _prepare_actor_chunks_cpu(
             gf_indices_list.append(gf_idx)
             has_cancel_list.append(has_c)
             acts_list.append(int(s.action_index))
+            ref_slots_list.append(int(getattr(s, "btrdr_ref_slot", -1)))
             m_len = int(s.mask.shape[0])
             masks_pad[i, :m_len] = s.mask
 
@@ -634,6 +643,7 @@ def _prepare_actor_chunks_cpu(
             torch.tensor(path_dst_sample, dtype=torch.long),
             torch.tensor(path_dst_slot, dtype=torch.long),
             torch.tensor(path_src_idx, dtype=torch.long),
+            torch.tensor(ref_slots_list, dtype=torch.long),
         ))
     return chunks
 
@@ -642,32 +652,38 @@ def _move_actor_chunks(chunks_cpu: list[tuple], device: torch.device) -> list[tu
     """将 CPU 预合并 Actor 分块迁移至目标计算设备（CPU 设备零拷贝直通）。"""
     if device.type == "cpu":
         return chunks_cpu
-    return [
-        (
-            _to_device_graph(bg, device),
-            n_sub,
-            max_actions,
-            gf_indices.to(device),
-            has_cancel_t.to(device),
-            masks_pad.to(device),
-            acts_t.to(device),
-            path_dst_sample.to(device),
-            path_dst_slot.to(device),
-            path_src_idx.to(device),
-        )
-        for (
-            bg,
-            n_sub,
-            max_actions,
-            gf_indices,
-            has_cancel_t,
-            masks_pad,
-            acts_t,
-            path_dst_sample,
-            path_dst_slot,
-            path_src_idx,
-        ) in chunks_cpu
-    ]
+    moved = []
+    for c in chunks_cpu:
+        if len(c) == 11:
+            bg, n_sub, max_actions, gf_indices, has_cancel_t, masks_pad, acts_t, dst_s, dst_slot, src_idx, ref_slots_t = c
+            moved.append((
+                _to_device_graph(bg, device),
+                n_sub,
+                max_actions,
+                gf_indices.to(device),
+                has_cancel_t.to(device),
+                masks_pad.to(device),
+                acts_t.to(device),
+                dst_s.to(device),
+                dst_slot.to(device),
+                src_idx.to(device),
+                ref_slots_t.to(device),
+            ))
+        else:
+            bg, n_sub, max_actions, gf_indices, has_cancel_t, masks_pad, acts_t, dst_s, dst_slot, src_idx = c
+            moved.append((
+                _to_device_graph(bg, device),
+                n_sub,
+                max_actions,
+                gf_indices.to(device),
+                has_cancel_t.to(device),
+                masks_pad.to(device),
+                acts_t.to(device),
+                dst_s.to(device),
+                dst_slot.to(device),
+                src_idx.to(device),
+            ))
+    return moved
 
 
 def _prepare_actor_chunks(
@@ -833,20 +849,38 @@ def _forward_critic_chunk(
 def _forward_actor_chunk_masked_logits(
     model: HeteroFlowActorCritic,
     chunk: tuple,
+    *,
+    prior_bonus: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """对单个预迁移 Actor 分块超图向量化前向计算 (masked_logits, acts_t, masks_pad)。"""
-    (
-        bg,
-        n_sub,
-        max_actions,
-        gf_indices,
-        has_cancel_t,
-        masks_pad,
-        acts_t,
-        path_dst_sample,
-        path_dst_slot,
-        path_src_idx,
-    ) = chunk
+    if len(chunk) == 11:
+        (
+            bg,
+            n_sub,
+            max_actions,
+            gf_indices,
+            has_cancel_t,
+            masks_pad,
+            acts_t,
+            path_dst_sample,
+            path_dst_slot,
+            path_src_idx,
+            ref_slots_t,
+        ) = chunk
+    else:
+        (
+            bg,
+            n_sub,
+            max_actions,
+            gf_indices,
+            has_cancel_t,
+            masks_pad,
+            acts_t,
+            path_dst_sample,
+            path_dst_slot,
+            path_src_idx,
+        ) = chunk
+        ref_slots_t = None
     h_flow, h_path, _ = model.actor_encoder.encode(bg)
     h_flow_norm = model.actor_flow_norm(h_flow)
     keep_all = model.actor_keep_head(h_flow_norm).squeeze(-1)
@@ -863,6 +897,11 @@ def _forward_actor_chunk_masked_logits(
         logits[:, 1] = torch.where(has_cancel_t, cancel_all[gf_indices], logits[:, 1])
     if path_src_idx.numel() > 0:
         logits[path_dst_sample, path_dst_slot] = path_scores_all[path_src_idx]
+    if prior_bonus != 0.0 and ref_slots_t is not None:
+        valid_ref = (ref_slots_t >= 0) & (ref_slots_t < max_actions)
+        if bool(valid_ref.any()):
+            rows = valid_ref.nonzero(as_tuple=False).squeeze(-1)
+            logits[rows, ref_slots_t[rows]] = logits[rows, ref_slots_t[rows]] + float(prior_bonus)
 
     masked_logits = logits.masked_fill(~masks_pad, -torch.inf)
     return masked_logits, acts_t, masks_pad

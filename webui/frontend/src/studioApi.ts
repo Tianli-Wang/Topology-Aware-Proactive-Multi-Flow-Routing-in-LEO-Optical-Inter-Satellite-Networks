@@ -152,7 +152,31 @@ export const METRIC_META: Record<
   string,
   { label: string; category: MetricCategory; desc?: string }
 > = {
-  mean_reward: { label: "平均奖励", category: "core", desc: "每轮 Rollout 平均步奖励" },
+  mean_reward: {
+    label: "每决策事件平均训练回报",
+    category: "core",
+    desc: "每轮所有采样事件步（含训练期切换塑形惩罚）的算术平均回报；受事件步长 Δt 影响",
+  },
+  raw_cost_per_physical_s: {
+    label: "原始成本 / 物理秒",
+    category: "core",
+    desc: "全批总原始物理成本（waiting + interruption + latency）÷ 总物理秒数，不含训练塑形与步长漂移",
+  },
+  waiting_per_physical_s: {
+    label: "等待成本 / 物理秒",
+    category: "core",
+    desc: "全批初次等待流秒权重成本 ÷ 总物理秒数",
+  },
+  interruption_per_physical_s: {
+    label: "中断成本 / 物理秒",
+    category: "core",
+    desc: "全批在服中断流秒权重成本 ÷ 总物理秒数",
+  },
+  non_exempt_switch_penalty_per_physical_s: {
+    label: "非豁免切换惩罚 / 物理秒",
+    category: "core",
+    desc: "全批非豁免切换训练惩罚 ÷ 总物理秒数",
+  },
   explained_variance: { label: "解释方差", category: "core", desc: "Critic 对回报方差的解释度" },
   value_loss: { label: "价值损失", category: "core", desc: "Critic 价值拟合均方误差" },
   actor_loss: { label: "策略损失", category: "core", desc: "PPO Actor 裁剪目标损失" },
@@ -176,6 +200,9 @@ export const METRIC_META: Record<
   only_keep_ratio: { label: "仅保持动作比例", category: "flow" },
   only_keep_or_cancel_ratio: { label: "保持或取消比例", category: "flow" },
   masked_candidate_ratio: { label: "被掩码候选比例", category: "flow" },
+  batch_total_events: { label: "本批总决策事件数", category: "timing", desc: "所有 worker 本轮采集的事件步总和" },
+  batch_total_physical_s: { label: "本批总物理秒数 (s)", category: "timing", desc: "所有 worker 本轮累计推进的物理秒数总和" },
+  mean_event_dt_s: { label: "平均事件步长 Δt (s)", category: "timing", desc: "batch_total_physical_s ÷ batch_total_events" },
   rollout_collect_s: { label: "Rollout 耗时 (s)", category: "timing" },
   ppo_update_s: { label: "PPO 更新耗时 (s)", category: "timing" },
   mean_candidate_gen_ms: { label: "候选生成均值 (ms)", category: "timing" },

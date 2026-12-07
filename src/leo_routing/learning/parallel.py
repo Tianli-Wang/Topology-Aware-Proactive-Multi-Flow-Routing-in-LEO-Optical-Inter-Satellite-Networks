@@ -775,6 +775,13 @@ def _rollout_worker_loop(
                         "arrivals": int(env.totals["arrivals"]),
                         "completions": int(env.totals["completions"]),
                         "invalid": int(env.totals["invalid"]),
+                        "batch_events": int(rollout.batch_events),
+                        "batch_physical_s": float(rollout.batch_physical_s),
+                        "raw_cost_sum": float(rollout.raw_cost_sum),
+                        "waiting_cost_sum": float(rollout.waiting_cost_sum),
+                        "interruption_cost_sum": float(rollout.interruption_cost_sum),
+                        "latency_cost_sum": float(rollout.latency_cost_sum),
+                        "non_exempt_switch_penalty_sum": float(rollout.non_exempt_switch_penalty_sum),
                     },
                 )
             )
@@ -918,6 +925,13 @@ class ParallelRolloutPool:
                 "arrivals": int(self._single_env.totals["arrivals"]),
                 "completions": int(self._single_env.totals["completions"]),
                 "invalid": int(self._single_env.totals["invalid"]),
+                "batch_events": int(rollout.batch_events),
+                "batch_physical_s": float(rollout.batch_physical_s),
+                "raw_cost_sum": float(rollout.raw_cost_sum),
+                "waiting_cost_sum": float(rollout.waiting_cost_sum),
+                "interruption_cost_sum": float(rollout.interruption_cost_sum),
+                "latency_cost_sum": float(rollout.latency_cost_sum),
+                "non_exempt_switch_penalty_sum": float(rollout.non_exempt_switch_penalty_sum),
             }
             return [rollout], [stats]
 
@@ -1384,7 +1398,7 @@ def update_mappo_from_rollouts(
                         epoch_clip_k_labels.extend(meta["clip_k_labels"])
                         with _amp_bf16_context(device, config.use_amp_bf16):
                             masked_logits, acts_t, masks_pad = _forward_actor_chunk_masked_logits(
-                                model, chunk_data
+                                model, chunk_data, prior_bonus=config.btrdr_residual_prior
                             )
                         masked_logits = masked_logits.float()
                         log_probs_all = masked_logits - masked_logits.logsumexp(
@@ -1397,7 +1411,7 @@ def update_mappo_from_rollouts(
                         if bc_ref_model is not None and bc_kl_coef > 0.0:
                             with torch.no_grad(), _amp_bf16_context(device, config.use_amp_bf16):
                                 ref_logits, _, _ = _forward_actor_chunk_masked_logits(
-                                    bc_ref_model, chunk_data
+                                    bc_ref_model, chunk_data, prior_bonus=config.btrdr_residual_prior
                                 )
                             ref_logits = ref_logits.float()
                             ref_log_probs = ref_logits - ref_logits.logsumexp(
@@ -1785,13 +1799,20 @@ def train_parallel_mappo(
             )
             temporary.replace(path)
 
+        is_resumed = bool(observer and getattr(observer, "spec", {}).get("parent_run"))
         if observer:
             # 可选续训只载入模型和优化器；新任务仍按原有方式初始化各条环境轨迹。
             observer.initialize(model, actor_optimizer, critic_optimizer)
+        if config.btrdr_residual_prior > 0.0 and not is_resumed:
+            # 启用基线引导残差先验时缩小 Actor 末层输出权重，使初始策略平稳等价于 BTRDR-Rand
+            with torch.no_grad():
+                for layer in (model.actor_score, model.actor_keep_head[-1], model.actor_cancel_head[-1]):
+                    layer.weight.mul_(0.05)
+                    if layer.bias is not None:
+                        layer.bias.mul_(0.05)
         initial = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
         initial_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
         history: list[dict] = []
-        is_resumed = bool(observer and getattr(observer, "spec", {}).get("parent_run"))
         critic_init_stats: dict | None = None
 
         t_train_start = perf_counter()
@@ -1912,6 +1933,22 @@ def train_parallel_mappo(
                     bc_kl_coef=cur_bc_kl_coef,
                 )
                 t_update = perf_counter() - t1
+                batch_total_events = sum(int(ws.get("batch_events", 0)) for ws in worker_stats)
+                batch_total_physical_s = sum(float(ws.get("batch_physical_s", 0.0)) for ws in worker_stats)
+                mean_event_dt_s = batch_total_physical_s / max(batch_total_events, 1)
+                denom_s = max(batch_total_physical_s, 1e-9)
+                raw_cost_per_physical_s = (
+                    sum(float(ws.get("raw_cost_sum", 0.0)) for ws in worker_stats) / denom_s
+                )
+                waiting_per_physical_s = (
+                    sum(float(ws.get("waiting_cost_sum", 0.0)) for ws in worker_stats) / denom_s
+                )
+                interruption_per_physical_s = (
+                    sum(float(ws.get("interruption_cost_sum", 0.0)) for ws in worker_stats) / denom_s
+                )
+                non_exempt_switch_penalty_per_physical_s = (
+                    sum(float(ws.get("non_exempt_switch_penalty_sum", 0.0)) for ws in worker_stats) / denom_s
+                )
                 metrics.update(
                     update=update_index + 1,
                     environment_time=worker_stats[0]["env_time"],
@@ -1919,6 +1956,13 @@ def train_parallel_mappo(
                     rollout_collect_s=t_collect,
                     ppo_update_s=t_update,
                     total_invalid=sum(ws["invalid"] for ws in worker_stats),
+                    batch_total_events=batch_total_events,
+                    batch_total_physical_s=batch_total_physical_s,
+                    mean_event_dt_s=mean_event_dt_s,
+                    raw_cost_per_physical_s=raw_cost_per_physical_s,
+                    waiting_per_physical_s=waiting_per_physical_s,
+                    interruption_per_physical_s=interruption_per_physical_s,
+                    non_exempt_switch_penalty_per_physical_s=non_exempt_switch_penalty_per_physical_s,
                 )
                 history.append(metrics)
                 if observer:

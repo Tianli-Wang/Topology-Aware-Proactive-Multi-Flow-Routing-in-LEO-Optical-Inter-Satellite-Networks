@@ -15,12 +15,143 @@ import {
 
 type Row = Record<string, unknown>;
 const primary = [
-  ["mean_reward", "Mean Reward"],
+  ["mean_reward", "每决策事件平均训练回报"],
+  ["raw_cost_per_physical_s", "原始成本 / 物理秒"],
   ["explained_variance", "Explained Variance"],
   ["value_loss", "Value Loss"],
   ["entropy", "Entropy"],
   ["approx_kl", "Approx KL"],
 ];
+
+function BreakdownTile({ rows }: { rows: Row[] }) {
+  const element = useRef<HTMLDivElement>(null),
+    chart = useRef<echarts.ECharts | null>(null);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    if (!element.current) return;
+    const observer = new IntersectionObserver(
+      (entries) => setVisible(entries[0].isIntersecting),
+      { rootMargin: "160px" },
+    );
+    observer.observe(element.current);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!visible || !element.current) return;
+    const c = echarts.init(element.current);
+    chart.current = c;
+    const ro = new ResizeObserver(() => c.resize());
+    ro.observe(element.current);
+    return () => {
+      ro.disconnect();
+      c.dispose();
+      chart.current = null;
+    };
+  }, [visible]);
+
+  const seriesData = useMemo(() => {
+    const valid = rows.filter((r) => Number.isFinite(r.update));
+    const pick = (key: string) =>
+      valid.map(
+        (r) =>
+          [
+            Number(r.update),
+            typeof r[key] === "number" && Number.isFinite(r[key]) ? Number(r[key]) : null,
+          ] as Point,
+      );
+    return {
+      waiting: pick("waiting_per_physical_s"),
+      interruption: pick("interruption_per_physical_s"),
+      swPenalty: pick("non_exempt_switch_penalty_per_physical_s"),
+    };
+  }, [rows]);
+
+  useEffect(() => {
+    if (!visible) return;
+    chart.current?.setOption({
+      animation: false,
+      grid: { left: 58, right: 14, top: 28, bottom: 40 },
+      textStyle: { color: "#adc5df" },
+      tooltip: {
+        trigger: "axis",
+        confine: true,
+        backgroundColor: "#0e1726",
+        borderColor: "#33445d",
+      },
+      legend: {
+        top: 0,
+        textStyle: { color: "#adc5df", fontSize: 11 },
+        itemWidth: 12,
+        itemHeight: 8,
+      },
+      xAxis: {
+        type: "value",
+        name: "Update",
+        nameLocation: "middle",
+        nameGap: 22,
+        min: "dataMin",
+        max: "dataMax",
+        minInterval: 1,
+        axisLine: { lineStyle: { color: "#2d3f55" } },
+      },
+      yAxis: {
+        type: "value",
+        scale: true,
+        splitNumber: 3,
+        splitLine: { lineStyle: { color: "#223042" } },
+      },
+      series: [
+        {
+          name: "等待/s",
+          type: "line",
+          showSymbol: seriesData.waiting.length <= 2,
+          data: seriesData.waiting,
+          itemStyle: { color: "#65d7df" },
+          lineStyle: { width: 2 },
+        },
+        {
+          name: "中断/s",
+          type: "line",
+          showSymbol: seriesData.interruption.length <= 2,
+          data: seriesData.interruption,
+          itemStyle: { color: "#f4bb72" },
+          lineStyle: { width: 2 },
+        },
+        {
+          name: "非豁免切换/s",
+          type: "line",
+          showSymbol: seriesData.swPenalty.length <= 2,
+          data: seriesData.swPenalty,
+          itemStyle: { color: "#fb7185" },
+          lineStyle: { width: 2 },
+        },
+      ],
+    });
+  }, [visible, seriesData]);
+
+  const lastW = seriesData.waiting.at(-1)?.[1];
+  const lastI = seriesData.interruption.at(-1)?.[1];
+  const lastS = seriesData.swPenalty.at(-1)?.[1];
+
+  return (
+    <div className="metric-card">
+      <div className="metric-head">
+        <div>
+          <h3>物理秒分项成本分解</h3>
+          <small>waiting / interruption / non_exempt_switch</small>
+        </div>
+        <strong className="metric-last">
+          {lastW != null ? `${lastW.toFixed(1)} / ${(lastI ?? 0).toFixed(1)} / ${(lastS ?? 0).toFixed(2)}` : "—"}
+        </strong>
+      </div>
+      <div className="metric-body">
+        <div className="metric-plot" ref={element} />
+      </div>
+    </div>
+  );
+}
 
 function Tile({
   title,
@@ -264,7 +395,7 @@ export function MetricGrid({
     });
   }, [rows]);
 
-  const secondary = series.slice(5).filter((s) => {
+  const secondary = series.slice(primary.length).filter((s) => {
     const catMatch = category === "all" || s.category === category;
     const q = filterText.trim().toLowerCase();
     const textMatch =
@@ -277,7 +408,7 @@ export function MetricGrid({
   return (
     <>
       <div className="metric-grid" aria-label="核心训练与评估指标">
-        {series.slice(0, 5).map((s) => (
+        {series.slice(0, primary.length).map((s) => (
           <Tile
             key={s.key}
             title={s.title}
@@ -286,6 +417,11 @@ export function MetricGrid({
             metric={s.key}
           />
         ))}
+        {rows.some(
+          (r) =>
+            Number.isFinite(r.waiting_per_physical_s) ||
+            Number.isFinite(r.interruption_per_physical_s),
+        ) && <BreakdownTile rows={rows} />}
         <Tile
           title="Evaluation E2E Delay"
           subtitle="独立评估端到端时延"
@@ -296,10 +432,10 @@ export function MetricGrid({
           empty={error ? "评估数据读取失败" : "暂无有效的独立评估时延"}
         />
       </div>
-      {series.length > 5 && (
+      {series.length > primary.length && (
         <details className="secondary-metrics">
           <summary>
-            <span>展开其他诊断指标（共 {series.length - 5} 项）</span>
+            <span>展开其他诊断指标（共 {series.length - primary.length} 项）</span>
             <small>默认折叠以保持视野聚焦，点击按类别筛选查看</small>
           </summary>
           <div className="secondary-toolbar">

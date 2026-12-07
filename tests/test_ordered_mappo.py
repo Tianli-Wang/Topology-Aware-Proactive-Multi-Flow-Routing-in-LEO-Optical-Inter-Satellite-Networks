@@ -579,6 +579,7 @@ def test_r3_port_cache_and_coalesce_equivalence(clip_mode):
         precompute_r3_port_cache,
     )
     from leo_routing.learning.parallel import update_mappo_from_rollouts
+    from leo_routing.learning.parallel import train_parallel_mappo
     from leo_routing.learning.trainer import collect_rollout, split_actor_critic_params
 
     # 构造含多流并发、不同候选路径数及在建目标（混合 has_cancel=True/False）的两条独立环境
@@ -1072,3 +1073,150 @@ def test_can_preview_action_matches_preview_on_shared_edge_and_constellation():
                 assert sc_env.can_preview_action(s_cand, fid, act) == (sc_env.preview_action(s_cand, fid, act) is not None)
         order, acts = pol.select_ordered(sc_env, s)
         s = sc_env.step(acts, order=order).snapshot
+
+
+
+def test_physical_time_monitoring_and_residual_prior_on_policy(tmp_path):
+    """验证训练日志全 worker 物理秒成本分解指标、残差 BTRDR 先验与 on-policy 对数概率严格对齐。"""
+    from leo_routing.learning.batching import _forward_actor_chunk_masked_logits, _prepare_actor_chunks
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import build_env_from_raw, train_parallel_mappo
+    from leo_routing.learning.trainer import collect_rollout
+
+    raw_config = {
+        "scenario": {"kind": "small_constellation"},
+        "environment": {
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "lookahead": 20.0,
+            "max_paths": 4,
+            "max_hops": 6,
+            "switch_protocol": "make_before_break",
+            "allow_rejection": False,
+            "event_driven": True,
+            "channel_slots": 4,
+            "weights": {
+                "waiting": 1.0,
+                "interruption": 2.0,
+                "latency": 0.1,
+                "rejection": 0.0,
+                "switch": 0.0,
+                "pat_start": 0.0,
+                "invalid": 0.0,
+            },
+        },
+    }
+    cfg = TrainConfig(
+        rollout_steps=6,
+        updates=2,
+        epochs=1,
+        num_minibatches=2,
+        hidden_dim=16,
+        arch="r3_hetero",
+        btrdr_candidates=True,
+        bc_warmup_steps=0,
+        critic_warmup_updates=0,
+        train_switch_weight=0.5,
+        train_switch_exempt_proactive_s=15.0,
+        btrdr_residual_prior=3.0,
+        safe_keep_min_life_s=15.0,
+        device="cpu",
+    )
+    out_dir = tmp_path / "mon_res"
+    summary = train_parallel_mappo(raw_config, cfg, out_dir, num_workers=2)
+    last = summary["last_update"]
+    assert last["batch_total_events"] == 12
+    assert last["batch_total_physical_s"] > 0.0
+    assert last["mean_event_dt_s"] == pytest.approx(
+        last["batch_total_physical_s"] / last["batch_total_events"]
+    )
+    assert last["raw_cost_per_physical_s"] >= 0.0
+    assert last["waiting_per_physical_s"] >= 0.0
+    assert last["interruption_per_physical_s"] >= 0.0
+    assert last["non_exempt_switch_penalty_per_physical_s"] >= 0.0
+    assert last["raw_cost_per_physical_s"] >= (
+        last["waiting_per_physical_s"] + last["interruption_per_physical_s"] - 1e-9
+    )
+
+    # 验证 sample_round 采集到的 old_log_prob 与 batched forward (prior_bonus=3.0) 数值一致
+    from leo_routing.learning.parallel import build_env_from_raw
+
+    env = build_env_from_raw(7, raw_config)
+    model = build_actor_critic(arch="r3_hetero", hidden_dim=16).eval()
+    ro = collect_rollout(env, model, 4, cfg, random.Random(17))
+    flat = [s for step_samples in ro.flow_samples for s in step_samples]
+    assert any(s.btrdr_ref_slot >= 0 for s in flat)
+    chunks = _prepare_actor_chunks(flat, torch.device("cpu"))
+    lps_list = []
+    with torch.no_grad():
+        for chunk in chunks:
+            logits, acts_t, _ = _forward_actor_chunk_masked_logits(
+                model, chunk, prior_bonus=cfg.btrdr_residual_prior
+            )
+            log_probs = logits - logits.logsumexp(dim=-1, keepdim=True)
+            lps_list.append(log_probs.gather(1, acts_t.unsqueeze(1)).squeeze(1))
+    batched_lps = torch.cat(lps_list, dim=0)
+    for sample, batched_lp in zip(flat, batched_lps.tolist()):
+        assert sample.old_log_prob == pytest.approx(batched_lp, abs=1e-5)
+
+
+def test_safe_keep_min_life_gate_and_residual_matches_btrdr():
+    """验证 τ_safe 门控仅对稳定在服流强制 KEEP，对临近断链流仍交由残差策略决策。"""
+    from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.trainer import sample_round
+
+    e_long = Edge(0, 0, 1, 0)
+    e_short = Edge(0, 1, 1, 1)
+    e_alt = Edge(0, 2, 1, 2)
+    env = RoutingEnv(
+        EnvConfig(
+            delta_t=1.0,
+            pat_duration=0.0,
+            lookahead=40.0,
+            max_paths=2,
+            max_hops=2,
+            event_driven=True,
+            channel_slots=2,
+            weights=CostWeights(),
+        ),
+        TestGeometry((e_long, e_short, e_alt), closes={e_long: 35.0, e_short: 4.0, e_alt: 35.0}),
+        ScriptedTraffic([task(0), task(1)]),
+    )
+    # 先让流 0 在长寿命边 e_long 上服役（min_life=35 > 15），流 1 在短寿命边 e_short 上服役（min_life=4 <= 15）
+    env.step({0: Action.route((e_long,)), 1: Action.route((e_short,))}, order=(0, 1))
+    from leo_routing.core.candidates import btrdr_candidate_snapshot
+
+    snap = btrdr_candidate_snapshot(
+        env.observe(),
+        processing_s=env.config.relay_processing_s,
+        max_paths=env.config.max_paths,
+        use_lookahead=True,
+        max_hops=env.config.max_hops,
+    )
+    model = build_actor_critic(arch="r3_hetero", hidden_dim=16).eval()
+    with torch.no_grad():
+        for layer in (model.actor_score, model.actor_keep_head[-1], model.actor_cancel_head[-1]):
+            layer.weight.zero_()
+            if layer.bias is not None:
+                layer.bias.zero_()
+
+    # 在安全阈值 τ_safe=15.0 + 残差先验 5.0 下确定性采样：流 0 走 only_keep 跳过路径，流 1 对齐 BTRDR 选择
+    order, actions, samples = sample_round(
+        env,
+        model,
+        snap,
+        random.Random(17),
+        "arrival",
+        deterministic=True,
+        use_lookahead=True,
+        btrdr_residual_prior=5.0,
+        btrdr_proactive_trigger_s=5.0,
+        safe_keep_min_life_s=15.0,
+    )
+    by_fid = {s.flow_id: s for s in samples}
+    assert by_fid[0].only_keep is True
+    assert actions[0] == Action.keep()
+    b_pol = BTRDRRandPolicy(order_seed=17, proactive_trigger_s=5.0)
+    _, b_acts = b_pol.select_ordered(env, snap)
+    assert actions[1] == b_acts[1]

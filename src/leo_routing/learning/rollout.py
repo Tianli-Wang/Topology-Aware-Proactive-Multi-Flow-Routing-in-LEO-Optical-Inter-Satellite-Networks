@@ -21,6 +21,14 @@ class Rollout:
     flow_samples: list[list] = field(default_factory=list)
     round_decode_ms: list[float] = field(default_factory=list)
     candidate_gen_ms: list[float] = field(default_factory=list)
+    # 物理时间成本分解与事件密度统计（跨所有 worker 求和后归一化，消除 Δt 漂移误导）
+    batch_events: int = 0
+    batch_physical_s: float = 0.0
+    raw_cost_sum: float = 0.0
+    waiting_cost_sum: float = 0.0
+    interruption_cost_sum: float = 0.0
+    latency_cost_sum: float = 0.0
+    non_exempt_switch_penalty_sum: float = 0.0
 
 
 def continuous_time_gae(

@@ -551,6 +551,8 @@ class HeteroFlowActorCritic(nn.Module):
         mask: torch.Tensor,
         *,
         _is_local: bool = False,
+        prior_slot: int = -1,
+        prior_bonus: float = 0.0,
     ) -> Categorical:
         """按式(31)–(32)为指定流计算带物理可行性掩码的条件动作概率分布。"""
         if (
@@ -577,6 +579,10 @@ class HeteroFlowActorCritic(nn.Module):
             logit_parts.append(path_scores)
 
         logits = torch.cat(logit_parts, dim=0)
+        if prior_bonus != 0.0 and 0 <= prior_slot < logits.shape[0]:
+            # 在基线参考动作槽注入先验偏置 β0，实现基线引导的残差策略分布
+            logits = logits.clone()
+            logits[prior_slot] = logits[prior_slot] + float(prior_bonus)
         return Categorical(logits=logits.masked_fill(~mask.to(device), -torch.inf))
 
 
