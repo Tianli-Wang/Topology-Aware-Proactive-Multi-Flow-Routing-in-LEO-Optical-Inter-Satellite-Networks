@@ -66,3 +66,41 @@ def test_studio_job_merges_training_history_and_deduplicates(tmp_path, monkeypat
     assert job["history"] == [row]
     assert job["metrics"] == row
     assert job["reward_history"] == [row["mean_reward"]]
+
+
+def test_eval_studio_job_loads_eval_summary(tmp_path, monkeypatch):
+    monkeypatch.setattr(external_runs, "ROOT", tmp_path)
+    monkeypatch.setattr(external_runs, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(external_runs.psutil, "process_iter", lambda *_: [])
+    eval_dir = tmp_path / "outputs" / "studio_jobs" / "eval_job1"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "status.json").write_text(
+        json.dumps(
+            {
+                "name": "Heavy 600s Eval",
+                "kind": "eval",
+                "pid": 999998,
+                "started": 300.0,
+                "finished": 500.0,
+                "workers": 30,
+                "status": "COMPLETED",
+                "completed": 30,
+                "total": 30,
+            }
+        ),
+        encoding="utf8",
+    )
+    (eval_dir / "main_perf_summary.csv").write_text(
+        "method,n_seeds,hit_max_steps_runs,cost_per_physical_second_mean,waiting_flow_seconds_mean,interruption_flow_seconds_mean,switches_mean,compute_delay_total_s_mean,completion_rate_mean,mean_step_wall_ms_mean,elapsed_seconds_mean,invalid_mean\n"
+        "btrdr_rand,5,0,75.082,17505.4,3000.2,165.9,0.0,0.9136,117.8,420.5,0.0\n"
+        "hetero_mappo,5,0,74.310,15722.6,3726.3,5345.1,0.0,0.9139,227.3,759.3,0.0\n",
+        encoding="utf-8-sig",
+    )
+    items = external_runs.active(include_recent=True)
+    assert len(items) == 1
+    job = items[0]
+    assert job["kind"] == "eval"
+    assert len(job["eval_summary"]) == 2
+    assert job["eval_summary"][0]["method"] == "btrdr_rand"
+    assert job["eval_summary"][0]["n_seeds"] == 5
+    assert abs(job["eval_summary"][1]["cost_per_physical_second_mean"] - 74.310) < 1e-6

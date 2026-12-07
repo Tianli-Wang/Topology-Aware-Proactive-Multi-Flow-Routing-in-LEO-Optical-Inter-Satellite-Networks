@@ -62,7 +62,9 @@ function App() {
   const [busyAction, setBusyAction] = useState("");
   const [draftSpec, setDraftSpec] = useState<Dict | null>(null);
   const [evalCkpt, setEvalCkpt] = useState("");
-  const [cliOutput, selectCli] = useState("");
+  const [cliOutput, selectCli] = useState(
+    () => sessionStorage.getItem("studio.cli." + STORAGE_SCOPE) || "",
+  );
   const [logAutoRefresh, setLogAutoRefresh] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -92,13 +94,26 @@ function App() {
     sessionStorage.setItem("studio.run." + STORAGE_SCOPE, id);
   }, [id]);
 
+  useEffect(() => {
+    sessionStorage.setItem("studio.cli." + STORAGE_SCOPE, cliOutput);
+  }, [cliOutput]);
+
   // 监控页还包含近期结束的 CLI 任务；其他页面继续使用托管实验 ID 调用 API。
   const isMonitor = page === "Training Monitor";
   const external = useExternalJobs(isMonitor);
   const run = runs.find((r) => r.id === id);
+  // Training Monitor 默认优先选中带有训练曲线的 CLI 训练任务，避免落到无曲线的评估卡上。
+  const cliTrainJobs = external.jobs.filter((job) => job.kind !== "eval");
+  const cliEvalJobs = external.jobs.filter((job) => job.kind === "eval");
+  const defaultCliJob =
+    cliTrainJobs.find(
+      (job) => (job.history?.length ?? 0) > 0 || Boolean(job.total_updates),
+    ) ??
+    cliTrainJobs[0] ??
+    external.jobs[0];
   const cliJob = isMonitor
     ? external.jobs.find((job) => job.output === cliOutput) ??
-      (run ? undefined : external.jobs[0])
+      (run ? undefined : defaultCliJob)
     : undefined;
   const selectedStatus = cliJob
     ? cliJob.status ?? (cliJob.pid ? "RUNNING" : "COMPLETED")
@@ -341,11 +356,35 @@ function App() {
                 {r.name} · {isMonitor && "Studio · "}{r.id.slice(0, 8)} ({r.status})
               </option>
             ))}
-            {isMonitor && external.jobs.map((job) => (
-              <option key={job.output} value={"cli:" + job.output}>
-                {job.kind ? job.name : job.method + " · " + job.output.split("/").slice(-4).join("/")} · CLI ({job.status ?? (job.pid ? "RUNNING" : "COMPLETED")})
-              </option>
-            ))}
+            {isMonitor && cliTrainJobs.length > 0 && (
+              <optgroup label="CLI 训练任务（含曲线）">
+                {cliTrainJobs.map((job) => {
+                  const statusText = job.status ?? (job.pid ? "RUNNING" : "COMPLETED");
+                  const histCount = job.history?.length ?? 0;
+                  const label = job.kind
+                    ? job.name
+                    : job.method + " · " + job.output.split("/").slice(-4).join("/");
+                  return (
+                    <option key={job.output} value={"cli:" + job.output}>
+                      [训练{histCount ? `·${histCount}轮` : ""}] {label} ({statusText})
+                    </option>
+                  );
+                })}
+              </optgroup>
+            )}
+            {isMonitor && cliEvalJobs.length > 0 && (
+              <optgroup label="CLI 评估任务（600 s 对比评测）">
+                {cliEvalJobs.map((job) => {
+                  const statusText = job.status ?? (job.pid ? "RUNNING" : "COMPLETED");
+                  const prog = job.total ? `·${job.completed ?? 0}/${job.total}` : "";
+                  return (
+                    <option key={job.output} value={"cli:" + job.output}>
+                      [评估{prog}] {job.name} ({statusText})
+                    </option>
+                  );
+                })}
+              </optgroup>
+            )}
           </select>
           <b className="device-pill">
             {(cliJob ? cliJob.device : run?.config?.training?.device) || "—"}

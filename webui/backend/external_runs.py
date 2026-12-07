@@ -63,6 +63,54 @@ def _find_training_output(state: dict, proc: psutil.Process | None, roots: set[P
     return None
 
 
+EVAL_SUMMARY_FIELDS = (
+    "n_seeds",
+    "hit_max_steps_runs",
+    "cost_per_physical_second_mean",
+    "waiting_flow_seconds_mean",
+    "interruption_flow_seconds_mean",
+    "switches_mean",
+    "compute_delay_total_s_mean",
+    "completion_rate_mean",
+    "mean_step_wall_ms_mean",
+    "elapsed_seconds_mean",
+    "invalid_mean",
+)
+
+
+def _read_eval_summary(folder: Path) -> list[dict]:
+    """读取独立 eval 任务生成的 main_perf_summary.csv，供前端展示方法对比表。"""
+    summary_path = folder / "main_perf_summary.csv"
+    try:
+        if (
+            not summary_path.is_file()
+            or summary_path.resolve() != summary_path
+            or summary_path.stat().st_size > 512 * 1024
+        ):
+            return []
+        rows = []
+        with summary_path.open(encoding="utf-8-sig", newline="") as stream:
+            for raw in csv.DictReader(stream):
+                method = (raw.get("method") or "").strip()
+                if not method:
+                    continue
+                item: dict = {"method": method}
+                for key in EVAL_SUMMARY_FIELDS:
+                    val = raw.get(key)
+                    if val is None or val == "":
+                        item[key] = None
+                        continue
+                    try:
+                        num = float(val)
+                        item[key] = int(num) if key in ("n_seeds", "hit_max_steps_runs") and num.is_integer() else num
+                    except ValueError:
+                        item[key] = val
+                rows.append(item)
+        return rows
+    except (OSError, ValueError):
+        return []
+
+
 def monitored_simulations(include_recent, roots: set[Path] | None = None):
     """读取可信项目下的任务状态，按进程启动时刻识别退出或重用的 PID。"""
     if roots is None:
@@ -104,11 +152,15 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
             )
             if training_output is not None:
                 job["training_output"] = training_output
+            if state.get("kind") == "eval":
+                eval_summary = _read_eval_summary(manifest.parent)
+                if eval_summary:
+                    job["eval_summary"] = eval_summary
             (active_jobs if status == "RUNNING" else recent_jobs).append(job)
         except (OSError, ValueError, TypeError, KeyError, psutil.Error):
             continue
     if include_recent:
-        active_jobs.extend(sorted(recent_jobs, key=lambda j: j["started"], reverse=True)[:8])
+        active_jobs.extend(sorted(recent_jobs, key=lambda j: j["started"], reverse=True)[:12])
     return active_jobs
 
 

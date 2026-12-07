@@ -21,6 +21,7 @@ export type ExternalJob = {
   total?: number | null;
   error?: string;
   training_output?: string;
+  eval_summary?: Record<string, string | number | null>[];
 };
 
 /** 定时轮询外部命令行启动的 Phase 3 训练任务，供 Dashboard 与 Monitor 共享使用。 */
@@ -98,6 +99,97 @@ export function ExternalRuns({
                   <p className="muted-note">轨迹 {j.completed ?? 0} / {j.total}</p>
                 </>
               ) : null}
+              {j.eval_summary && j.eval_summary.length > 0 ? (() => {
+                const costs = j.eval_summary
+                  .map((r) => Number(r.cost_per_physical_second_mean))
+                  .filter((v) => Number.isFinite(v));
+                const bestCost = costs.length ? Math.min(...costs) : null;
+                const maxCost = costs.length ? Math.max(...costs) : null;
+                const fmt = (v: unknown, digits = 2) =>
+                  typeof v === "number" && Number.isFinite(v) ? v.toFixed(digits) : "—";
+                return (
+                  <div className="table-scroll" style={{ marginTop: 12 }}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>方法</th>
+                          <th>cost/s</th>
+                          <th>相对对比</th>
+                          <th>waiting (s)</th>
+                          <th>interruption (s)</th>
+                          <th>switches</th>
+                          <th>compute_delay (s)</th>
+                          <th>完成率</th>
+                          <th>step_ms</th>
+                          <th>n_seeds</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {j.eval_summary.map((row) => {
+                          const method = String(row.method ?? "");
+                          const cost = Number(row.cost_per_physical_second_mean);
+                          const isBest =
+                            bestCost !== null &&
+                            Number.isFinite(cost) &&
+                            Math.abs(cost - bestCost) < 1e-9;
+                          const pct =
+                            maxCost && Number.isFinite(cost) && maxCost > 0
+                              ? Math.min(100, (cost / maxCost) * 100)
+                              : 0;
+                          const comp = row.completion_rate_mean;
+                          return (
+                            <tr
+                              key={method}
+                              style={
+                                isBest
+                                  ? { background: "rgba(34, 197, 94, 0.12)" }
+                                  : undefined
+                              }
+                            >
+                              <td>
+                                <strong>{method}</strong>
+                                {isBest ? " ★" : ""}
+                              </td>
+                              <td>
+                                <strong>{fmt(row.cost_per_physical_second_mean, 3)}</strong>
+                              </td>
+                              <td style={{ minWidth: 110 }}>
+                                <div
+                                  style={{
+                                    height: 8,
+                                    borderRadius: 4,
+                                    background: "rgba(148, 163, 184, 0.18)",
+                                    overflow: "hidden",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      width: `${pct.toFixed(1)}%`,
+                                      height: "100%",
+                                      background: isBest ? "#34d399" : "#65d7df",
+                                    }}
+                                  />
+                                </div>
+                              </td>
+                              <td>{fmt(row.waiting_flow_seconds_mean, 1)}</td>
+                              <td>{fmt(row.interruption_flow_seconds_mean, 1)}</td>
+                              <td>{fmt(row.switches_mean, 1)}</td>
+                              <td>{fmt(row.compute_delay_total_s_mean, 1)}</td>
+                              <td>
+                                {typeof comp === "number" && Number.isFinite(comp)
+                                  ? `${(comp * 100).toFixed(2)}%`
+                                  : "—"}
+                              </td>
+                              <td>{fmt(row.mean_step_wall_ms_mean, 1)}</td>
+                              <td>{row.n_seeds ?? "—"}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              })() : null}
               {j.error && <p role="alert">{j.error}</p>}
               <details className="path-details">
                 <summary>服务器输出目录</summary>
@@ -127,6 +219,7 @@ export function ExternalRuns({
             </p>
             {monitor ? (
               <MetricGrid
+                key={j.output}
                 rows={j.history ?? []}
                 evaluations={j.evaluations ?? []}
               />
