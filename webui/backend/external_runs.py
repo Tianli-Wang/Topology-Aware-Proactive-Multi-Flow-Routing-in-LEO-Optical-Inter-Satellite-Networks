@@ -1,7 +1,7 @@
 """只读发现同一账户在受信项目目录启动的 Phase 3 CLI 训练。"""
 
-import json
 import csv
+import json
 import os
 from pathlib import Path
 
@@ -13,8 +13,60 @@ router = APIRouter()
 SOURCE = "Topology-Aware-Proactive-Multi-Flow-Routing-in-LEO-Optical-Inter-Satellite-Networks"
 
 
-def monitored_simulations(include_recent):
+def _cli_option(argv: list[str], key: str) -> str | None:
+    """从命令行参数中提取选项值，兼容 --key val 与 --key=val。"""
+    for idx, token in enumerate(argv):
+        if token == key and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if token.startswith(f"{key}="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def _valid_output_path(raw: str | Path, base_dir: Path, roots: set[Path]) -> str | None:
+    """校验训练输出目录必须落在受信根路径的 outputs 目录下。"""
+    try:
+        resolved = (base_dir / raw).resolve()
+    except OSError:
+        return None
+    for root in roots:
+        if resolved.is_relative_to(root / "outputs"):
+            return str(resolved)
+    return None
+
+
+def _find_training_output(state: dict, proc: psutil.Process | None, roots: set[Path]) -> str | None:
+    """解析 studio_jobs 关联的训练输出目录：优先读 manifest，其次从运行中子进程命令行提取。"""
+    recorded = state.get("training_output")
+    if isinstance(recorded, str) and recorded:
+        for root in roots:
+            valid = _valid_output_path(recorded, root, roots)
+            if valid is not None:
+                return valid
+    if proc is not None:
+        candidates = [proc]
+        try:
+            candidates.extend(proc.children(recursive=False))
+        except psutil.Error:
+            pass
+        for p in candidates:
+            try:
+                argv = p.cmdline()
+                out_val = _cli_option(argv, "--output")
+                if not out_val:
+                    continue
+                valid = _valid_output_path(out_val, Path(p.cwd()).resolve(), roots)
+                if valid is not None:
+                    return valid
+            except (psutil.Error, OSError, ValueError):
+                continue
+    return None
+
+
+def monitored_simulations(include_recent, roots: set[Path] | None = None):
     """读取可信项目下的任务状态，按进程启动时刻识别退出或重用的 PID。"""
+    if roots is None:
+        roots = {ROOT.resolve(), (ROOT.parent / SOURCE).resolve(), PROJECT_ROOT.resolve()}
     base = PROJECT_ROOT / "outputs" / "studio_jobs"
     active_jobs, recent_jobs = [], []
     for manifest in base.glob("*/status.json"):
@@ -29,23 +81,29 @@ def monitored_simulations(include_recent):
                 if label:
                     state["name"] = label
             status = state["status"]
+            live_proc = None
             if status == "RUNNING":
                 try:
                     proc = psutil.Process(state["pid"])
                     if abs(proc.create_time() - state["started"]) > 0.1 or proc.status() == psutil.STATUS_ZOMBIE:
                         status = "FAILED"
+                    else:
+                        live_proc = proc
                 except (psutil.NoSuchProcess, psutil.ZombieProcess):
                     status = "FAILED"
                 if status == "FAILED":
                     state["error"] = "任务进程已退出，未写入最终状态"
+            training_output = _find_training_output(state, live_proc, roots)
             job = dict(
                 state,
                 status=status,
                 output=str(manifest.parent),
-                method="Phase 3",
+                method=state.get("method") or "Phase 3",
                 metrics={},
                 pid=state["pid"] if status == "RUNNING" else None,
             )
+            if training_output is not None:
+                job["training_output"] = training_output
             (active_jobs if status == "RUNNING" else recent_jobs).append(job)
         except (OSError, ValueError, TypeError, KeyError, psutil.Error):
             continue
@@ -74,7 +132,7 @@ def latest_updates(path):
 @router.get("/api/runs/external/active")
 def active(include_recent: bool = False):
     """仅识别原生模块的 train 子命令，不接受客户端传入进程号或文件路径。"""
-    roots = {ROOT.resolve(), (ROOT.parent / SOURCE).resolve()}
+    roots = {ROOT.resolve(), (ROOT.parent / SOURCE).resolve(), PROJECT_ROOT.resolve()}
     jobs = []
     for proc in psutil.process_iter(["name"]):
         if not (proc.info["name"] or "").lower().startswith("python"):
@@ -90,16 +148,20 @@ def active(include_recent: bool = False):
                 continue
 
             def value(key):
-                return argv[argv.index(key) + 1] if key in argv else None
+                return _cli_option(argv, key)
 
-            output = (cwd / value("--output")).resolve()
+            out_arg = value("--output")
+            cfg_arg = value("--config")
+            if not out_arg or not cfg_arg:
+                continue
+            output = (cwd / out_arg).resolve()
             if not output.is_relative_to(cwd / "outputs"):
                 continue
             log = (output / "training.jsonl").resolve()
             history = (
                 latest_updates(log) if log.parent == output and log.is_file() else []
             )
-            config = (cwd / value("--config")).resolve()
+            config = (cwd / cfg_arg).resolve()
             if not config.is_relative_to(cwd / "configs") or config.suffix != ".json":
                 continue
             train = json.loads(config.read_text(encoding="utf8")).get("training", {})
@@ -115,6 +177,7 @@ def active(include_recent: bool = False):
                     output=str(output),
                     metrics=history[-1] if history else {},
                     reward_history=[r.get("mean_reward") for r in history],
+                    history=history,
                 )
             )
         except (psutil.Error, OSError, TypeError, ValueError, IndexError):
@@ -157,6 +220,8 @@ def active(include_recent: bool = False):
             job["history"] = (
                 latest_updates(log) if log.resolve() == log and log.is_file() else []
             )
+            if "reward_history" not in job:
+                job["reward_history"] = [r.get("mean_reward") for r in job["history"]]
             job["evaluations"] = []
             # 仅使用同实验、同训练种子、同方法的标准配对评估；其他协议单独存储。
             if folder.parents[1].name != "train" or not folder.name.startswith("seed_"):
@@ -178,4 +243,40 @@ def active(include_recent: bool = False):
                                 )
                 except (OSError, ValueError):
                     pass
-    return monitored_simulations(include_recent) + jobs
+
+    # 将 studio_jobs 训练卡与对应的 phase3 train 记录合并去重，单张卡片同时展示进度状态与训练曲线。
+    monitored = monitored_simulations(include_recent, roots)
+    jobs_by_output = {j["output"]: j for j in jobs}
+    merged_outputs: set[str] = set()
+    for m in monitored:
+        target = m.get("training_output")
+        if not target:
+            continue
+        matched = jobs_by_output.get(target)
+        if matched is not None:
+            for key in ("metrics", "reward_history", "history", "evaluations", "total_updates", "device"):
+                if key in matched:
+                    m[key] = matched[key]
+            if "reward_history" not in m:
+                m["reward_history"] = [r.get("mean_reward") for r in (m.get("history") or [])]
+            if matched.get("method"):
+                m["method"] = matched["method"]
+            merged_outputs.add(target)
+        else:
+            folder = Path(target)
+            log = folder / "training.jsonl"
+            if log.is_file() and log.resolve() == log:
+                hist = latest_updates(log)
+                m["history"] = hist
+                m["metrics"] = hist[-1] if hist else {}
+                m["reward_history"] = [r.get("mean_reward") for r in hist]
+                summary_path = folder / "summary.json"
+                if summary_path.is_file() and summary_path.resolve() == summary_path:
+                    try:
+                        summary = json.loads(summary_path.read_text(encoding="utf8"))
+                        m["total_updates"] = summary.get("config", {}).get("updates")
+                        m["device"] = summary.get("resolved_device")
+                    except (OSError, ValueError):
+                        pass
+
+    return monitored + [j for j in jobs if j["output"] not in merged_outputs]

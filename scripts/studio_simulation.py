@@ -10,6 +10,16 @@ import time
 import psutil
 
 
+def _extract_cli_option(argv: list[str], flag: str) -> str | None:
+    """从子命令参数列表中提取指定选项值，兼容 --flag val 与 --flag=val。"""
+    for idx, token in enumerate(argv):
+        if token == flag and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if token.startswith(f"{flag}="):
+            return token.split("=", 1)[1]
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, default=Path.cwd())
@@ -52,6 +62,20 @@ def main():
         if not methods:
             parser.error("eval 需要 --checkpoint 或 --include-btrdr-rand")
 
+    project_root = args.project.resolve()
+    command = []
+    training_output = None
+    command_method = None
+    if args.kind == "command":
+        # 在写入初始状态前解析子命令的 --output 与 --method，便于 WebUI 直接关联训练曲线。
+        command = args.argv[1:] if args.argv[0] == "--" else args.argv
+        out_val = _extract_cli_option(command, "--output")
+        if out_val:
+            resolved_out = (project_root / out_val).resolve()
+            if resolved_out.is_relative_to(project_root / "outputs"):
+                training_output = str(resolved_out)
+        command_method = _extract_cli_option(command, "--method")
+
     total_eval_runs = (
         len(methods) * len(args.seeds) * len(args.order_seeds) if args.kind == "eval" else None
     )
@@ -60,7 +84,7 @@ def main():
         if args.workers is not None
         else min(30, total_eval_runs or 1, os.cpu_count() or 1)
     )
-    folder = args.project.resolve() / "outputs" / "studio_jobs" / args.job
+    folder = project_root / "outputs" / "studio_jobs" / args.job
     folder.mkdir(parents=True)
     state = {
         "name": args.name,
@@ -72,6 +96,10 @@ def main():
         "completed": 0,
         "total": total_eval_runs,
     }
+    if training_output is not None:
+        state["training_output"] = training_output
+    if command_method:
+        state["method"] = command_method
 
     def publish(**values):
         # 原子替换保证 WebUI 轮询期间只能读到完整的状态文件。
@@ -102,7 +130,6 @@ def main():
             write_eval_outputs(report, folder)
         else:
             # 完整仿真脚本沿用原 CLI 和日志，工作台跟踪其实际退出状态。
-            command = args.argv[1:] if args.argv[0] == "--" else args.argv
             subprocess.run(command, check=True)
     except BaseException as error:
         publish(status="FAILED", finished=time.time(), error=f"{type(error).__name__}: {error}")
