@@ -69,7 +69,7 @@ def toy(actors, train, preview_wait):
     return reports
 
 
-def heavy(raw, spec, seed, weights, preview_wait):
+def heavy(raw, spec, seed, weights, preview_wait, audit=None):
     """每个独立业务种子预设四个采样时刻，向后取首个具备同边交互机会的新流。"""
     cf._configure_worker_threads()
     a = PeerActor(7)
@@ -111,40 +111,61 @@ def heavy(raw, spec, seed, weights, preview_wait):
                         logits = a.logits(g, fid, acts, base)
                         picks = a.choices(x, logits, preview_wait=preview_wait)
                         picks["btrdr"] = 0
-                        copies = []
-                        for rep in range(4):
-                            # 同一复制内所有方法面对完全相同的外生业务与 PAT 盐值。
-                            fork, _ = future_env(
-                                env, 20000000000 + seed * 1000 + len(rows) * 10 + rep
-                            )
-                            vals = {
-                                k: cf.run_counterfactual_branch(
-                                    fork,
+                        if audit is not None:
+                            rows.append(
+                                audit(
+                                    env,
                                     w,
                                     order,
                                     idx,
                                     prefix,
                                     fid,
-                                    acts[k],
-                                    order_seed=17,
-                                )["c_60"]
-                                for k in set(picks.values())
-                            }
-                            copies.append(
-                                {m: vals[0] - vals[k] for m, k in picks.items()}
+                                    peers,
+                                    acts,
+                                    legal,
+                                    x,
+                                    logits,
+                                    picks,
+                                    seed,
+                                    len(rows),
+                                )
                             )
-                        rows.append(
-                            dict(
-                                time=env.time,
-                                fid=fid,
-                                peers=peers,
-                                features=x.tolist(),
-                                choices=picks,
-                                old_logits=logits.tolist(),
-                                actions=[cf.action_label(t, legal) for t in acts],
-                                copies=copies,
+                        else:
+                            copies = []
+                            for rep in range(4):
+                                # 同一复制内所有方法面对完全相同的外生业务与 PAT 盐值。
+                                fork, _ = future_env(
+                                    env,
+                                    20000000000 + seed * 1000 + len(rows) * 10 + rep,
+                                )
+                                vals = {
+                                    k: cf.run_counterfactual_branch(
+                                        fork,
+                                        w,
+                                        order,
+                                        idx,
+                                        prefix,
+                                        fid,
+                                        acts[k],
+                                        order_seed=17,
+                                    )["c_60"]
+                                    for k in set(picks.values())
+                                }
+                                copies.append(
+                                    {m: vals[0] - vals[k] for m, k in picks.items()}
+                                )
+                            rows.append(
+                                dict(
+                                    time=env.time,
+                                    fid=fid,
+                                    peers=peers,
+                                    features=x.tolist(),
+                                    choices=picks,
+                                    old_logits=logits.tolist(),
+                                    actions=[cf.action_label(t, legal) for t in acts],
+                                    copies=copies,
+                                )
                             )
-                        )
                         print(
                             f"seed={seed} state={len(rows)} time={env.time:.2f}",
                             flush=True,
