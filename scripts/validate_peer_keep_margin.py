@@ -15,6 +15,7 @@ import torch
 import counterfactual_replay as cf
 from cf_multifuture import future_env
 from validate_peer_residual import heavy
+from leo_routing.learning.peer_service_preview import preview_cost
 
 
 def keep_margin(x, choice):
@@ -99,11 +100,31 @@ def audit(
     picks,
     seed,
     state,
+    service_window=False,
 ):
     k = picks["learned"]
     labels = [cf.action_label(a, legal) for a in acts]
     margin = keep_margin(x, k)
     picks["gated"] = gated(k, labels[k], margin, threshold)
+    window = {}
+    if service_window:
+        picks["window_wait"] = picks["window_joint"] = k
+        if k and labels[k] == "KEEP":
+            baseline, before = preview_cost(env, w, fid, peers, acts[0])
+            proposal, after = preview_cost(env, w, fid, peers, acts[k])
+            # 两个版本共享同一份预约与释放预览，只切换目标中是否含首次失路代价。
+            wait_margin = sum(r["wait"] for r in before.values()) - sum(
+                r["wait"] for r in after.values()
+            )
+            joint_margin = baseline - proposal
+            picks["window_wait"] = gated(k, labels[k], wait_margin, 0.0)
+            picks["window_joint"] = gated(k, labels[k], joint_margin, 0.0)
+            window = dict(
+                wait_margin=wait_margin,
+                joint_margin=joint_margin,
+                baseline=before,
+                proposal=after,
+            )
     paired = []
     for rep in range(4):
         # 所有动作共享一份重抽的未来，每个状态的四份未来互相独立。
@@ -127,6 +148,7 @@ def audit(
         choices=picks,
         margin=margin,
         features=x.tolist(),
+        window=window,
         copies=paired,
     )
 
@@ -135,13 +157,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--development", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--service-window",
+        action="store_true",
+        help="对比寿命感知预约预览的等待目标和等待加中断目标",
+    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     threshold, scores = calibrate(args.development)
     weights = json.loads((args.development / "weights.json").read_text())["7"]
-    seeds = list(range(321, 331))
+    seeds = list(range(341, 351) if args.service_window else range(321, 331))
     plan = dict(
-        threshold=threshold, development_gains=scores, seeds=seeds, weights=weights
+        threshold=threshold,
+        development_gains=scores,
+        seeds=seeds,
+        weights=weights,
+        service_window=args.service_window,
+        service_window_threshold=0.0 if args.service_window else None,
     )
     (args.output / "protocol.json").write_text(json.dumps(plan, indent=2))
     print(f"[1/11] 开发集阈值已冻结：{threshold:g} 流秒", flush=True)
@@ -157,7 +189,13 @@ def main():
     ):
         jobs = {
             pool.submit(
-                heavy, raw, table.spec, s, weights, True, partial(audit, threshold)
+                heavy,
+                raw,
+                table.spec,
+                s,
+                weights,
+                True,
+                partial(audit, threshold, service_window=args.service_window),
             ): s
             for s in seeds
         }

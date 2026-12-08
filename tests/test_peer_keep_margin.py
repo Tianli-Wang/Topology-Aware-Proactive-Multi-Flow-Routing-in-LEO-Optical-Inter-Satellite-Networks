@@ -1,5 +1,6 @@
 """检验主动 KEEP 阈值边界，以及成本拆分覆盖后到业务和失路流。"""
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,3 +52,32 @@ def test_replay_attributes_cost_without_double_counting(monkeypatch):
         other_interruption=0.0,
         other_cost_terms=1.0,
     )
+
+
+def test_service_window_distinguishes_completion_loss_and_pat_timeout():
+    from leo_routing.learning.peer_service_preview import service_window
+
+    # 刚好传完不算中断，PAT 恰好赶不上失效也没有在服区间。
+    assert service_window(2, 6, 4, 60) == (2, 6, False)
+    assert service_window(2, 6, 5, 60) == (2, 6, True)
+    assert service_window(6, 6, 5, 60) == (6, 6, False)
+    assert service_window(57, 65, 9, 60) == (57, 60, False)
+
+
+def test_preview_releases_last_slot_when_route_expires(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from cf_same_edge_slots import fixture, snap_with_routes
+    from leo_routing.core.models import Action
+    from leo_routing.learning.peer_service_preview import preview_cost
+
+    env, routes = fixture(3, None)
+    w = snap_with_routes(env, routes)
+    action = Action.route(routes[0][0])
+    _, before = preview_cost(env, w, 0, [1], action)
+    # A 的独占首跳先失效，同边瓶颈本身仍可用。B 应在失效时获得末槽。
+    changed = replace(w, future_lifetime={**w.future_lifetime, action.path[0]: 5.0})
+    _, after = preview_cost(env, changed, 0, [1], action)
+    assert before[1]["wait"] == 12.0
+    assert after[1]["wait"] == 5.0
+    assert after[0]["breaks"] and after[0]["interruption"] > 0
+    assert not env.flows[0].target_path and not w.flows[1].target_path
