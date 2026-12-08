@@ -108,6 +108,8 @@ class TrainConfig:
     safe_keep_min_life_s: float | None = None
     # 训练期跳过仅有唯一合法动作（num_valid == 1）的流：其 Actor 梯度严格为 0，省去构图/推理/IPC/反传开销
     skip_forced_actor_samples: bool = True
+    # R3 架构在训练采样与 BC/CF 阶段直接构造并保存单流数学等价局部依赖子图（保留全局 Critic 全图）
+    use_local_actor_graph: bool = True
     # 并行训练中使每个有真实选择的事件获得同等总优势权重。
     actor_equal_active_event_weight: bool = False
     # 反事实成对排序预训练数据路径与超参数（None 表示关闭）
@@ -218,6 +220,8 @@ class TrainConfig:
             raise ValueError("use_amp_bf16 必须是布尔值")
         if not isinstance(self.skip_forced_actor_samples, bool):
             raise ValueError("skip_forced_actor_samples 必须是布尔值")
+        if not isinstance(self.use_local_actor_graph, bool):
+            raise ValueError("use_local_actor_graph 必须是布尔值")
         if self.actor_equal_active_event_weight and (
             not self.skip_forced_actor_samples or self.clip_mode != "per_flow"
         ):
@@ -344,6 +348,7 @@ def sample_round(
     readiness_cache: dict | None = None,
     round_cache: RoundGraphCache | None = None,
     save_forced_graph: bool = True,
+    use_local_actor_graph: bool = True,
     decision_observer=None,
     btrdr_residual_prior: float = 0.0,
     btrdr_proactive_trigger_s: float = 5.0,
@@ -410,10 +415,11 @@ def sample_round(
         # 当唯一合法动作且处于确定性评估或无需保存强迫样本子图时，直接走无推理快路径
         forced = num_valid == 1 and (deterministic or not save_forced_graph)
         graph = initial_graph
+        sample_flow_index = index
+        # R3 在训练采样与评估阶段统一直出数学等价局部依赖子图（保留全图给轮首 Critic）
         use_direct_local = (
-            deterministic
+            use_local_actor_graph
             and not forced
-            and not save_forced_graph
             and getattr(model, "arch", None) == "r3_hetero"
             and round_cache.base is not None
             and not round_cache.topology_overflow
@@ -435,8 +441,8 @@ def sample_round(
             action_index = valid_flags.index(True)
             old_log_prob = 0.0
         elif use_direct_local:
-            # 评估阶段一步完成未决流过滤与 R3 局部子图直出，避免全图中间切片后再丢弃
-            graph, score_index = round_cache.build_local_substep_graph(
+            # 一步完成未决流过滤与 R3 局部子图直出，避免全图中间切片后再丢弃
+            graph, sample_flow_index = round_cache.build_local_substep_graph(
                 snapshot,
                 index,
                 allow_cancel=True,
@@ -447,14 +453,14 @@ def sample_round(
             )
             distribution = (
                 model.masked_distribution(
-                    graph, score_index, mask, _is_local=True, prior_slot=ref_slot, prior_bonus=btrdr_residual_prior
+                    graph, sample_flow_index, mask, _is_local=True, prior_slot=ref_slot, prior_bonus=btrdr_residual_prior
                 )
                 if btrdr_residual_prior != 0.0
-                else model.masked_distribution(graph, score_index, mask, _is_local=True)
+                else model.masked_distribution(graph, sample_flow_index, mask, _is_local=True)
             )
             choice = distribution.probs.argmax() if deterministic else distribution.sample()
             action_index = int(choice)
-            old_log_prob = float(distribution.log_prob(choice))
+            old_log_prob = float(distribution.log_prob(choice).detach())
         else:
             if actions:
                 graph = round_cache.build_substep_graph(
@@ -475,7 +481,7 @@ def sample_round(
             )
             choice = distribution.probs.argmax() if deterministic else distribution.sample()
             action_index = int(choice)
-            old_log_prob = float(distribution.log_prob(choice))
+            old_log_prob = float(distribution.log_prob(choice).detach())
 
         if decision_observer is not None:
             # 这里的可行性与分数已经包含前序流对端口与信道的占用。
@@ -505,7 +511,8 @@ def sample_round(
             FlowSample(
                 flow_id=fid,
                 graph=graph,
-                flow_index=index,
+                # 局部子图与全图分别写入对应的有效流节点下标，供后续 PPO 合批打分准确寻址
+                flow_index=sample_flow_index,
                 mask=mask,
                 action_index=action_index,
                 old_log_prob=old_log_prob,
@@ -598,6 +605,7 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
                 readiness_cache=step_readiness_cache,
                 round_cache=round_cache,
                 save_forced_graph=not cfg.skip_forced_actor_samples,
+                use_local_actor_graph=cfg.use_local_actor_graph,
                 btrdr_residual_prior=cfg.btrdr_residual_prior,
                 btrdr_proactive_trigger_s=cfg.btrdr_proactive_trigger_s,
                 safe_keep_min_life_s=cfg.safe_keep_min_life_s,

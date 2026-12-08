@@ -1595,3 +1595,292 @@ def test_cf_double_window_labels_and_unreplayed_actions():
                 + 0.1 * torch.softmax(torch.tensor([0., 3., -1.]) / 10, 0))
     torch.testing.assert_close(entry["target_probs"][:3], expected)
     assert entry["target_probs"][3] == 0
+
+
+
+@pytest.mark.parametrize("clip_mode", ["per_flow", "joint"])
+def test_stage1_local_graph_rollout_equivalence_across_ppo_bc_and_cf(clip_mode):
+    """验证随机训练采样、BC 与 CF 预训练启用局部子图直出后，与全图在动作、梯度和权重上严格等价。"""
+    from copy import deepcopy
+    from leo_routing.learning.batching import _forward_actor_chunk_masked_logits, _prepare_actor_chunks, pack_rollout_for_ipc
+    from leo_routing.learning.graph import build_hetero_graph
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import (
+        _bc_warmup_actor_from_btrdr,
+        _pretrain_actor_from_counterfactual,
+        update_mappo_from_rollouts,
+    )
+    from leo_routing.learning.trainer import collect_rollout, split_actor_critic_params
+
+    # 1) 构造 6 条并发流（>4 触发局部子图直出），覆盖同边共享 m^share、跨边终端争用 m^port 与 CANCEL 槽位
+    e_share = Edge(0, 0, 1, 0)
+    e_share_alt = Edge(0, 1, 1, 1)
+    e_port = Edge(0, 0, 2, 0)
+    e_cancel = Edge(2, 0, 3, 0)
+    e_other1 = Edge(4, 0, 5, 0)
+    e_other2 = Edge(5, 0, 6, 0)
+    flows = [
+        task(0, source=0, destination=1, data=30.0),
+        task(1, source=0, destination=1, data=30.0),
+        task(2, source=0, destination=2, data=30.0),
+        task(3, source=2, destination=3, data=30.0),
+        task(4, source=4, destination=5, data=30.0),
+        task(5, source=5, destination=6, data=30.0),
+    ]
+    cands = {
+        0: [(e_share,), (e_share_alt,)],
+        1: [(e_share,), (e_share_alt,)],
+        2: [(e_port,)],
+        3: [(e_cancel,)],
+        4: [(e_other1,)],
+        5: [(e_other2,)],
+    }
+
+    def _make_env():
+        env = make_round_env(
+            {e_share: 5.0, e_share_alt: 5.0, e_port: 5.0, e_cancel: 5.0, e_other1: 5.0, e_other2: 5.0},
+            flows=flows,
+            heartbeat=1.0,
+            slots=2,
+        )
+        # 预先让 flow 3 挂起一条在建 target_path，从而触发 CANCEL 动作槽位
+        init_actions = {fid: Action.keep() for fid in range(6)}
+        init_actions[3] = Action.route((e_cancel,))
+        env.step(init_actions, order=(0, 1, 2, 3, 4, 5))
+        raw_observe = env.observe
+        raw_step = env.step
+
+        def _attach_cands(snap):
+            snap.candidates = {fid: list(cands[fid]) for fid in snap.flows if fid in cands}
+            return snap
+
+        def _obs_with_cands():
+            return _attach_cands(raw_observe())
+
+        def _step_with_cands(*args, **kwargs):
+            res = raw_step(*args, **kwargs)
+            _attach_cands(res.snapshot)
+            return res
+
+        env.observe = _obs_with_cands
+        env.step = _step_with_cands
+        return env
+
+    torch.manual_seed(2026)
+    base_model = build_actor_critic(arch="r3_hetero", hidden_dim=16)
+    ref_model = deepcopy(base_model)
+
+    cfg_full = TrainConfig(
+        rollout_steps=3,
+        updates=1,
+        epochs=1,
+        num_minibatches=1,
+        hidden_dim=16,
+        order_mode="random",
+        order_seed=17,
+        arch="r3_hetero",
+        btrdr_candidates=False,
+        clip_mode=clip_mode,
+        btrdr_residual_prior=1.5,
+        skip_forced_actor_samples=True,
+        use_local_actor_graph=False,
+        bc_kl_coef=0.03,
+        use_amp_bf16=False,
+    )
+    cfg_local = TrainConfig(
+        rollout_steps=3,
+        updates=1,
+        epochs=1,
+        num_minibatches=1,
+        hidden_dim=16,
+        order_mode="random",
+        order_seed=17,
+        arch="r3_hetero",
+        btrdr_candidates=False,
+        clip_mode=clip_mode,
+        btrdr_residual_prior=1.5,
+        skip_forced_actor_samples=True,
+        use_local_actor_graph=True,
+        bc_kl_coef=0.03,
+        use_amp_bf16=False,
+    )
+
+    torch.manual_seed(99)
+    ro_full = collect_rollout(_make_env(), deepcopy(base_model), 3, cfg_full, random.Random(17))
+    torch.manual_seed(99)
+    ro_local = collect_rollout(_make_env(), deepcopy(base_model), 3, cfg_local, random.Random(17))
+
+    assert ro_full.rewards == pytest.approx(ro_local.rewards)
+    assert ro_full.values == pytest.approx(ro_local.values)
+    assert len(ro_full.graphs) == len(ro_local.graphs) == 3
+    for gf, gl in zip(ro_full.graphs, ro_local.graphs):
+        # 集中式全局 Critic 始终保留全图，不被局部裁剪
+        assert not gf.is_local_actor_graph
+        assert not gl.is_local_actor_graph
+        assert gf.flow_ids == gl.flow_ids
+
+    checked_local = 0
+    local_samples_flat = []
+    full_samples_flat = []
+    for ev_f, ev_l in zip(ro_full.flow_samples, ro_local.flow_samples):
+        assert len(ev_f) == len(ev_l)
+        for sf, sl in zip(ev_f, ev_l):
+            assert sf.flow_id == sl.flow_id
+            assert sf.action_index == sl.action_index
+            assert torch.equal(sf.mask, sl.mask)
+            assert sf.old_log_prob == pytest.approx(sl.old_log_prob, abs=1e-5)
+            if sf.graph is None:
+                assert sl.graph is None
+            else:
+                assert not sf.graph.is_local_actor_graph
+                assert sl.graph.is_local_actor_graph
+                assert sl.graph.flow_ids[sl.flow_index] == sl.flow_id
+                assert sl.graph.flow_features.shape[0] < sf.graph.flow_features.shape[0]
+                full_samples_flat.append(sf)
+                local_samples_flat.append(sl)
+                checked_local += 1
+    assert checked_local > 0
+
+    # 2) 验证单样本与合批前向推理的 logits / log_prob / entropy 一致性
+    chunks_f = _prepare_actor_chunks(full_samples_flat, torch.device("cpu"), chunk_size=32)
+    chunks_l = _prepare_actor_chunks(local_samples_flat, torch.device("cpu"), chunk_size=32)
+    with torch.no_grad():
+        logits_f, _, _ = _forward_actor_chunk_masked_logits(
+            base_model, chunks_f[0], prior_bonus=cfg_full.btrdr_residual_prior
+        )
+        logits_l, _, _ = _forward_actor_chunk_masked_logits(
+            base_model, chunks_l[0], prior_bonus=cfg_local.btrdr_residual_prior
+        )
+        torch.testing.assert_close(logits_l, logits_f, atol=1e-5, rtol=1e-5)
+        for idx_s, sl in enumerate(local_samples_flat):
+            dist_s = base_model.masked_distribution(
+                sl.graph, sl.flow_index, sl.mask, prior_slot=sl.btrdr_ref_slot, prior_bonus=cfg_local.btrdr_residual_prior
+            )
+            torch.testing.assert_close(dist_s.logits, torch.log_softmax(logits_l[idx_s, : sl.mask.shape[0]], dim=-1), atol=1e-5, rtol=1e-5)
+
+    # 3) 验证打包后 PPO 更新的损失及全部 Actor/Critic 反向梯度严格一致
+    packed_f = pack_rollout_for_ipc(ro_full, arch=cfg_full.arch, clip_mode=clip_mode, chunk_size=16)
+    packed_l = pack_rollout_for_ipc(ro_local, arch=cfg_local.arch, clip_mode=clip_mode, chunk_size=16)
+
+    def _run_ppo_with_grad_capture(packed, cfg):
+        m = deepcopy(base_model)
+        ap, cp = split_actor_critic_params(m)
+        ao = torch.optim.Adam(ap, lr=cfg.learning_rate)
+        co = torch.optim.Adam(cp, lr=cfg.learning_rate)
+        captured_grads = {}
+        hooks = []
+        for name, param in m.named_parameters():
+            def _make_hook(pname):
+                def _hook(grad):
+                    captured_grads[pname] = captured_grads.get(pname, 0.0) + grad.detach().clone()
+                return _hook
+            hooks.append(param.register_hook(_make_hook(name)))
+        try:
+            torch.manual_seed(77)
+            diag = update_mappo_from_rollouts(
+                m, ao, co, ap, cp, [packed], cfg, bc_ref_model=ref_model, bc_kl_coef=cfg.bc_kl_coef
+            )
+        finally:
+            for h in hooks:
+                h.remove()
+        return diag, captured_grads, m
+
+    diag_f, grads_f, model_f = _run_ppo_with_grad_capture(packed_f, cfg_full)
+    diag_l, grads_l, model_l = _run_ppo_with_grad_capture(packed_l, cfg_local)
+    for k in ("loss", "actor_loss", "value_loss", "entropy", "bc_kl", "actor_gradient_norm", "critic_gradient_norm"):
+        assert diag_l[k] == pytest.approx(diag_f[k], abs=1e-5, rel=1e-5)
+    assert set(grads_f) == set(grads_l)
+    for name in grads_f:
+        torch.testing.assert_close(grads_l[name], grads_f[name], atol=1e-5, rtol=1e-5)
+    for (_, pf), (_, pl) in zip(model_f.named_parameters(), model_l.named_parameters()):
+        torch.testing.assert_close(pl, pf, atol=1e-5, rtol=1e-5)
+
+    # 4) 验证 BC 预热在全图与局部图下损失与训后权重严格一致
+    raw_small = {
+        "scenario": {"kind": "small_constellation"},
+        "environment": {
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "lookahead": 20.0,
+            "max_paths": 4,
+            "max_hops": 6,
+            "allow_rejection": False,
+            "event_driven": True,
+            "channel_slots": 4,
+            "switch_protocol": "make_before_break",
+            "weights": {"waiting": 1.0, "interruption": 2.0, "latency": 0.1},
+        },
+    }
+    m_bc_f = deepcopy(base_model)
+    m_bc_l = deepcopy(base_model)
+    cfg_bc_f = TrainConfig(
+        seed=7, order_seed=17, arch="r3_hetero", hidden_dim=16,
+        warmup_seconds=15.0, bc_warmup_steps=16, bc_epochs=4,
+        use_local_actor_graph=False, use_amp_bf16=False,
+    )
+    cfg_bc_l = TrainConfig(
+        seed=7, order_seed=17, arch="r3_hetero", hidden_dim=16,
+        warmup_seconds=15.0, bc_warmup_steps=16, bc_epochs=4,
+        use_local_actor_graph=True, use_amp_bf16=False,
+    )
+    torch.manual_seed(55)
+    st_bc_f = _bc_warmup_actor_from_btrdr(
+        m_bc_f, split_actor_critic_params(m_bc_f)[0], raw_small, cfg_bc_f, torch.device("cpu")
+    )
+    torch.manual_seed(55)
+    st_bc_l = _bc_warmup_actor_from_btrdr(
+        m_bc_l, split_actor_critic_params(m_bc_l)[0], raw_small, cfg_bc_l, torch.device("cpu")
+    )
+    for k in ("n_samples", "n_keep", "n_route", "init_bc_loss", "final_bc_loss", "keep_acc", "route_acc"):
+        assert st_bc_l[k] == pytest.approx(st_bc_f[k], abs=1e-5, rel=1e-5)
+    for (_, pf), (_, pl) in zip(m_bc_f.named_parameters(), m_bc_l.named_parameters()):
+        torch.testing.assert_close(pl, pf, atol=1e-5, rtol=1e-5)
+
+    # 5) 验证 CF 反事实预训练在全图样本自动局部化下损失与权重严格一致
+    full_env = _make_env()
+    snap_cf = full_env.observe()
+    full_g = build_hetero_graph(snap_cf, allow_cancel=True, use_lookahead=True)
+    cf_items = []
+    for s_val in (101, 102):
+        for f_idx in (0, 1):
+            opts = full_g.actions[f_idx]
+            valid = [full_env.can_preview_action(snap_cf, full_g.flow_ids[f_idx], o) for o in opts]
+            r_slots = [idx for idx, ok in enumerate(valid) if ok]
+            if len(r_slots) >= 2:
+                cf_items.append(
+                    {
+                        "graph": full_g,
+                        "flow_index": f_idx,
+                        "mask": torch.tensor(valid, dtype=torch.bool),
+                        "btrdr_ref_slot": r_slots[0],
+                        "seed": s_val,
+                        "eval_actions": [
+                            {"slot": r_slots[0], "delta_c30": 0.0, "delta_c60": 0.0},
+                            {"slot": r_slots[1], "delta_c30": 8.0, "delta_c60": 10.0},
+                        ],
+                    }
+                )
+    m_cf_f = deepcopy(base_model)
+    m_cf_l = deepcopy(base_model)
+    cfg_cf_f = TrainConfig(
+        seed=7, arch="r3_hetero", hidden_dim=16, btrdr_residual_prior=1.0,
+        cf_pretrain_epochs=6, cf_pretrain_lr=2e-3, cf_kl_coef=0.05,
+        use_local_actor_graph=False, use_amp_bf16=False,
+    )
+    cfg_cf_l = TrainConfig(
+        seed=7, arch="r3_hetero", hidden_dim=16, btrdr_residual_prior=1.0,
+        cf_pretrain_epochs=6, cf_pretrain_lr=2e-3, cf_kl_coef=0.05,
+        use_local_actor_graph=True, use_amp_bf16=False,
+    )
+    torch.manual_seed(66)
+    st_cf_f = _pretrain_actor_from_counterfactual(
+        m_cf_f, split_actor_critic_params(m_cf_f)[0], cfg_cf_f, torch.device("cpu"), raw_items=cf_items
+    )
+    torch.manual_seed(66)
+    st_cf_l = _pretrain_actor_from_counterfactual(
+        m_cf_l, split_actor_critic_params(m_cf_l)[0], cfg_cf_l, torch.device("cpu"), raw_items=cf_items
+    )
+    for k in ("n_train", "n_val", "init_val_loss", "final_val_loss", "val_expected_gain_60"):
+        assert st_cf_l[k] == pytest.approx(st_cf_f[k], abs=1e-5, rel=1e-5)
+    for (_, pf), (_, pl) in zip(m_cf_f.named_parameters(), m_cf_l.named_parameters()):
+        torch.testing.assert_close(pl, pf, atol=1e-5, rtol=1e-5)

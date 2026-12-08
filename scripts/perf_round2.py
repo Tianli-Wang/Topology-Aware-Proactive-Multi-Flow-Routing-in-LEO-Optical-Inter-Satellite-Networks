@@ -16,6 +16,7 @@ from statistics import mean
 from time import perf_counter
 
 import numpy as np
+import psutil
 import torch
 
 from leo_routing.core.progress import make_progress
@@ -91,6 +92,18 @@ def correlation(x, y):
     return float(np.corrcoef(x, y)[0, 1]) if np.std(x) and np.std(y) else None
 
 
+def _tree_rss_mib() -> float:
+    """统计当前进程及全部子进程（含 Worker 采样池）的总常驻内存（MiB）。"""
+    proc = psutil.Process()
+    total_rss = 0
+    for p in [proc, *proc.children(recursive=True)]:
+        try:
+            total_rss += p.memory_info().rss
+        except psutil.Error:
+            continue
+    return total_rss / (1024.0 * 1024.0)
+
+
 def _write_scan_markdown(job_dir: Path | None, groups: list[dict]) -> None:
     """向 Studio 任务目录输出扫描汇总表，便于 WebUI 卡片直接展示。"""
     if job_dir is None or not groups:
@@ -98,21 +111,22 @@ def _write_scan_markdown(job_dir: Path | None, groups: list[dict]) -> None:
     lines = [
         "### Heavy Workers 全链路扫描汇总（5 轮稳态均值）",
         "",
-        "| Workers | Collect (s) | Tail (s) | Max/Mean | Observe (s) | BTRDR (s) | SampleRound (s) | EnvStep (s) | Pack+IPC (s) | PPO (s) | Critic (s) | Actor (s) | H2D (s) | Peak VRAM (MiB) |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Workers | Collect (s) | Tail (s) | Max/Mean | Observe (s) | BTRDR (s) | SampleRound (s) | EnvStep (s) | Pack+IPC (s) | PPO (s) | Critic (s) | Actor (s) | H2D (s) | Peak VRAM (MiB) | Tree RSS (MiB) |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for g in groups:
         ws = g.get("worker_sum_seconds", {})
         pack_ipc = (
             ws.get("pack_s", {}).get("mean", 0.0) + ws.get("ipc_send_s", {}).get("mean", 0.0)
         )
+        rss_val = g.get("tree_rss_mib", {}).get("max", 0.0)
         lines.append(
             f"| {g['worker_count']} | {g['collect_wall_s']['mean']:.2f} | {g['tail_s']['mean']:.2f} | "
             f"{g['max_over_mean_busy']['mean']:.2f}x | {ws.get('observe_s', {}).get('mean', 0.0):.2f} | "
             f"{ws.get('btrdr_s', {}).get('mean', 0.0):.2f} | {ws.get('sample_round_s', {}).get('mean', 0.0):.2f} | "
             f"{ws.get('env_step_s', {}).get('mean', 0.0):.2f} | {pack_ipc:.2f} | "
             f"{g['ppo_wall_s']['mean']:.2f} | {g['critic_s']['mean']:.2f} | {g['actor_s']['mean']:.2f} | "
-            f"{g['h2d_total_s']['mean']:.2f} | {g['peak_mib']['max']:.1f} |"
+            f"{g['h2d_total_s']['mean']:.2f} | {g['peak_mib']['max']:.1f} | {rss_val:.1f} |"
         )
     job_dir.mkdir(parents=True, exist_ok=True)
     (job_dir / "summary_table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -144,6 +158,7 @@ def scan(args, output):
         ):
             for i in range(7):
                 rollouts, stats = pool.collect(model, steps)
+                rss_after_collect = _tree_rss_mib()
                 phase = pool.last_collect_profile
                 wall = phase["collect_wall_s"]
                 times = [s["profile"] for s in stats]
@@ -167,6 +182,7 @@ def scan(args, output):
                 )
                 torch.cuda.synchronize()
                 ppo = perf_counter() - started
+                tree_rss_mib = max(rss_after_collect, _tree_rss_mib())
                 done_updates += 1
                 print(
                     f"[{done_updates}/{total_updates}] workers={n} upd={i+1}/7 "
@@ -183,7 +199,7 @@ def scan(args, output):
                            slowest_worker=slow, tail_s=busy[slow]-mean_busy,
                            max_over_mean_busy=max_over_mean_busy,
                            corr_sum_k=correlation(flows, busy), corr_sum_k2=correlation(squared, busy),
-                           peak_mib=metrics["peak_vram_mb"], **ppo_prof, **phase)
+                           peak_mib=metrics["peak_vram_mb"], tree_rss_mib=tree_rss_mib, **ppo_prof, **phase)
                 csv_row(updates, row)
                 if i >= 2:
                     records.append(row)

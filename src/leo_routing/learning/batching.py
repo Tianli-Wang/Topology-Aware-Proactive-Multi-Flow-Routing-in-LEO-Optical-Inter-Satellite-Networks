@@ -156,6 +156,7 @@ def _to_device_graph(graph: HeteroGraphInput, device: torch.device) -> HeteroGra
         ),
         ft_inv_idx=ft_inv_idx.to(device) if ft_inv_idx is not None else None,
         num_ft_groups=num_ft_groups,
+        is_local_actor_graph=bool(getattr(graph, "is_local_actor_graph", False)),
     )
 
 

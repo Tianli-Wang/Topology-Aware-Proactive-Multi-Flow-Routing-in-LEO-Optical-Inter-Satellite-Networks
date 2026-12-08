@@ -61,7 +61,7 @@ from .batching import (
     resolve_chunk_limits,
 )
 from .graph import RoundGraphCache, build_hetero_graph, compute_endpoint_avail_ratios
-from .hetero_model import build_actor_critic
+from .hetero_model import build_actor_critic, extract_local_actor_subgraph
 from .rollout import Rollout, continuous_time_gae
 from .trainer import (
     FlowSample,
@@ -409,9 +409,10 @@ def _bc_warmup_actor_from_btrdr(
             actions: dict[int, Action] = {}
 
             for fid in order:
-                graph = round_cache.base
-                if graph is None:
-                    graph = build_hetero_graph(
+                # 仅在首次访问轮首时构建全图；动作列表直接从轮首图读取，延后到需要入库时再直出局部子图
+                initial_graph = round_cache.base
+                if initial_graph is None:
+                    initial_graph = build_hetero_graph(
                         snap,
                         allow_cancel=True,
                         use_lookahead=config.use_lookahead,
@@ -420,17 +421,8 @@ def _bc_warmup_actor_from_btrdr(
                         readiness_cache=readiness_cache,
                         round_cache=round_cache,
                     )
-                elif actions:
-                    graph = round_cache.build_substep_graph(
-                        snap,
-                        allow_cancel=True,
-                        use_lookahead=config.use_lookahead,
-                        compact_edges=use_compact,
-                        endpoint_avail_ratios=ep_ratios,
-                        readiness_cache=readiness_cache,
-                    )
-                index = graph.flow_ids.index(fid)
-                options = graph.actions[index]
+                index = initial_graph.flow_ids.index(fid)
+                options = initial_graph.actions[index]
                 if can_preview is not None:
                     previews = None
                     valid_flags = [can_preview(snap, fid, opt) for opt in options]
@@ -479,11 +471,41 @@ def _bc_warmup_actor_from_btrdr(
                         cls_id = 2
                     else:
                         cls_id = 1
+                    if (
+                        config.use_local_actor_graph
+                        and getattr(model, "arch", None) == "r3_hetero"
+                        and round_cache.base is not None
+                        and not round_cache.topology_overflow
+                        and initial_graph.flow_features.shape[0] > 4
+                    ):
+                        sample_graph, sample_index = round_cache.build_local_substep_graph(
+                            snap,
+                            index,
+                            allow_cancel=True,
+                            use_lookahead=config.use_lookahead,
+                            compact_edges=use_compact,
+                            endpoint_avail_ratios=ep_ratios,
+                            readiness_cache=readiness_cache,
+                        )
+                    else:
+                        sample_graph = (
+                            round_cache.build_substep_graph(
+                                snap,
+                                allow_cancel=True,
+                                use_lookahead=config.use_lookahead,
+                                compact_edges=use_compact,
+                                endpoint_avail_ratios=ep_ratios,
+                                readiness_cache=readiness_cache,
+                            )
+                            if actions
+                            else initial_graph
+                        )
+                        sample_index = index
                     bc_samples.append(
                         FlowSample(
                             flow_id=fid,
-                            graph=graph,
-                            flow_index=index,
+                            graph=sample_graph,
+                            flow_index=sample_index,
                             mask=mask,
                             action_index=expert_idx,
                             old_log_prob=0.0,
@@ -766,10 +788,23 @@ def _prepare_cf_entries(
             target_probs[eval_slots] = 0.9 * window_target(slot_gain60) + 0.1 * window_target(slot_gain30)
             loss_mask = eval_mask.clone()
 
+        raw_graph = it["graph"]
+        raw_fidx = int(it["flow_index"])
+        # 对历史保存的全图反事实条目按需裁剪为 R3 等价局部子图，避免重复占满 GPU/CPU 内存
+        if (
+            raw_graph is not None
+            and config.use_local_actor_graph
+            and config.arch == "r3_hetero"
+            and not getattr(raw_graph, "is_local_actor_graph", False)
+            and raw_graph.flow_features.shape[0] > 4
+        ):
+            cf_graph, cf_fidx = extract_local_actor_subgraph(raw_graph, raw_fidx)
+        else:
+            cf_graph, cf_fidx = raw_graph, raw_fidx
         sample = FlowSample(
             flow_id=0,
-            graph=it["graph"],
-            flow_index=int(it["flow_index"]),
+            graph=cf_graph,
+            flow_index=cf_fidx,
             mask=mask,
             action_index=ref_slot,
             old_log_prob=0.0,

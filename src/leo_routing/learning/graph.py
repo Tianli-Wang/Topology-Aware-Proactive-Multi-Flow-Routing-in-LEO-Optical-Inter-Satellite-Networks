@@ -234,6 +234,8 @@ class HeteroGraphInput:
     """可选静态缓存：按需求两端 `(t0, t1)` 存储的 `(flow, terminal)` 稀疏组逆索引，形状 `(N_demand, 2)`。"""
     num_ft_groups: int | None = None
     """可选静态缓存：唯一 `(flow, terminal)` 稀疏分组总数，与 `ft_inv_idx` 配对使用。"""
+    is_local_actor_graph: bool = False
+    """标记当前异构图是否已按目标流裁剪为 R3 数学等价局部依赖子图，避免下游重复提取。"""
 
 
 def compute_endpoint_avail_ratios(snapshot: Snapshot) -> dict[int, float]:
@@ -678,7 +680,10 @@ class RoundGraphCache:
         endpoint_avail_ratios: dict[int, float] | None = None,
         readiness_cache: dict | None = None,
     ) -> tuple[HeteroGraphInput, int]:
-        """在评估期一步完成“未决流过滤 + 指定流 R3 局部子图直出”，跳过全图中间切片与二次提取。"""
+        """一步完成“未决流过滤 + 指定流 R3 局部子图直出”，跳过全图中间切片与二次提取。
+
+        适用于确定性评估、随机训练采样、行为克隆采集与反事实采样。
+        """
         if (
             self.base is None
             or self.topology_overflow
@@ -725,7 +730,8 @@ class RoundGraphCache:
         p_pending = pending[base.path_owner_flow]
         if not bool(own_d.any()) and not bool((p_pending & (base.path_owner_flow == flow_index)).any()):
             local_graph = HeteroGraphInput(
-                flow_features=self.cur_flow_features[flow_index : flow_index + 1],
+                # 独立拷贝单行特征，避免跨进程打包时引用整张轮首张量底层 storage
+                flow_features=self.cur_flow_features[flow_index : flow_index + 1].clone(),
                 path_features=self.cur_path_features.new_zeros((0, self.cur_path_features.shape[1])),
                 edge_features=self.cur_edge_features.new_zeros((0, self.cur_edge_features.shape[1])),
                 terminal_features=self.cur_terminal_features.new_zeros((0, self.cur_terminal_features.shape[1])),
@@ -743,6 +749,7 @@ class RoundGraphCache:
                 edge_terminal_idx=edge_terms.new_zeros((0, 2)),
                 flow_counts=base.flow_counts,
                 has_cancel=(self.cur_has_cancel[flow_index],),
+                is_local_actor_graph=True,
             )
             return local_graph, 0
 
@@ -806,6 +813,7 @@ class RoundGraphCache:
             edge_terminal_idx=t_map[local_edge_terms],
             flow_counts=base.flow_counts,
             has_cancel=tuple(self.cur_has_cancel[i] for i in kept_f_indices),
+            is_local_actor_graph=True,
         )
         return local_graph, int(f_map[flow_index])
 

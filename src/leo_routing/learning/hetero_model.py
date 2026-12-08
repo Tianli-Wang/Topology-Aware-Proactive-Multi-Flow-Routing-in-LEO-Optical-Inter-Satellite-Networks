@@ -557,6 +557,7 @@ class HeteroFlowActorCritic(nn.Module):
         """按式(31)–(32)为指定流计算带物理可行性掩码的条件动作概率分布。"""
         if (
             not _is_local
+            and not getattr(graph, "is_local_actor_graph", False)
             and not torch.is_grad_enabled()
             and self.arch == "r3_hetero"
             and graph.flow_features.shape[0] > 4
@@ -606,7 +607,8 @@ def extract_local_actor_subgraph(
     own_d_mask = d_flow == flow_index
     if not bool(own_d_mask.any()) and not bool((graph.path_owner_flow == flow_index).any()):
         local_graph = HeteroGraphInput(
-            flow_features=graph.flow_features[flow_index : flow_index + 1],
+            # 独立拷贝单行特征，避免持久化或跨进程传输时意外锚定整图底层 storage
+            flow_features=graph.flow_features[flow_index : flow_index + 1].clone(),
             path_features=graph.path_features.new_zeros((0, graph.path_features.shape[1])),
             edge_features=graph.edge_features.new_zeros((0, graph.edge_features.shape[1])),
             terminal_features=graph.terminal_features.new_zeros((0, graph.terminal_features.shape[1])),
@@ -624,6 +626,7 @@ def extract_local_actor_subgraph(
             edge_terminal_idx=edge_terms.new_zeros((0, 2)),
             flow_counts=graph.flow_counts,
             has_cancel=(graph.has_cancel[flow_index],),
+            is_local_actor_graph=True,
         )
         return local_graph, 0
 
@@ -679,6 +682,7 @@ def extract_local_actor_subgraph(
         edge_terminal_idx=t_map[edge_terms[keep_e_mask]],
         flow_counts=graph.flow_counts,
         has_cancel=tuple(graph.has_cancel[i] for i in kept_f_indices),
+        is_local_actor_graph=True,
     )
     return local_graph, int(f_map[flow_index])
 
