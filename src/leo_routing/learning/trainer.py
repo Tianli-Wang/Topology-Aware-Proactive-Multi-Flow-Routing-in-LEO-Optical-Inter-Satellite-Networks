@@ -50,6 +50,11 @@ class TrainConfig:
     critic_learning_rate: float | None = None
     hidden_dim: int = 32
     gae_lambda: float = 0.95
+    # 默认沿用历史逐事件迹与固定事件 rollout；启用时以物理秒为单位。
+    gae_decay_rate: float | None = None
+    rollout_physical_seconds: float | None = None
+    rollout_event_cap: int = 256
+    train_event_budget: int | None = None
     clip_epsilon: float = 0.2
     entropy_coefficient: float = 0.01
     value_coefficient: float = 0.5
@@ -159,6 +164,16 @@ class TrainConfig:
                 raise ValueError(f"{name} 仅支持 R3，且必须是正整数或 None")
         if not 0 <= self.gae_lambda <= 1 or not 0 < self.clip_epsilon < 1:
             raise ValueError("gae_lambda 或 clip_epsilon 超出有效范围")
+        if self.gae_decay_rate is not None and not 0 <= self.gae_decay_rate < float("inf"):
+            raise ValueError("gae_decay_rate 必须为有限非负数")
+        if self.rollout_physical_seconds is not None and not 0 < self.rollout_physical_seconds < float("inf"):
+            raise ValueError("rollout_physical_seconds 必须为有限正数")
+        if type(self.rollout_event_cap) is not int or self.rollout_event_cap < 1:
+            raise ValueError("rollout_event_cap 必须为正整数")
+        if self.train_event_budget is not None and (
+            type(self.train_event_budget) is not int or self.train_event_budget < 1
+        ):
+            raise ValueError("train_event_budget 必须为正整数")
         for name in ("learning_rate", "max_grad_norm", "bc_learning_rate"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} 必须是有限正数")
@@ -531,7 +546,9 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
         if timings is not None:
             timings.update(observe_s=perf_counter()-started, round_graph_s=0.0,
                            sample_critic_s=0.0, env_step_s=0.0)
-        for _ in range(length):
+        target_seconds = cfg.rollout_physical_seconds
+        # 只在真实事件边界停止，避免为对齐物理时间而插入额外决策事件。
+        for _ in range(length if target_seconds is None else min(length, cfg.rollout_event_cap)):
             if cfg.btrdr_candidates:
                 t_cand = perf_counter()
                 snapshot = btrdr_candidate_snapshot(
@@ -590,10 +607,12 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
             result = env.step(actions, order=order, discount_rate=cfg.discount_rate)
             rollout.batch_events += 1
             rollout.batch_physical_s += float(result.duration_s)
-            w_c = float(result.components.get("waiting", 0.0))
-            i_c = float(result.components.get("interruption", 0.0))
-            l_c = float(result.components.get("latency", 0.0))
-            sw_c = float(result.components.get("switch", 0.0))
+            # 部分轻量环境只提供奖励与时长，缺少分项时仅跳过诊断累计。
+            components = getattr(result, "components", {})
+            w_c = float(components.get("waiting", 0.0))
+            i_c = float(components.get("interruption", 0.0))
+            l_c = float(components.get("latency", 0.0))
+            sw_c = float(components.get("switch", 0.0))
             rollout.waiting_cost_sum += w_c
             rollout.interruption_cost_sum += i_c
             rollout.latency_cost_sum += l_c
@@ -610,6 +629,8 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
             # 优先复用 step() 已生成的快照；兼容未返回 snapshot 字段的轻量测试替身环境
             next_snapshot = getattr(result, "snapshot", None)
             snapshot = next_snapshot if next_snapshot is not None else env.observe()
+            if target_seconds is not None and rollout.batch_physical_s + 1e-9 >= target_seconds:
+                break
         # 片段截断时利用末端真实下一状态的 Critic 估值补全后续回报（Bootstrap）。
         # Bootstrap 独立计量，避免掺入逐事件候选生成和轮首图时间。
         started = perf_counter() if timings is not None else 0.0
@@ -664,6 +685,7 @@ def _update(
         rollout.bootstrap_value,
         config.discount_rate,
         config.gae_lambda,
+        gae_decay_rate=config.gae_decay_rate,
     )
     # Critic 必须拟合未标准化的物理团队回报；Actor 可选标准化优势以稳定步长。
     targets = targets.detach()
@@ -827,6 +849,8 @@ def train(
         raise ValueError("逐流异构图 MAPPO 训练需要启用 event_driven")
     if config.actor_equal_active_event_weight:
         raise ValueError("等事件 Actor 权重需使用并行 MAPPO 训练入口")
+    if config.train_event_budget is not None:
+        raise ValueError("训练总事件预算需使用并行 MAPPO 训练入口")
     order_rng = random.Random(config.order_seed)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -864,7 +888,8 @@ def train(
             enabled=show_progress,
         ) as pbar:
             for update_index in range(config.updates):
-                rollout = collect_rollout(env, model, config.rollout_steps, config, order_rng)
+                limit = config.rollout_steps if config.rollout_physical_seconds is None else config.rollout_event_cap
+                rollout = collect_rollout(env, model, limit, config, order_rng)
                 metrics = _update(
                     model,
                     actor_optimizer,
@@ -877,7 +902,7 @@ def train(
                 metrics.update(
                     update=update_index + 1,
                     environment_time=env.time,
-                    steps=(update_index + 1) * config.rollout_steps,
+                    steps=(history[-1]["steps"] if history else 0) + rollout.batch_events,
                 )
                 history.append(metrics)
                 log_file.write(json.dumps(metrics, ensure_ascii=False, allow_nan=False) + "\n")
@@ -899,7 +924,7 @@ def train(
             "resolved_device": str(device),
             "initial_environment_time": initial_time,
             "final_environment_time": env.time,
-            "total_steps": config.rollout_steps * config.updates,
+            "total_steps": history[-1]["steps"],
             "final_step_index": env.observe().step_index,
             "parameter_l2_change": float((final - initial).norm().cpu()),
             "actor_parameter_l2_change": float((final_actor - initial_actor).norm().cpu()),

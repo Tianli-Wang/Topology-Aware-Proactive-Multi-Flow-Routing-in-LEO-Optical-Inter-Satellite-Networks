@@ -265,6 +265,17 @@ def run_train_method(
         cfg = _build_mappo_config(
             raw, method, seed=seed, updates=updates, rollout_steps=rollout_steps, device=device
         )
+        # 打印解析后的生效参数，保证 WebUI 日志与实际训练检查点使用同一口径。
+        print("[mappo_protocol] " + json.dumps(dict(
+            gae_mode="physical" if cfg.gae_decay_rate is not None else "event",
+            gae_decay_rate=cfg.gae_decay_rate, gae_lambda=cfg.gae_lambda,
+            rollout_steps=cfg.rollout_steps, rollout_physical_seconds=cfg.rollout_physical_seconds,
+            rollout_event_cap=cfg.rollout_event_cap, train_event_budget=cfg.train_event_budget,
+            btrdr_residual_prior=cfg.btrdr_residual_prior,
+            safe_keep_min_life_s=cfg.safe_keep_min_life_s,
+            train_switch_exempt_proactive_s=cfg.train_switch_exempt_proactive_s,
+            bc_warmup_steps=cfg.bc_warmup_steps, train_switch_weight=cfg.train_switch_weight,
+        ), ensure_ascii=False), flush=True)
         return train_parallel_mappo(
             raw,
             cfg,

@@ -10,9 +10,25 @@ torch = pytest.importorskip("torch")
 
 from leo_routing.learning.graph import build_hetero_graph
 from leo_routing.learning.hetero_model import HeteroFlowActorCritic
-from leo_routing.learning.rollout import average_reward_gae, joint_probability_ratio
+from leo_routing.learning.rollout import average_reward_gae, continuous_time_gae, joint_probability_ratio
 from leo_routing.learning.trainer import TrainConfig, collect_rollout, load_policy, train
 from leo_routing.core.models import Action, Edge, Flow, LinkState, Snapshot
+
+
+def test_physical_gae_keeps_terminal_residual_weight_when_interval_is_split():
+    # 只在最后决策注入 TD 残差。在其前面把同样的 2 秒切成更多事件。
+    def advantage(durations, **kwargs):
+        times = torch.tensor(durations, dtype=torch.float64)
+        rewards = torch.zeros_like(times)
+        rewards[-1] = 1.0
+        y, _ = continuous_time_gae(rewards, torch.zeros_like(times), times, 0.0,
+                                   0.01, 0.95, **kwargs)
+        return y[0].item()
+
+    coarse, fine = [2.0, 1.0], [0.5] * 4 + [1.0]
+    assert advantage(coarse, gae_decay_rate=0.0513) == pytest.approx(
+        advantage(fine, gae_decay_rate=0.0513))
+    assert advantage(coarse) > advantage(fine)
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -155,6 +171,19 @@ def test_adjacent_rollouts_do_not_reset_or_zero_bootstrap():
     collect_rollout(env, model, 4, config)
     assert env.time == 7.0
     assert env.reset_count == 0
+
+
+def test_physical_rollout_stops_at_event_boundary_or_cap():
+    model = HeteroFlowActorCritic(hidden_dim=8, arch="r3_hetero")
+    cfg = TrainConfig(hidden_dim=8, btrdr_candidates=False, rollout_physical_seconds=2.5,
+                      rollout_event_cap=4)
+    env = ContinuingTestEnv()
+    rollout = collect_rollout(env, model, 8, cfg)
+    # 2.5 秒不插入额外决策，等到真实的 3 秒事件；上限可独立截断。
+    assert rollout.batch_events == 3 and rollout.batch_physical_s == 3.0
+    capped = collect_rollout(env, model, 2, cfg)
+    assert capped.batch_events == 2 and capped.batch_physical_s == 2.0
+    assert env.time == 5.0 and env.reset_count == 0
 
 
 def test_training_updates_parameters_and_loads_policy(tmp_path):

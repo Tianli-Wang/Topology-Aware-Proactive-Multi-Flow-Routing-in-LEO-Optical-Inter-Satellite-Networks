@@ -1557,6 +1557,7 @@ def update_mappo_from_rollouts(
             rollout.bootstrap_value,
             config.discount_rate,
             config.gae_lambda,
+            gae_decay_rate=config.gae_decay_rate,
         )
         env_advantages.append(raw_adv.detach())
         env_targets.append(targets.detach())
@@ -2437,7 +2438,17 @@ def train_parallel_mappo(
                 if observer:
                     observer.phase("rollout_started", update_index + 1)
                 t0 = perf_counter()
-                rollouts, worker_stats = pool.collect(model, config.rollout_steps)
+                limit = config.rollout_steps if config.rollout_physical_seconds is None else config.rollout_event_cap
+                if config.train_event_budget is not None:
+                    # 同一更新给所有 worker 相同的事件上限，末批最多剩余 W-1 个事件。
+                    used = history[-1]["steps"] if history else 0
+                    remaining = config.train_event_budget - used
+                    if remaining < num_workers:
+                        if not history:
+                            raise ValueError("训练总事件预算必须至少等于 worker 数")
+                        break
+                    limit = min(limit, remaining // num_workers)
+                rollouts, worker_stats = pool.collect(model, limit)
                 t_collect = perf_counter() - t0
                 if update_index == 0 and config.critic_steady_state_init and not is_resumed:
                     critic_init_stats = calibrate_critic_steady_state_bias(
@@ -2512,12 +2523,19 @@ def train_parallel_mappo(
                 metrics.update(
                     update=update_index + 1,
                     environment_time=worker_stats[0]["env_time"],
-                    steps=(update_index + 1) * config.rollout_steps * num_workers,
+                    # 物理时长模式下各 worker 事件数可变，以真实交互数记账。
+                    steps=(history[-1]["steps"] if history else 0) + batch_total_events,
                     rollout_collect_s=t_collect,
                     ppo_update_s=t_update,
                     total_invalid=sum(ws["invalid"] for ws in worker_stats),
                     batch_total_events=batch_total_events,
                     batch_total_physical_s=batch_total_physical_s,
+                    rollout_target_s=config.rollout_physical_seconds,
+                    rollout_cap_hit_ratio=(
+                        sum(float(ws["batch_physical_s"]) + 1e-9 < config.rollout_physical_seconds
+                            for ws in worker_stats) / num_workers
+                        if config.rollout_physical_seconds is not None else 0.0
+                    ),
                     mean_event_dt_s=mean_event_dt_s,
                     raw_cost_per_physical_s=raw_cost_per_physical_s,
                     waiting_per_physical_s=waiting_per_physical_s,
@@ -2527,7 +2545,7 @@ def train_parallel_mappo(
                 history.append(metrics)
                 if observer:
                     # 附加统计仅用于工作台日志，吞吐分母含采样与本轮 PPO 优化。
-                    metrics.update(environment_steps_per_second=config.rollout_steps*num_workers/(t_collect+t_update),
+                    metrics.update(environment_steps_per_second=batch_total_events/(t_collect+t_update),
                                    worker_collect_s=[ws["collect_s"] for ws in worker_stats],
                                    parameter_l2_change=float((torch.cat([p.detach().flatten() for p in model.parameters()])-initial).norm().cpu()),
                                    actor_parameter_l2_change=float((torch.cat([p.detach().flatten() for p in actor_params])-initial_actor).norm().cpu()))
@@ -2560,7 +2578,7 @@ def train_parallel_mappo(
             "phase_stride_s": float(phase_stride_s),
             "resolved_device": str(device),
             "total_wall_seconds": perf_counter() - t_train_start,
-            "total_steps": config.rollout_steps * config.updates * num_workers,
+            "total_steps": history[-1]["steps"],
             "parameter_l2_change": float((final - initial).norm().cpu()),
             "actor_parameter_l2_change": float((final_actor - initial_actor).norm().cpu()),
             "last_update": history[-1],

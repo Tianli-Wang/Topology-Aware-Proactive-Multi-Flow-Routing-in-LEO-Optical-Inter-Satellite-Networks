@@ -38,6 +38,8 @@ def continuous_time_gae(
     bootstrap_value: float | torch.Tensor,
     discount_rate: float,
     gae_lambda: float = 0.95,
+    *,
+    gae_decay_rate: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """按式(34)–(35)计算连续物理时间 TD 残差与广义优势估计（GAE）。
 
@@ -52,12 +54,20 @@ def continuous_time_gae(
     if discount_rate <= 0.0:
         raise ValueError("discount_rate 必须为正数")
     discounts = torch.exp(-discount_rate * durations.clamp_min(0.0))
+    # 兼容既有逐事件模式。物理秒模式只改变 TD 迹，不改变奖励折扣与 bootstrap。
+    if gae_decay_rate is not None and not 0.0 <= gae_decay_rate < float("inf"):
+        raise ValueError("gae_decay_rate 必须为有限非负数")
+    trace_factors = (
+        discounts * gae_lambda
+        if gae_decay_rate is None
+        else torch.exp(-(discount_rate + gae_decay_rate) * durations.clamp_min(0.0))
+    )
     next_values = torch.cat((values[1:], values.new_tensor([float(bootstrap_value)])))
     deltas = rewards + discounts * next_values - values
     advantages = torch.zeros_like(deltas)
     trace = values.new_zeros(())
     for index in reversed(range(len(deltas))):
-        trace = deltas[index] + discounts[index] * gae_lambda * trace
+        trace = deltas[index] + trace_factors[index] * trace
         advantages[index] = trace
     return advantages, values + advantages
 
