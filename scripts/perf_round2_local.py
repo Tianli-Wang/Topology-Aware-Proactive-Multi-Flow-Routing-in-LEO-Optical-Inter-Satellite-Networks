@@ -1,5 +1,6 @@
 """按当前流计算 Actor 输入依赖，并在固定图上测量竞争计数。"""
 
+from argparse import Namespace
 from collections import Counter, defaultdict
 from dataclasses import replace
 import json
@@ -15,11 +16,12 @@ from leo_routing.learning import hetero_model
 from perf_round2 import csv_row, initial, snapshot_machine, summary, write_json
 
 
-BINS = ("28–29", "30–34", "35–39", "40–44", "45+")
+BINS = ("28–29", "30–34", "35–39", "40–44", "45–59", "60–74", "75–89", "90+")
+BIN_STOPS = (29, 34, 39, 44, 59, 74, 89, float("inf"))
 
 
 def bucket(k):
-    return next((name for stop, name in zip((29, 34, 39, 44, float("inf")), BINS)
+    return next((name for stop, name in zip(BIN_STOPS, BINS)
                  if 28 <= k <= stop), "低于28")
 
 
@@ -124,10 +126,12 @@ def local(args, output):
 
     hetero_model._distinct_port_competitor_counts = timed_counts
     try:
+        total_bar = 5 * len(selected)
+        done_bar = 0
         with (
             torch.inference_mode(),
-            (output / "decisions.csv").open("x") as out,
-            make_progress(total=5*len(selected), desc="Actor 局部依赖", unit="event") as bar,
+            (output / "decisions.csv").open("w", encoding="utf-8", newline="") as out,
+            make_progress(total=total_bar, desc="Actor 局部依赖", unit="event") as bar,
         ):
             for rep in range(5):
                 previous = None
@@ -136,6 +140,9 @@ def local(args, output):
                         rollout = torch.load(path, weights_only=False)
                         previous = path
                     for decision, sample in enumerate(rollout.flow_samples[i]):
+                        # 跳过 skip_forced_actor_samples=True 时未保留图的零梯度强迫样本
+                        if sample.graph is None:
+                            continue
                         kernel_elapsed = 0.0
                         started = perf_counter()
                         model.masked_distribution(sample.graph, sample.flow_index, sample.mask)
@@ -146,6 +153,9 @@ def local(args, output):
                                        **dependencies(sample.graph, sample.flow_index))
                             csv_row(out, row)
                             stats.append(row)
+                    done_bar += 1
+                    if done_bar % 32 == 0 or done_bar == total_bar:
+                        print(f"[{done_bar}/{total_bar}] local profile events", flush=True)
                     bar.update()
     finally:
         hetero_model._distinct_port_competitor_counts = original
@@ -161,13 +171,15 @@ def local(args, output):
             timings = []
             for rep in range(1, 4):
                 current = [x for x in group if x["repeat"] == rep]
-                timings.append(sum(x["pair_count_s"] for x in current)/sum(x["actor_s"] for x in current))
+                denom_actor = sum(x["actor_s"] for x in current)
+                if denom_actor > 0:
+                    timings.append(sum(x["pair_count_s"] for x in current) / denom_actor)
             rows.append(dict(group=name, gsl=gsl, events=len({(x["worker"], x["event"]) for x in first}),
                              decisions=len(first), mean_k=mean(x["k"] for x in first),
                              median_fraction=list(np.quantile(fractions, 0.5, axis=0)),
                              p90_fraction=list(np.quantile(fractions, 0.9, axis=0)),
                              pair_entries=summary([x["pair_entries"] for x in first]),
-                             count_time_fraction=summary(timings)))
+                             count_time_fraction=summary(timings) if timings else None))
     write_json(output / "summary.json", rows)
 
 
@@ -212,18 +224,25 @@ def verify(args, output):
     previous = None
     checks = []
     with torch.inference_mode(), make_progress(total=len(events), desc="局部 Actor 等价核对", unit="event") as bar:
-        for name, index, k in events:
+        for idx_ev, (name, index, k) in enumerate(events, 1):
             if name != previous:
                 rollout = torch.load(args.capture / name, weights_only=False)
                 previous = name
-            for pos in (0, k-1):
-                sample = rollout.flow_samples[index][pos]
-                local_graph, local_flow = subgraph(sample.graph, sample.flow_index)
-                ref = model.masked_distribution(sample.graph, sample.flow_index, sample.mask).logits
-                actual = model.masked_distribution(local_graph, local_flow, sample.mask).logits
-                torch.testing.assert_close(actual, ref, atol=1e-5, rtol=1e-5)
-                error = float((actual[sample.mask]-ref[sample.mask]).abs().max())
-                checks.append(dict(worker=name, event=index, position=pos, k=k, max_abs_logprob_delta=error))
+            # 仅抽取实际带图的可训练样本（首末非平凡决策）进行全图 vs 局部图 logits 等价校验
+            trainable_pos = [
+                p for p, s in enumerate(rollout.flow_samples[index]) if s.graph is not None
+            ]
+            if trainable_pos:
+                for pos in dict.fromkeys((trainable_pos[0], trainable_pos[-1])):
+                    sample = rollout.flow_samples[index][pos]
+                    local_graph, local_flow = subgraph(sample.graph, sample.flow_index)
+                    ref = model.masked_distribution(sample.graph, sample.flow_index, sample.mask).logits
+                    actual = model.masked_distribution(local_graph, local_flow, sample.mask).logits
+                    torch.testing.assert_close(actual, ref, atol=1e-5, rtol=1e-5)
+                    error = float((actual[sample.mask]-ref[sample.mask]).abs().max())
+                    checks.append(dict(worker=name, event=index, position=pos, k=k, max_abs_logprob_delta=error))
+            if idx_ev % 32 == 0 or idx_ev == len(events):
+                print(f"[{idx_ev}/{len(events)}] local equivalence verify", flush=True)
             bar.update()
     write_json(output / "equivalence.json", checks)
 
@@ -236,18 +255,22 @@ def footprint(args, output):
     previous = None
     rows = []
     with (
-        (output / "strict_decisions.csv").open("x") as out,
+        (output / "strict_decisions.csv").open("w", encoding="utf-8", newline="") as out,
         make_progress(total=len(events), desc="严格 Actor 依赖", unit="event") as progress,
     ):
-        for name, index, k in events:
+        for idx_ev, (name, index, k) in enumerate(events, 1):
             if name != previous:
                 rollout = torch.load(args.capture / name, weights_only=False)
                 previous = name
             for pos, sample in enumerate(rollout.flow_samples[index]):
+                if sample.graph is None:
+                    continue
                 counts = dependencies(sample.graph, sample.flow_index)
                 row = dict(worker=name, event=index, decision=pos, k=k, k_group=bucket(k), **counts)
                 csv_row(out, row)
                 rows.append(row)
+            if idx_ev % 32 == 0 or idx_ev == len(events):
+                print(f"[{idx_ev}/{len(events)}] local footprint", flush=True)
             progress.update()
     report = []
     for name in BINS:
@@ -263,3 +286,46 @@ def footprint(args, output):
                 row[f"{level}_p90"] = list(np.quantile(fractions, 0.9, axis=0))
             report.append(row)
     write_json(output / "summary.json", report)
+
+
+
+def local_suite(args, output):
+    """串联执行 Heavy 局部子图耗时审计、logits 等价校验与严格依赖规模统计，并输出 WebUI 摘要。"""
+    d_local = output / "local"
+    d_verify = output / "verify"
+    d_foot = output / "footprint"
+    for folder in (d_local, d_verify, d_foot):
+        folder.mkdir(parents=True, exist_ok=True)
+    local(args, d_local)
+    sub_args = Namespace(**{**vars(args), "selection": d_local / "selected_events.json"})
+    verify(sub_args, d_verify)
+    footprint(sub_args, d_foot)
+
+    job_dir = getattr(args, "studio_job_dir", None)
+    if job_dir is not None:
+        foot_rows = json.loads((d_foot / "summary.json").read_text(encoding="utf-8"))
+        checks = json.loads((d_verify / "equivalence.json").read_text(encoding="utf-8"))
+        loc_rows = json.loads((d_local / "summary.json").read_text(encoding="utf-8"))
+        max_delta = max((c["max_abs_logprob_delta"] for c in checks), default=0.0)
+        pair_map = {(r["group"], r["gsl"]): r for r in loc_rows}
+        lines = [
+            "### Heavy Actor 局部子图依赖与等价性核对",
+            "",
+            f"- 局部子图 vs 全图最大 logits 绝对误差: `{max_delta:.3e}`（核对样本数: `{len(checks)}`）",
+            "",
+            "| K 分层 | GSL | 决策数 | Strict 节点占比 (P50) | Strict 关系占比 (P50) | Local 节点占比 (P50) | Local 关系占比 (P50) | 端口计数耗时占比 |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for r in foot_rows:
+            if r["gsl"] is not None:
+                continue
+            pr = pair_map.get((r["group"], None))
+            frac = pr["count_time_fraction"]["mean"] if pr and pr.get("count_time_fraction") else 0.0
+            lines.append(
+                f"| {r['group']} | All | {r['decisions']} | "
+                f"{100.0 * r['strict_median'][0]:.1f}% | {100.0 * r['strict_median'][1]:.1f}% | "
+                f"{100.0 * r['local_median'][0]:.1f}% | {100.0 * r['local_median'][1]:.1f}% | "
+                f"{100.0 * frac:.1f}% |"
+            )
+        job_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / "summary_table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

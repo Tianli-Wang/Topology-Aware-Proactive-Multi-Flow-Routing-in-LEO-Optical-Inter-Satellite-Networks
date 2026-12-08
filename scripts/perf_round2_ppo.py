@@ -57,9 +57,14 @@ def fixed_minibatches(groups, chunk_counts, epochs):
         parallel._partition_chunk_indices = original
 
 
-def padding_audit(model, rollout, packed):
+def padding_audit(model, rollout, packed, *, skip_forced: bool = True):
     """验证动作矩阵 padding 只位于打分之后，合图节点与关系数量是原图严格相加。"""
-    samples = [sample for event in rollout.flow_samples for sample in event]
+    samples = [
+        sample
+        for event in rollout.flow_samples
+        for sample in event
+        if not skip_forced or batching.is_trainable_actor_sample(sample)
+    ]
     tensor_fields = ("flow_features", "path_features", "edge_features", "terminal_features",
                      "pe_path_idx", "demand_flow_idx", "edge_terminal_idx")
     audits = {"actor_chunks": 0, "critic_chunks": 0, "added_pad_columns": 7, "pad_max_error": 0.0}
@@ -108,8 +113,8 @@ def padding_audit(model, rollout, packed):
 @contextmanager
 def gpu_monitor(output):
     """同时采整卡利用率与每进程 SM 利用率，用于识别共卡任务污染。"""
-    with ((output / "gpu_device.csv").open("x") as device_log,
-          (output / "gpu_process.txt").open("x") as process_log):
+    with ((output / "gpu_device.csv").open("w", encoding="utf-8") as device_log,
+          (output / "gpu_process.txt").open("w", encoding="utf-8") as process_log):
         commands = (
             (["nvidia-smi", "-i", "4", "--query-gpu=timestamp,utilization.gpu,memory.used",
               "--format=csv,noheader,nounits", "-lms", "200"], device_log),
@@ -137,7 +142,7 @@ def ab(args, output):
     event_groups = [[(paths[w].stem, i) for w in group for i in range(32)] for group in members]
     membership_hash = hashlib.sha256(json.dumps(event_groups).encode()).hexdigest()
     write_json(output / "minibatches.json", dict(event_groups=event_groups, sha256=membership_hash))
-    versions = {factor: [] for factor in (1, 2, 4)}
+    versions = {factor: [] for factor in (1, 2, 4, 8)}
     audits = defaultdict(list)
     for path in make_progress(paths, total=len(paths), desc="固定成员再打包", unit="worker"):
         rollout = torch.load(path, weights_only=False)
@@ -145,8 +150,11 @@ def ab(args, output):
         for factor in versions:
             packed = batching.pack_rollout_for_ipc(
                 rollout, arch=cfg.arch, clip_mode=cfg.clip_mode,
-                chunk_size=256*factor, max_demands_per_chunk=32768*factor)
-            audits[factor].append(padding_audit(model, rollout, packed))
+                chunk_size=256*factor, max_demands_per_chunk=32768*factor,
+                skip_forced=cfg.skip_forced_actor_samples)
+            audits[factor].append(
+                padding_audit(model, rollout, packed, skip_forced=cfg.skip_forced_actor_samples)
+            )
             versions[factor].append(packed)
     write_json(output / "padding_checks.json", audits)
     plans = {f: groups_by_worker(packed, members) for f, packed in versions.items()}
@@ -159,11 +167,13 @@ def ab(args, output):
     model = model.cuda()
     rows = []
     # 先交错预热两轮，再交错测三轮；每次都恢复相同模型、Adam 状态和随机种子。
-    orders = ((1, 2, 4), (2, 4, 1), (4, 1, 2), (1, 2, 4), (2, 4, 1))
+    orders = ((1, 2, 4, 8), (2, 4, 8, 1), (4, 8, 1, 2), (8, 1, 2, 4), (1, 2, 4, 8))
+    total_trials = sum(len(o) for o in orders)
+    trial_idx = 0
     with (
         gpu_monitor(output),
-        (output / "runs.csv").open("x") as out,
-        make_progress(total=15, desc="PPO 分块 A/B", unit="upd") as progress,
+        (output / "runs.csv").open("w", encoding="utf-8", newline="") as out,
+        make_progress(total=total_trials, desc="PPO 分块 A/B", unit="upd") as progress,
     ):
         for repeat, order in enumerate(orders):
             for factor in order:
@@ -175,20 +185,37 @@ def ab(args, output):
                 packed = versions[factor]
                 groups, nc, na = plans[factor]
                 actor_events = []
+                ppo_prof = {}
                 with fixed_minibatches(groups, (nc, na), cfg.epochs):
                     torch.cuda.synchronize()
                     began = datetime.now(timezone.utc).isoformat()
                     clock = perf_counter()
                     metrics = parallel.update_mappo_from_rollouts(
-                        model, *opt, packed, timed_cfg, actor_cuda_events=actor_events)
+                        model, *opt, packed, timed_cfg,
+                        actor_cuda_events=actor_events, ppo_profile=ppo_prof)
                     torch.cuda.synchronize()
                     wall = perf_counter()-clock
                     ended = datetime.now(timezone.utc).isoformat()
                 assert len(actor_events) == cfg.epochs
+                trial_idx += 1
+                actor_evt_s = sum(a.elapsed_time(b) for a, b in actor_events)/1000.0
+                print(
+                    f"[{trial_idx}/{total_trials}] factor={factor}x (graphs={256*factor}) "
+                    f"ppo={wall:.2f}s critic={ppo_prof.get('critic_s', 0.0):.2f}s "
+                    f"actor={actor_evt_s:.2f}s h2d={ppo_prof.get('h2d_total_s', 0.0):.2f}s "
+                    f"port_cache={ppo_prof.get('port_cache_s', 0.0):.2f}s",
+                    flush=True,
+                )
                 row = dict(repeat=repeat+1, warmup=repeat<2, factor=factor, graphs=256*factor,
                            demand_limit=32768*factor, actor_chunks=na, critic_chunks=nc,
                            pid=os.getpid(), start_utc=began, end_utc=ended, ppo_wall_s=wall,
-                           actor_s=sum(a.elapsed_time(b) for a, b in actor_events)/1000.0,
+                           actor_s=actor_evt_s,
+                           critic_s=ppo_prof.get("critic_s", 0.0),
+                           gae_adv_s=ppo_prof.get("gae_adv_s", 0.0),
+                           h2d_critic_s=ppo_prof.get("h2d_critic_s", 0.0),
+                           h2d_actor_s=ppo_prof.get("h2d_actor_s", 0.0),
+                           h2d_total_s=ppo_prof.get("h2d_total_s", 0.0),
+                           port_cache_s=ppo_prof.get("port_cache_s", 0.0),
                            peak_mib=metrics["peak_vram_mb"], loss=metrics["loss"],
                            actor_loss=metrics["actor_loss"], value_loss=metrics["value_loss"],
                            gradient_norm=metrics["gradient_norm"], actor_gradient_norm=metrics["actor_gradient_norm"],
@@ -225,8 +252,14 @@ def ab(args, output):
     comparisons = {}
     for factor in versions:
         chosen = [r for r in rows if r["factor"] == factor]
-        comparisons[factor] = {k: summary([r[k] for r in chosen])
-                               for k in ("ppo_wall_s", "actor_s", "peak_mib", *metrics)}
+        comparisons[factor] = {
+            k: summary([r[k] for r in chosen])
+            for k in (
+                "ppo_wall_s", "critic_s", "actor_s", "h2d_total_s",
+                "h2d_critic_s", "h2d_actor_s", "port_cache_s", "gae_adv_s",
+                "peak_mib", *metrics,
+            )
+        }
         for key in ("device_util_percent", "process_sm_percent"):
             utilization = [r[key]["mean"] for r in chosen if r[key] is not None]
             comparisons[factor][key] = summary(utilization) if utilization else None
@@ -252,14 +285,18 @@ def verify_one_minibatch(args, output):
     raw = [torch.load(paths[i], weights_only=False) for i in first_group]
     rows = []
     versions = {}
-    for factor in (1, 2, 4):
+    for factor in (1, 2, 4, 8):
         versions[factor] = [batching.pack_rollout_for_ipc(
             rollout, arch=cfg.arch, clip_mode=cfg.clip_mode,
-            chunk_size=256*factor, max_demands_per_chunk=32768*factor) for rollout in raw]
+            chunk_size=256*factor, max_demands_per_chunk=32768*factor,
+            skip_forced=cfg.skip_forced_actor_samples) for rollout in raw]
     write_json(output / "members.json", [paths[i].name for i in first_group])
-    with (output / "runs.csv").open("x") as out, make_progress(total=15, desc="首次梯度核对", unit="回放") as bar:
-        for rep in range(5):
-            for factor in ((1, 2, 4), (2, 4, 1), (4, 1, 2))[rep % 3]:
+    v_orders = ((1, 2, 4, 8), (2, 4, 8, 1), (4, 8, 1, 2), (8, 1, 2, 4), (1, 2, 4, 8))
+    v_total = sum(len(o) for o in v_orders)
+    v_idx = 0
+    with (output / "runs.csv").open("w", encoding="utf-8", newline="") as out, make_progress(total=v_total, desc="首次梯度核对", unit="回放") as bar:
+        for rep, v_order in enumerate(v_orders):
+            for factor in v_order:
                 model.load_state_dict(checkpoint["model_state"])
                 torch.manual_seed(cfg.seed)
                 result = parallel.update_mappo_from_rollouts(
@@ -270,6 +307,8 @@ def verify_one_minibatch(args, output):
                 csv_row(out, row)
                 if rep >= 2:
                     rows.append(row)
+                v_idx += 1
+                print(f"[{v_idx}/{v_total}] verify_one_minibatch factor={factor}x loss={row['loss']:.6f}", flush=True)
                 bar.update()
     ref = {r["repeat"]: r for r in rows if r["factor"] == 1}
     write_json(output / "summary.json", {
@@ -278,3 +317,38 @@ def verify_one_minibatch(args, output):
             for k in ("loss", "actor_loss", "value_loss", "gradient_norm",
                       "actor_gradient_norm", "critic_gradient_norm")
         } for factor in versions})
+
+
+
+def ppo_suite(args, output):
+    """串联执行 1x–8x GPU PPO 分块耗时拆解与单 minibatch 梯度核对，并输出 WebUI 摘要。"""
+    d_ab = output / "ab"
+    d_verify = output / "verify"
+    for folder in (d_ab, d_verify):
+        folder.mkdir(parents=True, exist_ok=True)
+    ab(args, d_ab)
+    verify_one_minibatch(args, d_verify)
+
+    job_dir = getattr(args, "studio_job_dir", None)
+    if job_dir is not None:
+        comp = json.loads((d_ab / "summary.json").read_text(encoding="utf-8"))
+        grad = json.loads((d_verify / "summary.json").read_text(encoding="utf-8"))
+        lines = [
+            "### Heavy GPU PPO 分块 (1x–8x) 耗时拆解与梯度一致性",
+            "",
+            "| Factor | Graphs | PPO (s) | Critic (s) | Actor (s) | H2D (s) | PortCache (s) | GAE (s) | Peak VRAM (MiB) | SM Util (%) | Max Grad Delta |",
+            "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for fk in sorted(comp.keys(), key=lambda x: int(x)):
+            c = comp[fk]
+            sm = c["process_sm_percent"]["mean"] if c.get("process_sm_percent") else 0.0
+            gdelta = max(grad.get(fk, {}).values()) if grad.get(fk) else 0.0
+            lines.append(
+                f"| {fk}x | {256 * int(fk)} | {c['ppo_wall_s']['mean']:.2f} | "
+                f"{c['critic_s']['mean']:.2f} | {c['actor_s']['mean']:.2f} | "
+                f"{c['h2d_total_s']['mean']:.2f} | {c['port_cache_s']['mean']:.2f} | "
+                f"{c['gae_adv_s']['mean']:.2f} | {c['peak_mib']['max']:.1f} | "
+                f"{sm:.1f}% | {gdelta:.2e} |"
+            )
+        job_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / "summary_table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

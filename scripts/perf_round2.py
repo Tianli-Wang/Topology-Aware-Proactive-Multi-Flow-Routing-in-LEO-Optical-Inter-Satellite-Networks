@@ -33,7 +33,7 @@ def write_json(path, value):
 
 def snapshot_machine(path):
     """保存绑定范围、NUMA 1 当时运行过的进程，以及 GPU 4 的占用快照。"""
-    with path.open("x") as out:
+    with path.open("w", encoding="utf-8") as out:
         print(datetime.now(timezone.utc).isoformat(), "affinity", sorted(os.sched_getaffinity(0)), file=out)
         cpus = Path("/sys/devices/system/node/node1/cpulist").read_text().strip()
         print("NUMA 1 CPU", cpus, file=out)
@@ -91,12 +91,41 @@ def correlation(x, y):
     return float(np.corrcoef(x, y)[0, 1]) if np.std(x) and np.std(y) else None
 
 
+def _write_scan_markdown(job_dir: Path | None, groups: list[dict]) -> None:
+    """向 Studio 任务目录输出扫描汇总表，便于 WebUI 卡片直接展示。"""
+    if job_dir is None or not groups:
+        return
+    lines = [
+        "### Heavy Workers 全链路扫描汇总（5 轮稳态均值）",
+        "",
+        "| Workers | Collect (s) | Tail (s) | Max/Mean | Observe (s) | BTRDR (s) | SampleRound (s) | EnvStep (s) | Pack+IPC (s) | PPO (s) | Critic (s) | Actor (s) | H2D (s) | Peak VRAM (MiB) |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for g in groups:
+        ws = g.get("worker_sum_seconds", {})
+        pack_ipc = (
+            ws.get("pack_s", {}).get("mean", 0.0) + ws.get("ipc_send_s", {}).get("mean", 0.0)
+        )
+        lines.append(
+            f"| {g['worker_count']} | {g['collect_wall_s']['mean']:.2f} | {g['tail_s']['mean']:.2f} | "
+            f"{g['max_over_mean_busy']['mean']:.2f}x | {ws.get('observe_s', {}).get('mean', 0.0):.2f} | "
+            f"{ws.get('btrdr_s', {}).get('mean', 0.0):.2f} | {ws.get('sample_round_s', {}).get('mean', 0.0):.2f} | "
+            f"{ws.get('env_step_s', {}).get('mean', 0.0):.2f} | {pack_ipc:.2f} | "
+            f"{g['ppo_wall_s']['mean']:.2f} | {g['critic_s']['mean']:.2f} | {g['actor_s']['mean']:.2f} | "
+            f"{g['h2d_total_s']['mean']:.2f} | {g['peak_mib']['max']:.1f} |"
+        )
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "summary_table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def scan(args, output):
     """同一 checkpoint 起跑，每个 N 正常推进独立轨迹及 7 个完整 PPO 更新。"""
     groups = []
+    total_updates = len(args.workers) * 7
+    done_updates = 0
     for n in args.workers:
         stage = output / f"workers_{n}"
-        stage.mkdir()
+        stage.mkdir(parents=True, exist_ok=True)
         snapshot_machine(stage / "machine_before.txt")
         checkpoint, raw, cfg, model = initial(args.run, device="cuda")
         cfg = replace(cfg, profile_collect=True)
@@ -109,8 +138,8 @@ def scan(args, output):
             parallel.ParallelRolloutPool(
                 raw, cfg, num_workers=n,
                 phase_stride_s=checkpoint["summary"]["phase_stride_s"]) as pool,
-            (stage / "updates.csv").open("x") as updates,
-            (stage / "workers.csv").open("x") as workers,
+            (stage / "updates.csv").open("w", encoding="utf-8", newline="") as updates,
+            (stage / "workers.csv").open("w", encoding="utf-8", newline="") as workers,
             make_progress(total=7, desc=f"collect+PPO N={n}", unit="upd") as progress,
         ):
             for i in range(7):
@@ -123,6 +152,8 @@ def scan(args, output):
                 flows = [p["sum_k"] for p in times]
                 squared = [p["sum_k2"] for p in times]
                 slow = max(range(n), key=busy.__getitem__)
+                mean_busy = mean(busy)
+                max_over_mean_busy = (busy[slow] / mean_busy) if mean_busy > 0 else 1.0
                 if i >= 2:
                     slowest[slow] += 1
                 for wid, (p, stat) in enumerate(zip(times, stats)):
@@ -130,17 +161,29 @@ def scan(args, output):
                                           env_time=stat["env_time"], collect_wall_s=wall, **p))
                 torch.cuda.synchronize()
                 started = perf_counter()
-                metrics = parallel.update_mappo_from_rollouts(model, *opt, rollouts, cfg)
+                ppo_prof = {}
+                metrics = parallel.update_mappo_from_rollouts(
+                    model, *opt, rollouts, cfg, ppo_profile=ppo_prof
+                )
                 torch.cuda.synchronize()
                 ppo = perf_counter() - started
+                done_updates += 1
+                print(
+                    f"[{done_updates}/{total_updates}] workers={n} upd={i+1}/7 "
+                    f"collect={wall:.2f}s tail={busy[slow]-mean_busy:.2f}s (max/mean={max_over_mean_busy:.2f}) "
+                    f"ppo={ppo:.2f}s (critic={ppo_prof.get('critic_s', 0.0):.2f}s "
+                    f"actor={ppo_prof.get('actor_s', 0.0):.2f}s h2d={ppo_prof.get('h2d_total_s', 0.0):.2f}s)",
+                    flush=True,
+                )
                 row = dict(update=i+1, warmup=i<2, workers=n, events=sum(steps),
                            decisions=sum(flows), mean_k=mean(flows)*n/sum(steps),
                            collect_ms_per_decision=1000*wall/sum(flows), ppo_wall_s=ppo,
-                           worker_occupancy=mean(busy)/wall, occupancy_excluding_send=mean(active)/wall,
+                           worker_occupancy=mean_busy/wall, occupancy_excluding_send=mean(active)/wall,
                            worker_cpu_occupancy=mean(p["busy_cpu_s"] for p in times)/wall,
-                           slowest_worker=slow, tail_s=busy[slow]-mean(busy),
+                           slowest_worker=slow, tail_s=busy[slow]-mean_busy,
+                           max_over_mean_busy=max_over_mean_busy,
                            corr_sum_k=correlation(flows, busy), corr_sum_k2=correlation(squared, busy),
-                           peak_mib=metrics["peak_vram_mb"], **phase)
+                           peak_mib=metrics["peak_vram_mb"], **ppo_prof, **phase)
                 csv_row(updates, row)
                 if i >= 2:
                     records.append(row)
@@ -166,6 +209,7 @@ def scan(args, output):
         groups.append(record)
         # 每档完成即写入拟合输入，后续档若中断也可核查已有实测。
         write_json(output / "scan_summary.json", groups)
+        _write_scan_markdown(getattr(args, "studio_job_dir", None), groups)
     ns = np.array([g["worker_count"] for g in groups])
     if len(ns) >= 2:
         real = np.array([g["collect_wall_s"]["mean"] for g in groups])
@@ -206,9 +250,19 @@ def capture(args, output):
             raw, cfg, num_workers=32, phase_stride_s=checkpoint["summary"]["phase_stride_s"]
         ) as pool:
             rollouts, _ = pool.collect(model, 32)
+            events_cnt = sum(len(x.values) for x in rollouts)
+            decisions_cnt = sum(x.total_flows for x in rollouts)
             write_json(output / "capture.json", dict(
-                checkpoint=str(args.run.resolve()), events=sum(len(x.values) for x in rollouts),
-                decisions=sum(x.total_flows for x in rollouts)))
+                checkpoint=str(args.run.resolve()), events=events_cnt,
+                decisions=decisions_cnt))
+            print(f"[1/1] capture done: events={events_cnt} decisions={decisions_cnt}", flush=True)
+            job_dir = getattr(args, "studio_job_dir", None)
+            if job_dir is not None:
+                job_dir.mkdir(parents=True, exist_ok=True)
+                (job_dir / "summary_table.md").write_text(
+                    f"### Heavy 固定批次采样捕获完成\n\n- Events: `{events_cnt}`\n- Decisions: `{decisions_cnt}`\n- Output: `{output}`\n",
+                    encoding="utf-8",
+                )
     finally:
         parallel._rollout_worker_loop = old_worker
         del os.environ["LEO_PERF_CAPTURE_DIR"]
@@ -216,24 +270,31 @@ def capture(args, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["scan", "capture", "local", "local-verify", "local-footprint", "ppo", "ppo-verify"])
+    parser.add_argument("mode", choices=["scan", "capture", "local", "local-verify", "local-footprint", "local-suite", "ppo", "ppo-verify", "ppo-suite"])
     parser.add_argument("--run", type=Path, default=RUN)
     parser.add_argument("--workers", type=int, nargs="+", default=[16, 32, 64])
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--selection", type=Path, help="local-verify 使用的固定事件索引")
     parser.add_argument("--wait-pid", type=int, help="PPO 完成 CPU 准备后，等待该实验进程释放 GPU")
+    parser.add_argument("--out-dir", type=Path, default=None, help="可选确定性输出目录")
+    parser.add_argument("--studio-job-dir", type=Path, default=None, help="可选 Studio 任务目录（用于输出 summary_table.md）")
     args = parser.parse_args()
-    if args.mode in {"local", "local-verify", "local-footprint", "ppo", "ppo-verify"} and args.capture is None:
+    if args.mode in {"local", "local-verify", "local-footprint", "local-suite", "ppo", "ppo-verify", "ppo-suite"} and args.capture is None:
         parser.error(f"{args.mode} 需要 --capture")
     if args.mode in {"local-verify", "local-footprint"} and args.selection is None:
         parser.error(f"{args.mode} 需要 --selection")
     if args.mode == "scan" and any(n < 2 or n > 1024 for n in args.workers):
         parser.error("--workers 的每个值必须在 2–1024 之间")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    output = ROOT / f"{args.mode}_{stamp}"
-    output.mkdir(parents=True)
+    if args.out_dir is not None:
+        output = args.out_dir
+        output.mkdir(parents=True, exist_ok=True)
+    else:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        output = ROOT / f"{args.mode}_{stamp}"
+        output.mkdir(parents=True)
     print(output, flush=True)
     parallel._configure_worker_threads()
+    parallel._raise_nofile_limit()
     if args.mode == "local":
         from perf_round2_local import local
         local(args, output)
@@ -243,12 +304,18 @@ def main():
     elif args.mode == "local-footprint":
         from perf_round2_local import footprint
         footprint(args, output)
+    elif args.mode == "local-suite":
+        from perf_round2_local import local_suite
+        local_suite(args, output)
     elif args.mode == "ppo":
         from perf_round2_ppo import ab
         ab(args, output)
     elif args.mode == "ppo-verify":
         from perf_round2_ppo import verify_one_minibatch
         verify_one_minibatch(args, output)
+    elif args.mode == "ppo-suite":
+        from perf_round2_ppo import ppo_suite
+        ppo_suite(args, output)
     else:
         {"scan": scan, "capture": capture}[args.mode](args, output)
 

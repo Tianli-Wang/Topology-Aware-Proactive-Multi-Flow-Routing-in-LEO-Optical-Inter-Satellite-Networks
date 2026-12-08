@@ -1291,6 +1291,8 @@ class ParallelRolloutPool:
             )
             self._single_order_rng = random.Random(config.order_seed)
         else:
+            # 提前上调文件描述符软限制，避免 96/128 worker 初始化时向子进程继承 1024 导致 EMFILE
+            _raise_nofile_limit()
             from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable
 
             self._shared_table = SharedWalkerGeometryTable(
@@ -1518,8 +1520,10 @@ def update_mappo_from_rollouts(
     cache_r3_port: bool = True,
     bc_ref_model=None,
     bc_kl_coef: float = 0.0,
+    ppo_profile: dict | None = None,
 ) -> dict:
     """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
+    t_update_start = perf_counter() if ppo_profile is not None else 0.0
     device = next(model.parameters()).device
     if actor_cuda_events is not None and (
         device.type != "cuda" or model.arch not in _BATCHED_ARCHES or not update_actor
@@ -1677,6 +1681,10 @@ def update_mappo_from_rollouts(
                 forced_clip_k_counts[str(event_total_k[e])] += 1
 
     if model.arch in _BATCHED_ARCHES:
+        if ppo_profile is not None:
+            ppo_profile["gae_adv_s"] = perf_counter() - t_update_start
+        h2d_critic_s = 0.0
+        h2d_actor_s = 0.0
         if is_packed:
             critic_chunks = []
             actor_chunks = []
@@ -1685,8 +1693,21 @@ def update_mappo_from_rollouts(
             active_offset = 0
             for r in rollouts:
                 assert isinstance(r, PackedRollout)
+                if ppo_profile is not None:
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    t_hc = perf_counter()
                 critic_chunks.extend(_move_critic_chunks(r.critic_chunks_cpu, device))
+                if ppo_profile is not None:
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    h2d_critic_s += perf_counter() - t_hc
+                    t_ha = perf_counter()
                 actor_chunks.extend(_move_actor_chunks(r.actor_chunks_cpu, device))
+                if ppo_profile is not None:
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    h2d_actor_s += perf_counter() - t_ha
                 for a_s, a_e in r.actor_spans:
                     actor_spans.append((active_offset + a_s, active_offset + a_e))
                 sample_old_lps.extend(r.sample_old_lps)
@@ -1698,12 +1719,21 @@ def update_mappo_from_rollouts(
                 if config.num_minibatches > 1 and env_graphs
                 else eff_chunk_size
             )
+            if ppo_profile is not None:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                t_hc = perf_counter()
             critic_chunks = _prepare_critic_chunks(
                 env_graphs,
                 device,
                 chunk_size=critic_chunk_size,
                 max_demands_per_chunk=max_demands,
             )
+            if ppo_profile is not None:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                h2d_critic_s = perf_counter() - t_hc
+                t_ha = perf_counter()
             sample_graphs = [s.graph for s in flat_samples]
             if flat_samples:
                 actor_chunk_size = (
@@ -1735,6 +1765,10 @@ def update_mappo_from_rollouts(
             else:
                 actor_spans = []
                 actor_chunks = []
+            if ppo_profile is not None:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                h2d_actor_s = perf_counter() - t_ha
             sample_old_lps = [float(s.old_log_prob) for s in flat_samples]
 
         # 预计算各 Critic 分块对应的全局事件切片范围，供随机打乱 minibatch 时精确索引 targets
@@ -1782,11 +1816,20 @@ def update_mappo_from_rollouts(
                 })
         non_empty_ev_t = torch.tensor(non_empty_ev_ids, dtype=torch.long, device=device)
 
+        port_cache_s = 0.0
         if cache_r3_port and model.arch == "r3_hetero" and not getattr(model, "ablate_port", False):
+            if ppo_profile is not None:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                t_pc = perf_counter()
             # 在进入多 epoch 循环前一次性在目标设备上预计算静态端口分组与竞争计数，避免重复排序与 GPU->CPU 同步
             critic_chunks = _attach_r3_port_cache_to_critic_chunks(critic_chunks)
             if update_actor and actor_chunks:
                 actor_chunks = _attach_r3_port_cache_to_actor_chunks(actor_chunks)
+            if ppo_profile is not None:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                port_cache_s = perf_counter() - t_pc
 
         critic_chunk_graphs = [int(c[3]) for c in critic_chunks]
         critic_chunk_demands = [int(c[0].demand_flow_idx.shape[0]) for c in critic_chunks]
@@ -1799,11 +1842,21 @@ def update_mappo_from_rollouts(
         model.train()
         last_diag: dict = {}
         denom_clip = total_flows if config.clip_mode == "per_flow" else non_empty_events
+        critic_prof_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+        actor_prof_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+        critic_cpu_s = 0.0
+        actor_cpu_s = 0.0
         for epoch_index in range(config.epochs):
             # 1) Critic 按 minibatch 随机打乱分块并分别执行梯度裁剪与参数更新
             critic_mb_groups = _partition_chunk_indices(len(critic_chunks), config.num_minibatches)
             v_sq_terms: list[torch.Tensor] = []
             critic_norms: list[float] = []
+            if ppo_profile is not None:
+                if device.type == "cuda":
+                    c_start = torch.cuda.Event(enable_timing=True)
+                    c_start.record()
+                else:
+                    t_c_epoch = perf_counter()
             for mb_indices in critic_mb_groups:
                 critic_optimizer.zero_grad()
                 mb_events = sum(
@@ -1855,6 +1908,13 @@ def update_mappo_from_rollouts(
                     )
                 )
                 critic_optimizer.step()
+            if ppo_profile is not None:
+                if device.type == "cuda":
+                    c_end = torch.cuda.Event(enable_timing=True)
+                    c_end.record()
+                    critic_prof_events.append((c_start, c_end))
+                else:
+                    critic_cpu_s += perf_counter() - t_c_epoch
 
             # 2) Actor 按 minibatch 随机打乱分块并保持梯度均值尺度与全批等价（Critic 独立预热期跳过 Actor 更新）
             actor_obj_terms: list[torch.Tensor] = []
@@ -1867,10 +1927,12 @@ def update_mappo_from_rollouts(
             event_log_diff_acc = torch.zeros((num_events,), dtype=torch.float32, device=device)
 
             if update_actor and actor_chunks:
-                if actor_cuda_events is not None:
+                if actor_cuda_events is not None or (ppo_profile is not None and device.type == "cuda"):
                     # 诊断事件覆盖整个 Actor 区间，调用方在更新结束后统一同步。
                     actor_start = torch.cuda.Event(enable_timing=True)
                     actor_start.record()
+                elif ppo_profile is not None:
+                    t_a_epoch = perf_counter()
                 actor_mb_groups = _partition_chunk_indices(len(actor_chunks), config.num_minibatches)
                 for mb_indices in actor_mb_groups:
                     actor_optimizer.zero_grad()
@@ -1991,10 +2053,15 @@ def update_mappo_from_rollouts(
                         )
                     )
                     actor_optimizer.step()
-                if actor_cuda_events is not None:
+                if actor_cuda_events is not None or (ppo_profile is not None and device.type == "cuda"):
                     actor_end = torch.cuda.Event(enable_timing=True)
                     actor_end.record()
-                    actor_cuda_events.append((actor_start, actor_end))
+                    if actor_cuda_events is not None:
+                        actor_cuda_events.append((actor_start, actor_end))
+                    if ppo_profile is not None:
+                        actor_prof_events.append((actor_start, actor_end))
+                elif ppo_profile is not None:
+                    actor_cpu_s += perf_counter() - t_a_epoch
 
             # 每个 epoch 在末尾汇总全局等价损失、平均梯度范数与裁剪诊断指标
             value_loss_val = (
@@ -2073,6 +2140,22 @@ def update_mappo_from_rollouts(
             }
             if epoch_callback:
                 epoch_callback(epoch_index + 1)
+        if ppo_profile is not None:
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+                critic_s = sum(s.elapsed_time(e) for s, e in critic_prof_events) / 1000.0
+                actor_s = sum(s.elapsed_time(e) for s, e in actor_prof_events) / 1000.0
+            else:
+                critic_s = critic_cpu_s
+                actor_s = actor_cpu_s
+            ppo_profile.update({
+                "h2d_critic_s": h2d_critic_s,
+                "h2d_actor_s": h2d_actor_s,
+                "h2d_total_s": h2d_critic_s + h2d_actor_s,
+                "port_cache_s": port_cache_s,
+                "critic_s": critic_s,
+                "actor_s": actor_s,
+            })
     else:
         critic_chunks = None
         if device.type == "cuda":

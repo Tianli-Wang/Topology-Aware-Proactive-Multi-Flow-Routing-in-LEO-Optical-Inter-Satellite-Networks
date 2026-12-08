@@ -99,12 +99,68 @@ def _run_command_with_log(command: list[str], log_path: Path, on_progress) -> No
         raise subprocess.CalledProcessError(returncode, command)
 
 
+def _wait_for_predecessor(project_root: Path, wait_job: str, folder: Path, publish) -> None:
+    """排队等待前置 Studio 任务完成，确保多个基准任务在 WebUI 可见的同时串行独占硬件资源。"""
+    status_file = project_root / "outputs" / "studio_jobs" / wait_job / "status.json"
+    log_path = folder / "output.log"
+    wait_msg = f"排队等待前置任务 {wait_job} 完成（独占 NUMA1+GPU4 防计时干扰）..."
+    with log_path.open("a", encoding="utf-8") as log_file:
+        log_file.write(f"[studio_simulation] {wait_msg}\n")
+    publish(last_message=wait_msg)
+
+    missing_checks = 0
+    while True:
+        if not status_file.is_file():
+            missing_checks += 1
+            if missing_checks > 20:
+                raise RuntimeError(f"前置任务 {wait_job} 状态文件始终不存在，终止当前排队任务")
+            time.sleep(3.0)
+            continue
+
+        try:
+            prev = json.loads(status_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            time.sleep(3.0)
+            continue
+
+        prev_status = prev.get("status")
+        if prev_status == "COMPLETED":
+            done_msg = f"前置任务 {wait_job} 已完成，开始执行当前任务..."
+            with log_path.open("a", encoding="utf-8") as log_file:
+                log_file.write(f"[studio_simulation] {done_msg}\n")
+            publish(last_message=done_msg)
+            return
+        if prev_status == "FAILED":
+            raise RuntimeError(f"前置任务 {wait_job} 失败，终止当前排队任务")
+        if prev_status == "RUNNING":
+            prev_pid = prev.get("pid")
+            prev_started = prev.get("started")
+            alive = False
+            if isinstance(prev_pid, int) and isinstance(prev_started, (int, float)):
+                try:
+                    proc = psutil.Process(prev_pid)
+                    if (
+                        abs(proc.create_time() - float(prev_started)) <= 0.5
+                        and proc.status() != psutil.STATUS_ZOMBIE
+                    ):
+                        alive = True
+                except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.Error):
+                    alive = False
+            if not alive:
+                raise RuntimeError(f"前置任务 {wait_job} 进程异常退出，终止当前排队任务")
+        time.sleep(3.0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, default=Path.cwd())
     parser.add_argument("--job", required=True, help="服务器上的唯一任务目录名")
     parser.add_argument("--name", required=True)
     parser.add_argument("--workers", type=int)
+    parser.add_argument(
+        "--wait-job",
+        help="启动后先登记 RUNNING 状态，排队等待同一 project 下指定前置任务 COMPLETED 后再执行计算",
+    )
     commands = parser.add_subparsers(dest="kind", required=True)
     shell = commands.add_parser("command")
     shell.add_argument("argv", nargs=argparse.REMAINDER)
@@ -121,6 +177,11 @@ def main():
     args = parser.parse_args()
     if not args.job or Path(args.job).name != args.job or args.job in (".", ".."):
         parser.error("任务名须为单个目录名")
+    if args.wait_job:
+        if Path(args.wait_job).name != args.wait_job or args.wait_job in (".", ".."):
+            parser.error("--wait-job 须为单个目录名")
+        if args.wait_job == args.job:
+            parser.error("--wait-job 不能指向当前任务自身")
     if args.kind == "command" and not args.argv:
         parser.error("command 需要指定可执行命令")
     methods = {}
@@ -223,6 +284,8 @@ def main():
 
     publish()
     try:
+        if args.wait_job:
+            _wait_for_predecessor(project_root, args.wait_job, folder, publish)
         if args.kind == "eval":
             from leo_routing.experiment.phase3 import _ensure_cpp_backend, _load_raw_config
             from leo_routing.learning.parallel import evaluate_methods_parallel, write_eval_outputs
