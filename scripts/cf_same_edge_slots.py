@@ -19,10 +19,10 @@ def new_flow(fid, source, destination, time, demand):
     return Flow(fid, source, destination, time, demand, demand, 1.0)
 
 
-def fixture(occupied, backup):
+def fixture(occupied, backup, *, hold=12., detour_extra=2.):
     """在相同几何中用真实路由动作建立背景占用。三个背景流总数与业务量恒定。"""
     cfg, geom, _, _ = make_two_flow_contention_scenario(parameters=dict(
-        mode="share", channel_slots=4, primary_pat_s=2., delta_s=2.,
+        mode="share", channel_slots=4, primary_pat_s=2., delta_s=detour_extra,
         backup_d_s=backup, repeat_interval_s=None))
     # 另一对独立终端仅停放未占用焦点边的背景流，两条物理边在所有实验中都存在。
     parking = Edge(1, 9, 2, 9)
@@ -34,7 +34,8 @@ def fixture(occupied, backup):
         acts = {i: Action.route((SHARED if i-10 < occupied else parking,)) if env.time==0
                 else Action.keep() for i in sorted(env.flows)}
         env.step(acts, order=tuple(acts), until=3.)
-    env.add_flow(new_flow(0, 0, 2, 3., 12.))
+    # 改变 A 的数据量可独立操纵最后一个槽的占用时长，保持两条路的 PAT 不变。
+    env.add_flow(new_flow(0, 0, 2, 3., hold))
     env.add_flow(new_flow(1, 3, 4, 3., 2.))
     assert env._slot_counts()[SHARED] == occupied
     assert all(env.flows[i].service_path for i in (10, 11, 12))
@@ -51,8 +52,8 @@ def snap_with_routes(env, routes):
     return replace(env.observe(), candidates={i:routes.get(i, ()) for i in env.flows})
 
 
-def outcome(occupied, backup, forced):
-    env,routes = fixture(occupied, backup)
+def outcome(occupied, backup, forced, **parameters):
+    env,routes = fixture(occupied, backup, **parameters)
     initial_pat = env.edge_pat_starts[SHARED]
     initial_total = env.totals["pat_starts"]
     waits = dict(env.flow_waiting_seconds)
