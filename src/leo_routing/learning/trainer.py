@@ -103,6 +103,16 @@ class TrainConfig:
     safe_keep_min_life_s: float | None = None
     # 训练期跳过仅有唯一合法动作（num_valid == 1）的流：其 Actor 梯度严格为 0，省去构图/推理/IPC/反传开销
     skip_forced_actor_samples: bool = True
+    # 反事实成对排序预训练数据路径与超参数（None 表示关闭）
+    cf_dataset_path: str | None = None
+    cf_pretrain_epochs: int = 25
+    cf_pretrain_lr: float = 1e-3
+    cf_gain_threshold: float = 2.0
+    # 双窗标签用于原始方案；长期优先方案独立计算两窗排序损失。
+    cf_long_horizon_ranking: bool = False
+    cf_temperature: float = 10.0
+    cf_residual_l2: float = 1e-3
+    cf_kl_coef: float = 0.0
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -191,6 +201,18 @@ class TrainConfig:
             raise ValueError("use_amp_bf16 必须是布尔值")
         if not isinstance(self.skip_forced_actor_samples, bool):
             raise ValueError("skip_forced_actor_samples 必须是布尔值")
+        if self.cf_dataset_path is not None and (not isinstance(self.cf_dataset_path, str) or not self.cf_dataset_path.strip()):
+            raise ValueError("cf_dataset_path 必须是 None 或非空字符串")
+        if isinstance(self.cf_pretrain_epochs, bool) or not isinstance(self.cf_pretrain_epochs, int) or self.cf_pretrain_epochs <= 0:
+            raise ValueError("cf_pretrain_epochs 必须是正整数")
+        for name in ("cf_pretrain_lr", "cf_temperature"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{name} 必须是有限正数")
+        for name in ("cf_gain_threshold", "cf_residual_l2", "cf_kl_coef"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} 必须是有限非负数")
 
 
 def split_actor_critic_params(

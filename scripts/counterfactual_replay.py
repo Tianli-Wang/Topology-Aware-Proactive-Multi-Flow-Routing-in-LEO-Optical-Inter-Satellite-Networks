@@ -30,7 +30,7 @@ from leo_routing.core.candidates import btrdr_candidate_snapshot
 from leo_routing.core.environment import RoutingEnv
 from leo_routing.core.models import Action, ActionKind, Edge, LinkState, Snapshot
 from leo_routing.experiment.phase3 import _ensure_cpp_backend, _load_raw_config
-from leo_routing.learning.graph import build_hetero_graph
+from leo_routing.learning.graph import RoundGraphCache, build_hetero_graph, compute_endpoint_avail_ratios
 from leo_routing.learning.parallel import (
     _configure_worker_threads,
     _raise_nofile_limit,
@@ -134,6 +134,8 @@ def clone_env_for_counterfactual(env: RoutingEnv) -> RoutingEnv:
     clone.capacity_slot_seconds = env.capacity_slot_seconds
     clone._events = dict(env._events)
     clone._unnecessary_switches = env._unnecessary_switches
+    clone.handover_timely_ready = env.handover_timely_ready
+    clone.handover_missed_expiry = env.handover_missed_expiry
     return clone
 
 
@@ -311,9 +313,12 @@ def run_counterfactual_branch(
     order_seed: int,
     h1_s: float = 30.0,
     h2_s: float = 60.0,
+    observer=None,
 ) -> dict:
     """执行单个动作在 `[t0, t0+h1]` 与 `[t0, t0+h2]` 的物理秒对齐反事实回放。"""
     b_env = clone_env_for_counterfactual(env)
+    # 可选观察器只读取积分区间，不参与物理事件或策略决策。
+    b_env.integration_observer = observer
     b_snap = clone_snapshot_for_branch(snap_before_fid)
     t0 = b_env.time
     base_cost = b_env.total_cost
@@ -388,7 +393,11 @@ def _worker_shard(args: tuple) -> dict:
         h1_s,
         h2_s,
         v3_ckpt_path,
+        selected_buckets,
+        max_eval_cands,
+        save_dataset,
     ) = args
+    active_buckets = set(selected_buckets)
     _configure_worker_threads()
 
     # 强制使用纯评估物理成本权重，剥离任何训练 shaping 干扰
@@ -413,6 +422,8 @@ def _worker_shard(args: tuple) -> dict:
     sampled_counts: Counter[str] = Counter()
     last_sampled_t: dict[str, float] = {}
     records: list[dict] = []
+    dataset_samples: list[dict] = []
+    local_readiness_cache: dict = {}
     state_global_idx = 0
     total_decisions = 0
 
@@ -425,6 +436,11 @@ def _worker_shard(args: tuple) -> dict:
             work = snap
             prefix_actions: dict[int, Action] = {}
             in_window = env.time >= t_start - 1e-9
+            use_compact = len(snap.links) > 500
+            ep_ratios = compute_endpoint_avail_ratios(snap) if (save_dataset and in_window and use_compact) else None
+            round_start_snap = snap
+            round_history: list[tuple[Snapshot, Snapshot, int]] = []
+            round_cache: RoundGraphCache | None = None
 
             for idx, fid in enumerate(order):
                 cands = work.candidates.get(fid, ())
@@ -436,7 +452,7 @@ def _worker_shard(args: tuple) -> dict:
                     cat, min_life, rem_tx = classify_decision_state(work, fid, idx, order, valid_cands)
                     bucket_counts[cat] += 1
                     if (
-                        cat in BUCKET_ORDER
+                        cat in active_buckets
                         and sampled_counts[cat] < max_per_bucket
                         and env.time - last_sampled_t.get(cat, -1e9) >= min_spacing_s
                     ):
@@ -460,7 +476,7 @@ def _worker_shard(args: tuple) -> dict:
 
                             _add_act(b_act)
                             _add_act(Action.keep())
-                            for p in valid_cands[:3]:
+                            for p in valid_cands[:max_eval_cands]:
                                 _add_act(Action.route(p))
                             if v3_act is not None and env.can_preview_action(work, fid, v3_act):
                                 _add_act(v3_act)
@@ -509,12 +525,74 @@ def _worker_shard(args: tuple) -> dict:
                                     "actions": action_outcomes,
                                 }
                             )
+                            if save_dataset and len(cand_actions) > 1:
+                                # 惰性构建与 sample_round/LoadedPolicy 完全对齐的 R3 局部子图
+                                if round_cache is None:
+                                    round_cache = RoundGraphCache(round_start_snap)
+                                    round_cache.base = build_hetero_graph(
+                                        round_start_snap,
+                                        allow_cancel=True,
+                                        use_lookahead=True,
+                                        compact_edges=use_compact,
+                                        endpoint_avail_ratios=ep_ratios,
+                                        readiness_cache=local_readiness_cache,
+                                        round_cache=round_cache,
+                                    )
+                                    for p_snap, n_snap, a_fid in round_history:
+                                        round_cache.advance(p_snap, n_snap, a_fid)
+                                base_flow_idx = round_cache.base.flow_ids.index(fid)
+                                local_graph, score_index = round_cache.build_local_substep_graph(
+                                    work,
+                                    base_flow_idx,
+                                    allow_cancel=True,
+                                    use_lookahead=True,
+                                    compact_edges=use_compact,
+                                    endpoint_avail_ratios=ep_ratios,
+                                    readiness_cache=local_readiness_cache,
+                                )
+                                options = local_graph.actions[score_index]
+                                valid_flags = [env.can_preview_action(work, fid, opt) for opt in options]
+                                opt_slot_map = {(opt.kind.value, opt.path): s_idx for s_idx, opt in enumerate(options)}
+                                btrdr_ref_slot = opt_slot_map.get((b_act.kind.value, b_act.path), 0)
+                                eval_actions = []
+                                for lbl, act_obj in cand_actions:
+                                    slot = opt_slot_map.get((act_obj.kind.value, act_obj.path))
+                                    if slot is None:
+                                        continue
+                                    out = action_outcomes[lbl]
+                                    eval_actions.append(
+                                        {
+                                            "slot": int(slot),
+                                            "label": lbl,
+                                            "delta_c30": float(out["delta_c30"]),
+                                            "delta_c60": float(out["delta_c60"]),
+                                            "delta_wait60": float(base_out["wait_60"] - out["wait_60"]),
+                                            "delta_int60": float(base_out["int_60"] - out["int_60"]),
+                                        }
+                                    )
+                                dataset_samples.append(
+                                    {
+                                        "graph": local_graph,
+                                        "flow_index": int(score_index),
+                                        "mask": torch.tensor(valid_flags, dtype=torch.bool),
+                                        "btrdr_ref_slot": int(btrdr_ref_slot),
+                                        "category": cat,
+                                        "seed": int(seed),
+                                        "time": float(env.time),
+                                        "eval_actions": eval_actions,
+                                    }
+                                )
 
                 act = btrdr_action_for_flow(env, work, fid, valid_cands)
                 prefix_actions[fid] = act
                 if act.kind != ActionKind.KEEP:
                     nxt = env.preview_action(work, fid, act)
                     if nxt is not None:
+                        if save_dataset and in_window:
+                            if round_cache is not None:
+                                round_cache.advance(work, nxt, fid)
+                            else:
+                                round_history.append((work, nxt, fid))
                         work = replace(nxt, candidates={k: v for k, v in nxt.candidates.items() if k != fid})
 
             res = env.step(prefix_actions, order=order, until=t_end)
@@ -529,6 +607,7 @@ def _worker_shard(args: tuple) -> dict:
         "total_decisions": total_decisions if shard_idx == 0 else 0,
         "bucket_counts": dict(bucket_counts) if shard_idx == 0 else {},
         "records": records,
+        "dataset_samples": dataset_samples,
     }
 
 
@@ -668,6 +747,9 @@ def main() -> None:
     parser.add_argument("--min-spacing-s", type=float, default=15.0)
     parser.add_argument("--h1-s", type=float, default=30.0)
     parser.add_argument("--h2-s", type=float, default=60.0)
+    parser.add_argument("--buckets", type=str, nargs="+", default=list(BUCKET_ORDER))
+    parser.add_argument("--max-eval-cands", type=int, default=3)
+    parser.add_argument("--save-dataset", type=Path, default=None)
     args = parser.parse_args()
 
     _ensure_cpp_backend(True)
@@ -678,6 +760,7 @@ def main() -> None:
 
     t0 = time.perf_counter()
     all_records: list[dict] = []
+    all_dataset_samples: list[dict] = []
     total_decisions = 0
     agg_bucket_counts: Counter[str] = Counter()
 
@@ -700,6 +783,9 @@ def main() -> None:
                         args.h1_s,
                         args.h2_s,
                         str(args.v3_checkpoint) if args.v3_checkpoint else None,
+                        tuple(args.buckets),
+                        int(args.max_eval_cands),
+                        bool(args.save_dataset is not None),
                     )
                 )
         return out
@@ -708,6 +794,7 @@ def main() -> None:
         for t in _build_tasks(None):
             res = _worker_shard(t)
             all_records.extend(res["records"])
+            all_dataset_samples.extend(res.get("dataset_samples", ()))
             total_decisions += res["total_decisions"]
             for k, v in res["bucket_counts"].items():
                 agg_bucket_counts[k] += v
@@ -720,6 +807,7 @@ def main() -> None:
                 for idx_done, fut in enumerate(concurrent.futures.as_completed(futs), 1):
                     res = fut.result()
                     all_records.extend(res["records"])
+                    all_dataset_samples.extend(res.get("dataset_samples", ()))
                     total_decisions += res["total_decisions"]
                     for k, v in res["bucket_counts"].items():
                         agg_bucket_counts[k] += v
@@ -747,6 +835,26 @@ def main() -> None:
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     (out_dir / "summary_table.md").write_text(md_text, encoding="utf-8")
+    if args.save_dataset is not None:
+        args.save_dataset.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(all_dataset_samples, args.save_dataset)
+        pos_cnt = 0
+        for item in all_dataset_samples:
+            ref_s = int(item["btrdr_ref_slot"])
+            best_g = 0.0
+            for ea in item["eval_actions"]:
+                if int(ea["slot"]) == ref_s:
+                    continue
+                g = min(ea["delta_c30"], ea["delta_c60"])
+                if g > best_g:
+                    best_g = g
+            if best_g > 2.0:
+                pos_cnt += 1
+        print(
+            f"[counterfactual] saved dataset={args.save_dataset} n_samples={len(all_dataset_samples)} "
+            f"pos_gain_gt2={pos_cnt} no_strong_double_window_gain={len(all_dataset_samples) - pos_cnt}",
+            flush=True,
+        )
     print(f"\n[counterfactual] wall={summary['wall_seconds']:.1f}s max_self_crn_err={max_self_err:.3e}")
     print(md_text, flush=True)
 

@@ -115,7 +115,7 @@ def test_random_order_respects_shared_slot_capacity():
 def test_incremental_graph_matches_rebuild(compact, lookahead):
     """逐流比较所有特征及紧凑索引，覆盖取消、共享槽位、候选退出和空路径集。"""
     from dataclasses import fields, replace
-    from leo_routing.learning.graph import RoundGraphCache, build_hetero_graph
+    from leo_routing.learning.graph import RoundGraphCache, build_hetero_graph, build_hetero_graph
 
     shared, alternate = Edge(0, 0, 1, 0), Edge(0, 1, 1, 1)
     env = make_round_env({shared: 8, alternate: 9},
@@ -1448,3 +1448,150 @@ def test_skip_forced_actor_samples_skips_model_inference_and_handles_all_forced_
     for p0, p1 in zip(init_actor, ap):
         torch.testing.assert_close(p0, p1)
     assert any(not torch.allclose(p0, p1) for p0, p1 in zip(init_critic, cp))
+
+
+def test_eval_p90_handover_metrics_and_cf_pretraining_smoke(tmp_path):
+    """验证评估汇总包含 p90_step_wall_ms 与 timely_ready，且 CF 排序预训练能提升正收益识别率。"""
+    import torch
+    from leo_routing.core.models import ActionKind
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.core.candidates import btrdr_candidate_snapshot
+    from leo_routing.learning.graph import RoundGraphCache, build_hetero_graph
+    from leo_routing.learning.parallel import (
+        _pretrain_actor_from_counterfactual,
+        evaluate_methods_parallel,
+        train_parallel_mappo,
+    )
+    from leo_routing.learning.trainer import TrainConfig, split_actor_critic_params
+    from leo_routing.scenario.two_flow import make_two_flow_contention_scenario
+
+    # 1) 验证 evaluate_methods_parallel 透出 p90_step_wall_ms 与 timely_ready 口径字段
+    raw_cfg = {
+        "scenario": {"kind": "small_constellation"},
+        "environment": {
+            "delta_t": 1.0,
+            "pat_duration": 2.0,
+            "lookahead": 20.0,
+            "max_paths": 4,
+            "max_hops": 6,
+            "allow_rejection": False,
+            "event_driven": True,
+            "channel_slots": 4,
+            "switch_protocol": "make_before_break",
+            "weights": {"waiting": 1.0, "interruption": 2.0, "latency": 0.1},
+        },
+    }
+    res_eval = evaluate_methods_parallel(
+        raw_cfg,
+        {"btrdr_rand": {"kind": "btrdr_rand"}},
+        seeds=[201],
+        until_s=8.0,
+        order_seeds=[17],
+        num_workers=1,
+    )
+    s_row = res_eval["summary"][0]
+    # 极慢的少数轮次可将均值拉高至 P90 以上，此处直接核对唯一一次运行的 P90。
+    assert s_row["p90_step_wall_ms_mean"] == pytest.approx(res_eval["runs"][0]["p90_step_wall_ms"])
+    assert "handover_timely_ready_mean" in s_row
+    assert "proactive_timely_ready_rate_mean" in s_row
+
+    # 2) 验证 _pretrain_actor_from_counterfactual 能学习到偏离收益并走通 train_parallel_mappo 阶段 0
+    e0, e1a, e1b = Edge(0, 0, 1, 0), Edge(0, 1, 2, 0), Edge(1, 1, 2, 1)
+    env = make_round_env({e0: 2.0, e1a: 2.0, e1b: 2.0}, flows=[task(0, data=20.0)], heartbeat=1)
+    snap_c = env.observe()
+    snap_c.candidates = {0: [(e0,), (e1a, e1b)]}
+    rc = RoundGraphCache(snap_c)
+    base_g = build_hetero_graph(snap_c, allow_cancel=True, use_lookahead=True, round_cache=rc)
+    local_g, s_idx = rc.build_local_substep_graph(snap_c, 0, allow_cancel=True, use_lookahead=True)
+    opts = local_g.actions[s_idx]
+    valid = [env.can_preview_action(snap_c, base_g.flow_ids[0], opt) for opt in opts]
+    route_slots = [idx for idx, (o, ok) in enumerate(zip(opts, valid)) if ok and o.kind == ActionKind.ROUTE]
+    assert len(route_slots) >= 2
+    ref_slot, alt_slot = route_slots[0], route_slots[1]
+
+    # 构造带正收益（选 alt_slot 净赚 +12）的合成反事实数据集（不同 seed 划分 train/val）
+    items = []
+    for seed_val in (101, 102):
+        for _ in range(4):
+            items.append(
+                {
+                    "graph": local_g,
+                    "flow_index": int(s_idx),
+                    "mask": torch.tensor(valid, dtype=torch.bool),
+                    "btrdr_ref_slot": int(ref_slot),
+                    "category": "contention_init",
+                    "seed": seed_val,
+                    "time": 0.0,
+                    "eval_actions": [
+                        {"slot": int(ref_slot), "label": "CAND_0", "delta_c30": 0.0, "delta_c60": 0.0},
+                        {"slot": int(alt_slot), "label": "CAND_1", "delta_c30": 12.0, "delta_c60": 12.0},
+                    ],
+                }
+            )
+    ds_path = tmp_path / "cf_smoke.pt"
+    torch.save(items, ds_path)
+
+    model = build_actor_critic(arch="r3_hetero", hidden_dim=16)
+    actor_params, _ = split_actor_critic_params(model)
+    cfg = TrainConfig(
+        rollout_steps=4,
+        updates=2,
+        epochs=1,
+        hidden_dim=16,
+        btrdr_residual_prior=1.0,
+        cf_dataset_path=str(ds_path),
+        cf_pretrain_epochs=15,
+        cf_pretrain_lr=5e-3,
+        cf_kl_coef=0.05,
+        critic_warmup_updates=1,
+        use_amp_bf16=False,
+    )
+    stats = _pretrain_actor_from_counterfactual(model, actor_params, cfg, torch.device("cpu"))
+    assert stats["n_train"] == 4 and stats["n_val"] == 4
+    assert stats["final_val_loss"] < stats["init_val_loss"]
+    assert stats["val_expected_gain_60"] > 0.0
+
+    # 3) 验证 train_parallel_mappo 支持 checkpoint_updates=(0,) 保存 after_cf.pt
+    out_dir = tmp_path / "cf_train"
+    summary = train_parallel_mappo(
+        raw_cfg,
+        cfg,
+        out_dir,
+        num_workers=1,
+        checkpoint_updates=(0,),
+    )
+    assert (out_dir / "after_cf.pt").exists()
+    assert "cf_pretrain" in summary
+
+
+def test_cf_double_window_labels_and_unreplayed_actions():
+    """方向反转仍保留真实 60 秒收益，训练掩码只保留具有明确监督信息的动作。"""
+    from leo_routing.learning.parallel import _prepare_cf_entries
+    from leo_routing.learning.trainer import TrainConfig
+
+    # 第 3 槽物理上合法但从未回放；第 2 槽晚期才获益；第 1 槽两窗均获益。
+    items = [{
+        "seed": seed, "mask": torch.ones(4, dtype=torch.bool), "flow_index": 0,
+        "graph": None, "btrdr_ref_slot": 0,
+        "eval_actions": [{"slot": 0, "delta_c30": 0, "delta_c60": 0},
+                         {"slot": 1, "delta_c30": 3, "delta_c60": 7},
+                         {"slot": 2, "delta_c30": -1, "delta_c60": 9}],
+    } for seed in (101, 102)]
+    train, val = _prepare_cf_entries(items, TrainConfig(), val_seed=101)
+    assert [entry["seed"] for entry in train] == [102]
+    assert [entry["seed"] for entry in val] == [101]
+    for entry in (train[0], val[0]):
+        assert entry["slot_gains"][2] == -1 and entry["slot_gain60"][2] == 9
+        assert entry["eval_mask"].tolist() == [True, True, True, False]
+        assert entry["loss_mask"].tolist() == [True, True, False, False]
+        assert entry["target_probs"][2:].tolist() == [0, 0]
+
+    # 长窗模式应让 60 秒更好的跨窗反转动作参与排序，继续排除未回放槽位。
+    config = TrainConfig(cf_long_horizon_ranking=True, cf_temperature=10.0)
+    _, long_val = _prepare_cf_entries(items, config, val_seed=101)
+    entry = long_val[0]
+    assert entry["loss_mask"].tolist() == [True, True, True, False]
+    expected = (0.9 * torch.softmax(torch.tensor([0., 7., 9.]) / 10, 0)
+                + 0.1 * torch.softmax(torch.tensor([0., 3., -1.]) / 10, 0))
+    torch.testing.assert_close(entry["target_probs"][:3], expected)
+    assert entry["target_probs"][3] == 0

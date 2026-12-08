@@ -333,3 +333,56 @@ print(json.dumps(env.summary()))
     assert summary["time_seconds"] == pytest.approx(256.62)
     assert summary["delivered_bits"] == pytest.approx(4_123_456.789)
     assert summary["mean_completion_seconds"] == pytest.approx(4.123456789)
+
+
+
+def test_proactive_timely_ready_rate_tracks_ready_vs_missed_and_ignores_unneeded():
+    """验证旧路失效前备路及时就绪率口径：及时切换计分子、断路未就绪计分母、非临期切换不干扰。"""
+    e1 = Edge(0, 0, 1, 0)
+    e2 = Edge(0, 1, 1, 1)
+    # 情况 A：e1 在 t=10 失效，流在 t=5 (min_life=5<=15) 提前建备路 e2，t=7 就绪 -> timely_ready=1
+    env_a = make_env([e1, e2], closes={e1: 10.0}, delta=1.0, pat=2.0)
+    env_a.add_flow(task(fid=0, data=25.0, rate=1.0))
+    env_a.step({0: Action.route((e1,))}, until=5.0)
+    while env_a.time < 5.0 - 1e-9:
+        env_a.step({}, until=5.0)
+    env_a.step({0: Action.route((e2,))}, until=8.0)
+    while env_a.time < 8.0 - 1e-9:
+        env_a.step({}, until=8.0)
+    sum_a = env_a.summary()
+    assert sum_a["handover_timely_ready"] == 1
+    assert sum_a["handover_missed_expiry"] == 0
+    assert sum_a["proactive_timely_ready_rate"] == pytest.approx(1.0)
+
+    # 情况 B：e1 在 t=10 失效，不提前建路导致 t=10 中断 -> missed_expiry=1
+    env_b = make_env([e1, e2], closes={e1: 10.0}, delta=1.0, pat=2.0)
+    env_b.add_flow(task(fid=0, data=25.0, rate=1.0))
+    env_b.step({0: Action.route((e1,))}, until=11.0)
+    while env_b.time < 11.0 - 1e-9:
+        env_b.step({}, until=11.0)
+    sum_b = env_b.summary()
+    assert sum_b["handover_timely_ready"] == 0
+    assert sum_b["handover_missed_expiry"] == 1
+    assert sum_b["proactive_timely_ready_rate"] == pytest.approx(0.0)
+
+    # 情况 C：e1 余寿 50s > 15s 且只需 25s（lookahead=60），提前切换到 e2 不属于切换需求事件
+    env_c = make_env([e1, e2], closes={e1: 50.0}, delta=1.0, pat=2.0)
+    env_c.config = EnvConfig(
+        delta_t=1.0,
+        pat_duration=2.0,
+        lookahead=60.0,
+        switch_protocol="make_before_break",
+        allow_rejection=True,
+        weights=env_c.config.weights,
+    )
+    env_c.add_flow(task(fid=0, data=25.0, rate=1.0))
+    env_c.step({0: Action.route((e1,))}, until=4.0)
+    while env_c.time < 4.0 - 1e-9:
+        env_c.step({}, until=4.0)
+    env_c.step({0: Action.route((e2,))}, until=7.0)
+    while env_c.time < 7.0 - 1e-9:
+        env_c.step({}, until=7.0)
+    sum_c = env_c.summary()
+    assert sum_c["handover_timely_ready"] == 0
+    assert sum_c["handover_missed_expiry"] == 0
+    assert sum_c["proactive_timely_ready_rate"] is None

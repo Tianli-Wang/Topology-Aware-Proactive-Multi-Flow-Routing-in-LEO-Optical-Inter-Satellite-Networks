@@ -687,6 +687,462 @@ def _bc_warmup_actor_from_btrdr(
     }
 
 
+
+
+def _prepare_cf_entries(
+    raw_items: list[dict],
+    config: TrainConfig,
+    val_seed: int | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """解析反事实采样样本为训练/验证条目，计算双窗保守净收益与软分布目标。"""
+    temp = max(float(config.cf_temperature), 1e-6)
+    gain_thr = float(config.cf_gain_threshold)
+    prepared: list[dict] = []
+    for it in raw_items:
+        mask = it["mask"].to(dtype=torch.bool).cpu()
+        n_actions = int(mask.shape[0])
+        if n_actions <= 1 or int(mask.sum()) <= 1:
+            continue
+        ref_slot = int(it["btrdr_ref_slot"])
+        if not (0 <= ref_slot < n_actions) or not bool(mask[ref_slot]):
+            continue
+
+        # 双窗方向明显相反的动作保留真实收益供评估，但不据此监督策略偏好。
+        ambiguous_slots = set()
+        slot_gain30 = {ref_slot: 0.0}
+        slot_gains: dict[int, float] = {ref_slot: 0.0}
+        slot_gain60: dict[int, float] = {ref_slot: 0.0}
+        for ea in it.get("eval_actions", ()):
+            s = int(ea["slot"])
+            if not (0 <= s < n_actions) or not bool(mask[s]):
+                continue
+            d30 = float(ea["delta_c30"])
+            d60 = float(ea["delta_c60"])
+            if s == ref_slot:
+                slot_gains[s] = 0.0
+                slot_gain60[s] = 0.0
+            else:
+                g = min(d30, d60)
+                if g <= 0.0 and max(d30, d60) > gain_thr:
+                    ambiguous_slots.add(s)
+                slot_gain30[s] = d30
+                slot_gains[s] = g
+                slot_gain60[s] = d60
+
+        if len(slot_gains) <= 1:
+            continue
+
+        best_alt_gain = max((g for s, g in slot_gains.items() if s != ref_slot), default=0.0)
+        is_pos = best_alt_gain > gain_thr
+        eval_slots = sorted(slot_gains)
+        eval_mask = torch.zeros((n_actions,), dtype=torch.bool)
+        eval_mask[eval_slots] = True
+        target_probs = torch.zeros((n_actions,), dtype=torch.float32)
+        supervised_slots = [s for s in eval_slots if s not in ambiguous_slots]
+        loss_mask = eval_mask.clone()
+        if ambiguous_slots:
+            loss_mask[sorted(ambiguous_slots)] = False
+        if is_pos:
+            scores = torch.tensor(
+                [max(-50.0, min(50.0, slot_gains[s])) / temp for s in supervised_slots],
+                dtype=torch.float32,
+            )
+            probs = torch.softmax(scores, dim=0)
+            for idx_s, s in enumerate(supervised_slots):
+                target_probs[s] = probs[idx_s]
+            raw_w = 1.0 + math.log1p(max(0.0, best_alt_gain))
+        else:
+            target_probs[ref_slot] = 1.0
+            raw_w = 1.0
+
+        if config.cf_long_horizon_ranking:
+            # 对所有已回放的动作直接构造同状态排序。先减最大值再做 softmax，
+            # 保留大收益/大损失的相对次序。未回放的合法动作不参与任一窗口的监督。
+            def window_target(gains):
+                values = torch.tensor([gains[s] for s in eval_slots], dtype=torch.float64)
+                return torch.softmax((values - values.max()) / temp, dim=0).float()
+
+            # 混合目标的交叉熵等于两个窗口交叉熵的加权和；权重事先固定。
+            target_probs[eval_slots] = 0.9 * window_target(slot_gain60) + 0.1 * window_target(slot_gain30)
+            loss_mask = eval_mask.clone()
+
+        sample = FlowSample(
+            flow_id=0,
+            graph=it["graph"],
+            flow_index=int(it["flow_index"]),
+            mask=mask,
+            action_index=ref_slot,
+            old_log_prob=0.0,
+            btrdr_ref_slot=ref_slot,
+        )
+        prepared.append(
+            {
+                "sample": sample,
+                "seed": int(it.get("seed", 0)),
+                "ref_slot": ref_slot,
+                "is_pos": is_pos,
+                "raw_weight": float(raw_w),
+                "eval_mask": eval_mask,
+                "loss_mask": loss_mask,
+                "target_probs": target_probs,
+                "slot_gains": slot_gains,
+                "slot_gain60": slot_gain60,
+            }
+        )
+
+    if not prepared:
+        raise ValueError("反事实数据集有效样本为空")
+
+    seeds = sorted({e["seed"] for e in prepared})
+    if len(seeds) >= 2:
+        val_seed = seeds[-1] if val_seed is None else val_seed
+        if val_seed not in seeds:
+            raise ValueError("指定的内部验证种子不在数据集中")
+        train_entries = [e for e in prepared if e["seed"] != val_seed]
+        val_entries = [e for e in prepared if e["seed"] == val_seed]
+    else:
+        rng = random.Random(int(config.seed) + 4099)
+        idx_all = list(range(len(prepared)))
+        rng.shuffle(idx_all)
+        n_val = max(1, len(idx_all) // 7) if len(idx_all) > 1 else 1
+        val_set = set(idx_all[:n_val])
+        train_entries = [prepared[i] for i in range(len(prepared)) if i not in val_set]
+        val_entries = [prepared[i] for i in range(len(prepared)) if i in val_set]
+        if not train_entries:
+            train_entries = list(val_entries)
+
+    # 平衡正收益偏离样本与保持基线样本的总权重，且将正负样本总权重比限制在 <=3.0 防止过度偏离
+    # 若只剩基线有明确标签，该状态对排序没有监督信息，仍可进入验证集。
+    train_entries = [e for e in train_entries if e["loss_mask"].sum().item() > 1]
+    if not train_entries:
+        raise ValueError("训练种子中没有可监督的动作对")
+    sum_pos = sum(e["raw_weight"] for e in train_entries if e["is_pos"])
+    sum_neg = sum(e["raw_weight"] for e in train_entries if not e["is_pos"])
+    pos_scale = 1.0
+    if sum_pos > 0.0 and sum_neg > 0.0:
+        if sum_pos > 3.0 * sum_neg:
+            pos_scale = (3.0 * sum_neg) / sum_pos
+        elif sum_pos < sum_neg:
+            pos_scale = min(3.0, sum_neg / sum_pos)
+    for e in train_entries:
+        e["weight"] = (e["raw_weight"] * pos_scale) if e["is_pos"] else e["raw_weight"]
+    for e in val_entries:
+        e["weight"] = e["raw_weight"]
+    return train_entries, val_entries
+
+
+def _build_cf_chunk_targets(
+    entries: list[dict],
+    actor_chunks: list[tuple],
+    spans: list[tuple[int, int]],
+    device: torch.device,
+) -> list[dict]:
+    meta = []
+    for chunk_data, (s_start, s_end) in zip(actor_chunks, spans):
+        max_actions = int(chunk_data[2])
+        sub = entries[s_start:s_end]
+        n_sub = len(sub)
+        w_t = torch.tensor([e["weight"] for e in sub], dtype=torch.float32, device=device)
+        eval_mask_pad = torch.zeros((n_sub, max_actions), dtype=torch.bool, device=device)
+        loss_mask_pad = torch.zeros_like(eval_mask_pad)
+        target_pad = torch.zeros((n_sub, max_actions), dtype=torch.float32, device=device)
+        for row_i, e in enumerate(sub):
+            m_len = int(e["eval_mask"].shape[0])
+            eval_mask_pad[row_i, :m_len] = e["eval_mask"].to(device)
+            loss_mask_pad[row_i, :m_len] = e["loss_mask"].to(device)
+            target_pad[row_i, :m_len] = e["target_probs"].to(device)
+        meta.append({"weights": w_t, "eval_mask": eval_mask_pad, "loss_mask": loss_mask_pad, "target_probs": target_pad, "entries": sub})
+    return meta
+
+
+def _apply_prior_to_raw_logits(
+    raw_logits: torch.Tensor,
+    ref_slots_t: torch.Tensor | None,
+    prior_bonus: float,
+) -> torch.Tensor:
+    if prior_bonus == 0.0 or ref_slots_t is None:
+        return raw_logits
+    max_actions = raw_logits.shape[1]
+    valid_ref = (ref_slots_t >= 0) & (ref_slots_t < max_actions)
+    if not bool(valid_ref.any()):
+        return raw_logits
+    out = raw_logits.clone()
+    rows = valid_ref.nonzero(as_tuple=False).squeeze(-1)
+    out[rows, ref_slots_t[rows]] = out[rows, ref_slots_t[rows]] + float(prior_bonus)
+    return out
+
+
+def _evaluate_cf_batched(
+    model: torch.nn.Module,
+    actor_chunks: list[tuple],
+    chunk_meta: list[dict],
+    prior_bonus: float,
+) -> dict[str, float]:
+    was_training = model.training
+    model.eval()
+    w_loss_sum = 0.0
+    w_total = 0.0
+    pos_hit = 0
+    pos_tot = 0
+    neg_stay = 0
+    neg_tot = 0
+    gain60_sum = 0.0
+    n_tot = 0
+    with torch.no_grad():
+        for chunk_data, meta in zip(actor_chunks, chunk_meta):
+            raw_logits, _, masks_pad = _forward_actor_chunk_masked_logits(model, chunk_data, prior_bonus=0.0)
+            ref_slots_t = chunk_data[10] if len(chunk_data) == 11 else None
+            prior_logits = _apply_prior_to_raw_logits(raw_logits, ref_slots_t, prior_bonus).float()
+            eval_logits = prior_logits.masked_fill(~meta["loss_mask"], -torch.inf)
+            eval_lp = eval_logits - eval_logits.logsumexp(dim=-1, keepdim=True)
+            ce = -(meta["target_probs"] * eval_lp.masked_fill(~meta["loss_mask"], 0.0)).sum(dim=-1)
+            w_loss_sum += float((meta["weights"] * ce).sum())
+            w_total += float(meta["weights"].sum())
+
+            preds = prior_logits.masked_fill(~meta["eval_mask"], -torch.inf).argmax(dim=-1).cpu().tolist()
+            for pred, e in zip(preds, meta["entries"]):
+                n_tot += 1
+                g60 = float(e["slot_gain60"].get(int(pred), 0.0))
+                gain60_sum += g60
+                if e["is_pos"]:
+                    pos_tot += 1
+                    if float(e["slot_gains"].get(int(pred), 0.0)) > 0.0:
+                        pos_hit += 1
+                else:
+                    neg_tot += 1
+                    if int(pred) == e["ref_slot"]:
+                        neg_stay += 1
+    if was_training:
+        model.train()
+    return {
+        "loss": (w_loss_sum / w_total) if w_total > 0.0 else 0.0,
+        "pos_recall": (pos_hit / pos_tot) if pos_tot > 0 else 1.0,
+        "neg_stay_rate": (neg_stay / neg_tot) if neg_tot > 0 else 1.0,
+        "expected_gain_60": (gain60_sum / n_tot) if n_tot > 0 else 0.0,
+    }
+
+
+def _evaluate_cf_unbatched(
+    model: torch.nn.Module,
+    entries: list[dict],
+    prior_bonus: float,
+) -> dict[str, float]:
+    was_training = model.training
+    model.eval()
+    w_loss_sum = 0.0
+    w_total = 0.0
+    pos_hit = 0
+    pos_tot = 0
+    neg_stay = 0
+    neg_tot = 0
+    gain60_sum = 0.0
+    with torch.no_grad():
+        for e in entries:
+            s = e["sample"]
+            dist = model.masked_distribution(
+                s.graph,
+                s.flow_index,
+                s.mask,
+                prior_slot=e["ref_slot"],
+                prior_bonus=prior_bonus,
+            )
+            dev = dist.logits.device
+            eval_m = e["loss_mask"].to(dev)
+            tgt = e["target_probs"].to(dev)
+            eval_logits = dist.logits.masked_fill(~eval_m, -torch.inf)
+            eval_lp = eval_logits - eval_logits.logsumexp(dim=-1, keepdim=True)
+            ce = -(tgt * eval_lp.masked_fill(~eval_m, 0.0)).sum()
+            w_loss_sum += float(ce) * e["weight"]
+            w_total += e["weight"]
+            pred = int(dist.logits.masked_fill(~e["eval_mask"].to(dev), -torch.inf).argmax())
+            gain60_sum += float(e["slot_gain60"].get(pred, 0.0))
+            if e["is_pos"]:
+                pos_tot += 1
+                if float(e["slot_gains"].get(pred, 0.0)) > 0.0:
+                    pos_hit += 1
+            else:
+                neg_tot += 1
+                if pred == e["ref_slot"]:
+                    neg_stay += 1
+    if was_training:
+        model.train()
+    n_tot = len(entries)
+    return {
+        "loss": (w_loss_sum / w_total) if w_total > 0.0 else 0.0,
+        "pos_recall": (pos_hit / pos_tot) if pos_tot > 0 else 1.0,
+        "neg_stay_rate": (neg_stay / neg_tot) if neg_tot > 0 else 1.0,
+        "expected_gain_60": (gain60_sum / n_tot) if n_tot > 0 else 0.0,
+    }
+
+
+def _pretrain_actor_from_counterfactual(
+    model: torch.nn.Module,
+    actor_params: list[torch.nn.Parameter],
+    config: TrainConfig,
+    device: torch.device,
+    *,
+    raw_items: list[dict] | None = None,
+    val_seed: int | None = None,
+) -> dict:
+    """利用带双窗净收益标签的反事实数据集对 Actor 执行成对排序/软分布预训练。"""
+    t_start = perf_counter()
+    # 留一法调用方只传外层训练数据，保证检查点选择接触不到外层测试种子。
+    if raw_items is None:
+        if config.cf_dataset_path is None:
+            raise ValueError("未指定 cf_dataset_path")
+        raw_items = torch.load(config.cf_dataset_path, weights_only=False)
+    train_entries, val_entries = _prepare_cf_entries(raw_items, config, val_seed)
+    random.Random(int(config.seed) + 7331).shuffle(train_entries)
+
+    n_train_pos = sum(1 for e in train_entries if e["is_pos"])
+    n_val_pos = sum(1 for e in val_entries if e["is_pos"])
+    prior_bonus = float(config.btrdr_residual_prior)
+    res_l2_coef = float(config.cf_residual_l2)
+    cf_optimizer = torch.optim.Adam(actor_params, lr=float(config.cf_pretrain_lr))
+
+    def _snapshot_actor():
+        return {k: v.detach().cpu().clone() for k, v in model.state_dict().items() if k.startswith("actor_")}
+
+    def _restore_actor(state: dict[str, torch.Tensor]):
+        cur = model.state_dict()
+        for k, v in state.items():
+            cur[k].copy_(v.to(cur[k].device))
+
+    best_score: tuple[int, float, float] | None = None
+    best_epoch = 0
+    best_val: dict[str, float] | None = None
+    best_state: dict[str, torch.Tensor] | None = None
+
+    if model.arch in _BATCHED_ARCHES:
+        default_chunk, max_demands = _configured_chunk_limits(config, device, arch=model.arch)
+        cf_chunk_size = min(64, default_chunk, max(1, len(train_entries) // 4))
+        train_samples = [e["sample"] for e in train_entries]
+        train_spans = _split_graph_indices(
+            [s.graph for s in train_samples], chunk_size=cf_chunk_size, max_demands_per_chunk=max_demands
+        )
+        train_chunks = _prepare_actor_chunks(
+            train_samples, device, chunk_size=cf_chunk_size, max_demands_per_chunk=max_demands, spans=train_spans
+        )
+        if model.arch == "r3_hetero" and not getattr(model, "ablate_port", False):
+            train_chunks = _attach_r3_port_cache_to_actor_chunks(train_chunks)
+        train_meta = _build_cf_chunk_targets(train_entries, train_chunks, train_spans, device)
+
+        val_samples = [e["sample"] for e in val_entries]
+        val_spans = _split_graph_indices(
+            [s.graph for s in val_samples], chunk_size=min(64, default_chunk), max_demands_per_chunk=max_demands
+        )
+        val_chunks = _prepare_actor_chunks(
+            val_samples, device, chunk_size=min(64, default_chunk), max_demands_per_chunk=max_demands, spans=val_spans
+        )
+        if model.arch == "r3_hetero" and not getattr(model, "ablate_port", False):
+            val_chunks = _attach_r3_port_cache_to_actor_chunks(val_chunks)
+        val_meta = _build_cf_chunk_targets(val_entries, val_chunks, val_spans, device)
+
+        init_val = _evaluate_cf_batched(model, val_chunks, val_meta, prior_bonus)
+        best_val = dict(init_val)
+        best_state = _snapshot_actor()
+        best_score = (1 if init_val["neg_stay_rate"] >= 0.75 else 0, init_val["expected_gain_60"], -init_val["loss"])
+
+        n_mb = max(4, min(len(train_chunks), max(1, (len(train_entries) + 63) // 64)))
+        model.train()
+        for ep in range(1, int(config.cf_pretrain_epochs) + 1):
+            for mb_indices in _partition_chunk_indices(len(train_chunks), n_mb):
+                cf_optimizer.zero_grad()
+                mb_w_sum = sum(float(train_meta[idx]["weights"].sum()) for idx in mb_indices)
+                mb_loss_val = 0.0
+                for idx in mb_indices:
+                    chunk_data = train_chunks[idx]
+                    meta = train_meta[idx]
+                    with _amp_bf16_context(device, config.use_amp_bf16):
+                        raw_logits, _, masks_pad = _forward_actor_chunk_masked_logits(
+                            model, chunk_data, prior_bonus=0.0
+                        )
+                    raw_logits = raw_logits.float()
+                    ref_slots_t = chunk_data[10] if len(chunk_data) == 11 else None
+                    prior_logits = _apply_prior_to_raw_logits(raw_logits, ref_slots_t, prior_bonus)
+                    eval_logits = prior_logits.masked_fill(~meta["loss_mask"], -torch.inf)
+                    eval_lp = eval_logits - eval_logits.logsumexp(dim=-1, keepdim=True)
+                    ce = -(meta["target_probs"] * eval_lp.masked_fill(~meta["loss_mask"], 0.0)).sum(dim=-1)
+                    if res_l2_coef > 0.0:
+                        valid_cnt = masks_pad.sum(dim=-1).clamp(min=1).to(torch.float32)
+                        res_sq = raw_logits.masked_fill(~masks_pad, 0.0).square().sum(dim=-1) / valid_cnt
+                        sample_loss = ce + res_l2_coef * res_sq
+                    else:
+                        sample_loss = ce
+                    chunk_loss = (meta["weights"] * sample_loss).sum() / max(mb_w_sum, 1e-8)
+                    chunk_loss.backward()
+                    mb_loss_val += float(chunk_loss.detach())
+                if not math.isfinite(mb_loss_val):
+                    raise FloatingPointError("反事实排序预训练损失出现非有限值")
+                torch.nn.utils.clip_grad_norm_(actor_params, config.max_grad_norm, error_if_nonfinite=True)
+                cf_optimizer.step()
+
+            cur_val = _evaluate_cf_batched(model, val_chunks, val_meta, prior_bonus)
+            cur_score = (1 if cur_val["neg_stay_rate"] >= 0.75 else 0, cur_val["expected_gain_60"], -cur_val["loss"])
+            if cur_score > best_score:
+                best_score = cur_score
+                best_epoch = ep
+                best_val = dict(cur_val)
+                best_state = _snapshot_actor()
+    else:
+        init_val = _evaluate_cf_unbatched(model, val_entries, prior_bonus)
+        best_val = dict(init_val)
+        best_state = _snapshot_actor()
+        best_score = (1 if init_val["neg_stay_rate"] >= 0.75 else 0, init_val["expected_gain_60"], -init_val["loss"])
+        model.train()
+        for ep in range(1, int(config.cf_pretrain_epochs) + 1):
+            cf_optimizer.zero_grad()
+            w_sum = sum(e["weight"] for e in train_entries)
+            losses = []
+            for e in train_entries:
+                s = e["sample"]
+                raw_dist = model.masked_distribution(s.graph, s.flow_index, s.mask)
+                prior_dist = model.masked_distribution(
+                    s.graph, s.flow_index, s.mask, prior_slot=e["ref_slot"], prior_bonus=prior_bonus
+                )
+                dev = prior_dist.logits.device
+                eval_m = e["loss_mask"].to(dev)
+                tgt = e["target_probs"].to(dev)
+                eval_logits = prior_dist.logits.masked_fill(~eval_m, -torch.inf)
+                eval_lp = eval_logits - eval_logits.logsumexp(dim=-1, keepdim=True)
+                ce = -(tgt * eval_lp.masked_fill(~eval_m, 0.0)).sum()
+                if res_l2_coef > 0.0:
+                    m_dev = s.mask.to(dev)
+                    valid_cnt = m_dev.sum().clamp(min=1).to(torch.float32)
+                    res_sq = raw_dist.logits.masked_fill(~m_dev, 0.0).square().sum() / valid_cnt
+                    s_loss = ce + res_l2_coef * res_sq
+                else:
+                    s_loss = ce
+                losses.append(e["weight"] * s_loss)
+            total_loss = torch.stack(losses).sum() / max(w_sum, 1e-8)
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(actor_params, config.max_grad_norm, error_if_nonfinite=True)
+            cf_optimizer.step()
+            cur_val = _evaluate_cf_unbatched(model, val_entries, prior_bonus)
+            cur_score = (1 if cur_val["neg_stay_rate"] >= 0.75 else 0, cur_val["expected_gain_60"], -cur_val["loss"])
+            if cur_score > best_score:
+                best_score = cur_score
+                best_epoch = ep
+                best_val = dict(cur_val)
+                best_state = _snapshot_actor()
+
+    assert best_state is not None and best_val is not None
+    _restore_actor(best_state)
+    return {
+        "n_train": len(train_entries),
+        "n_val": len(val_entries),
+        "n_train_pos": n_train_pos,
+        "n_val_pos": n_val_pos,
+        "init_val_loss": float(init_val["loss"]),
+        "final_val_loss": float(best_val["loss"]),
+        "best_epoch": int(best_epoch),
+        "val_pos_recall": float(best_val["pos_recall"]),
+        "val_neg_stay_rate": float(best_val["neg_stay_rate"]),
+        "val_expected_gain_60": float(best_val["expected_gain_60"]),
+        "cf_seconds": perf_counter() - t_start,
+    }
+
+
 def _rollout_worker_loop(
     conn,
     raw_config: dict,
@@ -1816,8 +2272,8 @@ def train_parallel_mappo(
     stages = set(checkpoint_updates)
     if any(update < 0 or update >= config.updates for update in stages):
         raise ValueError("阶段检查点须早于最后一次更新，0 表示 BC 结束")
-    if 0 in stages and config.bc_warmup_steps <= 0:
-        raise ValueError("保存 BC 后检查点需要启用 BC")
+    if 0 in stages and config.bc_warmup_steps <= 0 and config.cf_dataset_path is None:
+        raise ValueError("保存第 0 阶段检查点需要启用 BC 或 CF 预训练")
     output_dir.mkdir(parents=True, exist_ok=True)
     artifacts = [output_dir / name for name in ("checkpoint.pt", "training.jsonl", "summary.json")]
     if any(path.exists() for path in artifacts):
@@ -1944,6 +2400,30 @@ def train_parallel_mappo(
                         p.requires_grad_(False)
                 if 0 in stages:
                     save_checkpoint(output_dir / "after_bc.pt", {"algorithm": algo_name, "update": 0})
+            cf_pretrain_stats: dict | None = None
+            if config.cf_dataset_path is not None:
+                cf_pretrain_stats = _pretrain_actor_from_counterfactual(
+                    model, actor_params, config, device
+                )
+                print(
+                    "[cf_pretrain] "
+                    f"train={cf_pretrain_stats['n_train']} (pos={cf_pretrain_stats['n_train_pos']}) "
+                    f"val={cf_pretrain_stats['n_val']} (pos={cf_pretrain_stats['n_val_pos']}) "
+                    f"val_loss={cf_pretrain_stats['init_val_loss']:.3f}->{cf_pretrain_stats['final_val_loss']:.3f} "
+                    f"best_ep={cf_pretrain_stats['best_epoch']} "
+                    f"pos_rec={cf_pretrain_stats['val_pos_recall']:.3f} "
+                    f"neg_stay={cf_pretrain_stats['val_neg_stay_rate']:.3f} "
+                    f"exp_gain60={cf_pretrain_stats['val_expected_gain_60']:+.3f} "
+                    f"time={cf_pretrain_stats['cf_seconds']:.2f}s",
+                    flush=True,
+                )
+                if config.cf_kl_coef > 0.0 and bc_ref_model is None:
+                    # 冻结反事实预训练参考网络，避免 PPO 初期高方差策略梯度破坏排序边界
+                    bc_ref_model = deepcopy(model).to(device).eval()
+                    for p in bc_ref_model.parameters():
+                        p.requires_grad_(False)
+                if 0 in stages:
+                    save_checkpoint(output_dir / "after_cf.pt", {"algorithm": algo_name, "update": 0})
             for update_index in range(config.updates):
                 # 工作台通过可选观察器记录采样阶段。命令行调用默认跳过全部回调。
                 if observer:
@@ -1975,11 +2455,19 @@ def train_parallel_mappo(
                         lr_scale = min(1.0, actor_step / float(config.actor_warmup_updates))
                         for pg in actor_optimizer.param_groups:
                             pg["lr"] = float(config.learning_rate) * lr_scale
-                    if config.bc_kl_coef > 0.0 and bc_ref_model is not None:
-                        decay_steps = max(10, int(config.actor_warmup_updates) * 2)
-                        cur_bc_kl_coef = float(config.bc_kl_coef) * max(
-                            0.0, 1.0 - float(actor_step - 1) / float(decay_steps)
-                        )
+                    if bc_ref_model is not None:
+                        if config.bc_kl_coef > 0.0:
+                            decay_steps = max(10, int(config.actor_warmup_updates) * 2)
+                            cur_bc_kl_coef = max(
+                                cur_bc_kl_coef,
+                                float(config.bc_kl_coef)
+                                * max(0.0, 1.0 - float(actor_step - 1) / float(decay_steps)),
+                            )
+                        if config.cf_kl_coef > 0.0:
+                            # CF 参考锚点覆盖全部 Actor 更新阶段，逐步柔和衰减至 0.25 倍底噪
+                            cf_span = max(10, int(config.updates) - int(config.critic_warmup_updates))
+                            cf_scale = max(0.25, 1.0 - 0.75 * float(actor_step - 1) / float(cf_span))
+                            cur_bc_kl_coef = max(cur_bc_kl_coef, float(config.cf_kl_coef) * cf_scale)
                 t1 = perf_counter()
                 metrics = update_mappo_from_rollouts(
                     model,
@@ -2071,6 +2559,8 @@ def train_parallel_mappo(
         }
         if bc_warmup_stats is not None:
             summary["bc_warmup"] = bc_warmup_stats
+        if cf_pretrain_stats is not None:
+            summary["cf_pretrain"] = cf_pretrain_stats
         if critic_init_stats is not None:
             summary["critic_init"] = critic_init_stats
         if env_sum is not None:
@@ -2456,6 +2946,9 @@ def _eval_single_seed_with_env(
         "isl_starts": int(env_sum["isl_starts"]),
         "gsl_starts": int(env_sum["gsl_starts"]),
         "pat_failures": int(env_sum["pat_failures"]),
+        "handover_timely_ready": int(env_sum.get("handover_timely_ready", 0)),
+        "handover_missed_expiry": int(env_sum.get("handover_missed_expiry", 0)),
+        "proactive_timely_ready_rate": env_sum.get("proactive_timely_ready_rate"),
         "invalid": int(env_sum["invalid"]),
         "delivered_bits": float(env_sum["delivered_bits"]),
         "mean_k_flows": (k_flows_sum / decision_rounds) if decision_rounds > 0 else 0.0,
@@ -2654,7 +3147,11 @@ def evaluate_methods_parallel(
         "only_keep_ratio",
         "only_keep_or_cancel_ratio",
         "masked_candidate_ratio",
+        "handover_timely_ready",
+        "handover_missed_expiry",
+        "proactive_timely_ready_rate",
         "mean_step_wall_ms",
+        "p90_step_wall_ms",
         "elapsed_seconds",
     )
     for (method_name, seed), sub_rows in sorted(traj_groups.items()):
