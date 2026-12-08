@@ -314,6 +314,10 @@ def run_counterfactual_branch(
     h1_s: float = 30.0,
     h2_s: float = 60.0,
     observer=None,
+    h3_s: float | None = None,
+    initial_actions=None,
+    first_refresh=None,
+    stale_first_fids=(),
 ) -> dict:
     """执行单个动作在 `[t0, t0+h1]` 与 `[t0, t0+h2]` 的物理秒对齐反事实回放。"""
     b_env = clone_env_for_counterfactual(env)
@@ -326,17 +330,29 @@ def run_counterfactual_branch(
     base_int = b_env.interruption_seconds
     base_sw = b_env.totals["switches"]
 
-    round_actions = finish_round_with_btrdr(
+    # 单流分支沿用原仲裁；联合动作实验允许传入经过相同可行性检查的完整动作表。
+    round_actions = initial_actions if initial_actions is not None else finish_round_with_btrdr(
         b_env, b_snap, order, idx, prefix_actions, fid, action
     )
     t_mid = t0 + h1_s
     t_end = t0 + h2_s
     res = b_env.step(round_actions, order=order, until=t_mid)
+    if first_refresh is not None:
+        # 在首个后续事件记录候选重建结果。记录器只读取快照，不参与动作。
+        first_refresh(b_env, res.snapshot)
+    stale = tuple(stale_first_fids)
 
     def _run_until(target_t: float, cur_snap: Snapshot) -> Snapshot:
+        nonlocal stale
         s = cur_snap
         while b_env.time < target_t - 1e-9:
             s = prepare_snapshot_with_candidates(b_env, s)
+            if stale:
+                # 消融只固定首个后续决策中指定流的候选。物理合法性仍按新快照检查。
+                s = replace(s, candidates={
+                    **s.candidates, **{f: b_snap.candidates.get(f, ()) for f in stale if f in s.flows}
+                })
+                stale = ()
             fids = sorted(s.flows)
             ord_cur = stateless_order(fids, b_env.time, order_seed)
             work = s
@@ -359,13 +375,13 @@ def run_counterfactual_branch(
     i_30 = b_env.interruption_seconds - base_int
     sw_30 = b_env.totals["switches"] - base_sw
 
-    _run_until(t_end, snap_mid)
+    snap_end = _run_until(t_end, snap_mid)
     c_60 = b_env.total_cost - base_cost
     w_60 = b_env.waiting_seconds - base_wait
     i_60 = b_env.interruption_seconds - base_int
     sw_60 = b_env.totals["switches"] - base_sw
 
-    return {
+    result = {
         "c_30": float(c_30),
         "wait_30": float(w_30),
         "int_30": float(i_30),
@@ -375,6 +391,10 @@ def run_counterfactual_branch(
         "int_60": float(i_60),
         "sw_60": int(sw_60),
     }
+    if h3_s is not None:
+        _run_until(t0 + h3_s, snap_end)
+        result["c_120"] = b_env.total_cost - base_cost
+    return result
 
 
 def _worker_shard(args: tuple) -> dict:

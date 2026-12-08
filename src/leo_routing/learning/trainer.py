@@ -103,6 +103,8 @@ class TrainConfig:
     safe_keep_min_life_s: float | None = None
     # 训练期跳过仅有唯一合法动作（num_valid == 1）的流：其 Actor 梯度严格为 0，省去构图/推理/IPC/反传开销
     skip_forced_actor_samples: bool = True
+    # 并行训练中使每个有真实选择的事件获得同等总优势权重。
+    actor_equal_active_event_weight: bool = False
     # 反事实成对排序预训练数据路径与超参数（None 表示关闭）
     cf_dataset_path: str | None = None
     cf_pretrain_epochs: int = 25
@@ -201,6 +203,10 @@ class TrainConfig:
             raise ValueError("use_amp_bf16 必须是布尔值")
         if not isinstance(self.skip_forced_actor_samples, bool):
             raise ValueError("skip_forced_actor_samples 必须是布尔值")
+        if self.actor_equal_active_event_weight and (
+            not self.skip_forced_actor_samples or self.clip_mode != "per_flow"
+        ):
+            raise ValueError("等事件 Actor 权重要求按流裁剪且跳过强迫样本")
         if self.cf_dataset_path is not None and (not isinstance(self.cf_dataset_path, str) or not self.cf_dataset_path.strip()):
             raise ValueError("cf_dataset_path 必须是 None 或非空字符串")
         if isinstance(self.cf_pretrain_epochs, bool) or not isinstance(self.cf_pretrain_epochs, int) or self.cf_pretrain_epochs <= 0:
@@ -819,6 +825,8 @@ def train(
     """训练当前环境并保存 checkpoint；调用方决定何时显式 reset。"""
     if not env.config.event_driven:
         raise ValueError("逐流异构图 MAPPO 训练需要启用 event_driven")
+    if config.actor_equal_active_event_weight:
+        raise ValueError("等事件 Actor 权重需使用并行 MAPPO 训练入口")
     order_rng = random.Random(config.order_seed)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)

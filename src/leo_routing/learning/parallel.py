@@ -1639,6 +1639,12 @@ def update_mappo_from_rollouts(
     non_empty_ev_ids = [idx for idx, k in enumerate(event_total_k) if k > 0]
     non_empty_events = len(non_empty_ev_ids)
     active_non_empty_events = sum(1 for s, e in active_event_ranges if e > s)
+    if config.actor_equal_active_event_weight and active_non_empty_events:
+        # 降低同一事件内大量有效流对共享优势的重复计权。保持有效样本总权重，
+        # 从而与原配置使用相同量级的学习率；Critic 目标和优势归一化不变。
+        multiplicity = actor_advantages.new_tensor([e - s for s, e in active_event_ranges])
+        mean_count = active_flows / active_non_empty_events
+        actor_advantages = actor_advantages * (mean_count / multiplicity.clamp_min(1))
 
     # 计算被跳过的唯一合法动作（零梯度）样本在 Actor 损失与按流数统计中的精确常数补偿
     forced_clip_k_counts: dict[str, int] = defaultdict(int)
@@ -1650,6 +1656,8 @@ def update_mappo_from_rollouts(
         forced_const_obj = (
             torch.tensor(forced_per_ev, dtype=torch.float32, device=device) * actor_advantages
         ).sum().detach()
+        if config.actor_equal_active_event_weight:
+            forced_const_obj = actor_advantages.new_zeros(())
         for e, f_cnt in enumerate(forced_per_ev):
             if f_cnt > 0:
                 forced_clip_k_counts[str(event_total_k[e])] += f_cnt
