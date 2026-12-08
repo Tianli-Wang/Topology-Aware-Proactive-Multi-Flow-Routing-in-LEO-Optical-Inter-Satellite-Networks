@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -99,6 +100,20 @@ def _has_share_or_port_contention(sample: FlowSample) -> bool:
     return False
 
 
+@contextmanager
+def _strict_ieee_fp32():
+    """在严格 FP32 数学等价核验期间临时关闭 A100 TF32 截断，避免矩阵分块规模不同引入 10-bit 尾数噪音。"""
+    prev_matmul = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+
 def step1_verify_forward_equivalence(
     model_cpu,
     full_rollouts: list[Rollout],
@@ -172,10 +187,11 @@ def step1_verify_forward_equivalence(
                 max_single_vs_full_diff,
                 float((df.logits[sf.mask] - dl.logits[sl.mask]).abs().max()),
             )
-            b_row = batched_sub_logits[row_i, : sl.mask.shape[0]]
+            # Categorical.logits 为归一化对数概率，需对合批原始 masked_logits 先做 log_softmax 再逐项比对
+            b_row_lp = torch.log_softmax(batched_sub_logits[row_i, : sl.mask.shape[0]], dim=-1)
             max_single_vs_batch_diff = max(
                 max_single_vs_batch_diff,
-                float((dl.logits[sl.mask] - b_row[sl.mask]).abs().max()),
+                float((dl.logits[sl.mask] - b_row_lp[sl.mask]).abs().max()),
             )
 
     assert max_logits_diff <= 2e-5, f"合批 logits 偏差超阈值: {max_logits_diff}"
@@ -624,7 +640,8 @@ def main() -> None:
     local_rollouts = [_convert_rollout_to_local(r) for r in full_rollouts]
 
     print("[1/6] 验证全图 vs 局部图前向一致性（合批全量 + 512 单样本）...", flush=True)
-    res1 = step1_verify_forward_equivalence(model_cpu, full_rollouts, local_rollouts, device)
+    with _strict_ieee_fp32():
+        res1 = step1_verify_forward_equivalence(model_cpu, full_rollouts, local_rollouts, device)
 
     print("[2/6] 测量 IPC 序列化体积与分块打包耗时...", flush=True)
     chunk_size, max_demands = batching.resolve_chunk_limits(cfg.arch, device)
@@ -633,7 +650,8 @@ def main() -> None:
     )
 
     print("[3/6] 验证 GPU FP32 逐参数反向梯度与 8-minibatch PPO 一致性...", flush=True)
-    res3 = step3_verify_fp32_gradients(checkpoint, cfg, packed_full, packed_local, device)
+    with _strict_ieee_fp32():
+        res3 = step3_verify_fp32_gradients(checkpoint, cfg, packed_full, packed_local, device)
 
     print("[4/6] 对比 GPU BF16 3-epoch PPO 分项耗时与显存峰值...", flush=True)
     res4 = step4_benchmark_bf16_ppo(checkpoint, cfg, packed_full, packed_local, device)
@@ -642,7 +660,8 @@ def main() -> None:
     res5 = step5_verify_online_rollout(raw_cfg, cfg, model_cpu)
 
     print("[6/6] 验证 Heavy BC 预热与 CF 预训练路径等价性...", flush=True)
-    res6 = step6_verify_bc_and_cf(raw_cfg, cfg, full_rollouts, device)
+    with _strict_ieee_fp32():
+        res6 = step6_verify_bc_and_cf(raw_cfg, cfg, full_rollouts, device)
 
     report = {
         "step1_forward": res1,
