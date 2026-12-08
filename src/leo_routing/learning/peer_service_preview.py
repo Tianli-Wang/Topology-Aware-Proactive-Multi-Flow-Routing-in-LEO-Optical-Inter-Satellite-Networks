@@ -4,6 +4,28 @@ from leo_routing.core.candidates import path_readiness_features
 from leo_routing.core.models import Action
 
 
+def terminal_peers(work, later, legal_paths, direct_peers):
+    """保留同边流，并加入候选路使用相同物理端口的未决流，顺位沿用本轮。"""
+    terminals = {
+        endpoint for path in legal_paths for edge in path for endpoint in edge.endpoints
+    }
+    direct = set(direct_peers)
+    return [
+        b
+        for b in later
+        if b in direct
+        or (
+            not (work.flows[b].service_path or work.flows[b].target_path)
+            and any(
+                endpoint in terminals
+                for path in work.candidates.get(b, ())
+                for edge in path
+                for endpoint in edge.endpoints
+            )
+        )
+    ]
+
+
 def service_window(ready, lifetime, remaining, horizon):
     """返回当前路的初次服务时刻、预计释放时刻，以及窗口内需重路由的标志。"""
     if ready >= min(lifetime, horizon):

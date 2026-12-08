@@ -4,6 +4,8 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+from leo_routing.core.models import Edge
+
 
 def test_keep_margin_filters_only_active_abstention(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -81,3 +83,27 @@ def test_preview_releases_last_slot_when_route_expires(monkeypatch):
     assert after[1]["wait"] == 5.0
     assert after[0]["breaks"] and after[0]["interruption"] > 0
     assert not env.flows[0].target_path and not w.flows[1].target_path
+
+
+def test_terminal_expansion_includes_other_edges_and_preserves_order():
+    from leo_routing.learning.peer_service_preview import terminal_peers
+
+    shared = Edge(1, 0, 3, 0)
+    competitor = Edge(1, 0, 4, 0)
+    independent = Edge(1, 1, 4, 1)
+    candidates = {
+        1: [(shared,)],
+        2: [(competitor,)],
+        3: [(independent,)],
+        4: [(competitor,)],
+        5: [(competitor,)],
+    }
+    flows = dict(
+        (fid, SimpleNamespace(service_path=None, target_path=None))
+        for fid in candidates
+    )
+    flows[4].target_path = (competitor,)
+    flows[5].service_path = (competitor,)
+    work = SimpleNamespace(candidates=candidates, flows=flows)
+    # 流 2 用不同物理边却争同一端口。流 3 只共享卫星编号，4、5 已有路。
+    assert terminal_peers(work, (2, 3, 4, 1, 5), [(shared,)], [1]) == [2, 1]

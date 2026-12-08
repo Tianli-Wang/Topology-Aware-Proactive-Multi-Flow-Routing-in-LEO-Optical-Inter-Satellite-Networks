@@ -15,7 +15,7 @@ import torch
 import counterfactual_replay as cf
 from cf_multifuture import future_env
 from validate_peer_residual import heavy
-from leo_routing.learning.peer_service_preview import preview_cost
+from leo_routing.learning.peer_service_preview import preview_cost, terminal_peers
 
 
 def keep_margin(x, choice):
@@ -52,10 +52,14 @@ def calibrate(development):
     return max(scores, key=lambda t: (scores[t], t)), scores
 
 
-def replay(ef, w, order, idx, prefix, fid, peers, act):
+def replay(ef, w, order, idx, prefix, fid, peers, act, *, port_peers=None):
     """按仿真积分时的服务状态，把等待和中断流秒归到互斥的三组。"""
     counts = Counter()
     groups = {fid: "focal", **{p: "peers" for p in peers}}
+    group_names = ["focal", "peers", "other"]
+    if port_peers is not None:
+        groups.update({p: "port_peers" for p in port_peers if p not in groups})
+        group_names.insert(2, "port_peers")
 
     def observe(env, duration):
         for f in env.flows.values():
@@ -68,7 +72,7 @@ def replay(ef, w, order, idx, prefix, fid, peers, act):
     )
     out = {"total": result["c_60"]}
     wait = interruption = 0.0
-    for group in ("focal", "peers", "other"):
+    for group in group_names:
         a, b = counts[group, "waiting"], counts[group, "interruption"]
         out[f"{group}_waiting"] = a
         out[f"{group}_interruption"] = b
@@ -101,12 +105,17 @@ def audit(
     seed,
     state,
     service_window=False,
+    port_preview=False,
 ):
     k = picks["learned"]
     labels = [cf.action_label(a, legal) for a in acts]
     margin = keep_margin(x, k)
     picks["gated"] = gated(k, labels[k], margin, threshold)
     window = {}
+    port = {}
+    expanded = (
+        terminal_peers(w, order[idx + 1 :], legal, peers) if port_preview else None
+    )
     if service_window:
         picks["window_wait"] = picks["window_joint"] = k
         if k and labels[k] == "KEEP":
@@ -125,12 +134,29 @@ def audit(
                 baseline=before,
                 proposal=after,
             )
+    if port_preview:
+        picks["port_joint"] = picks["window_joint"]
+        if window:
+            # 比较两种预览时保持局部动态、代价权重和决策门相同，仅扩大纳入的流。
+            if expanded == peers:
+                port = window
+            else:
+                before_cost, before = preview_cost(env, w, fid, expanded, acts[0])
+                after_cost, after = preview_cost(env, w, fid, expanded, acts[k])
+                port = dict(
+                    joint_margin=before_cost - after_cost,
+                    baseline=before,
+                    proposal=after,
+                )
+            picks["port_joint"] = gated(k, labels[k], port["joint_margin"], 0.0)
     paired = []
     for rep in range(4):
         # 所有动作共享一份重抽的未来，每个状态的四份未来互相独立。
         fork, digest = future_env(env, 30000000000 + 1000 * seed + 10 * state + rep)
         results = {
-            j: replay(fork, w, order, idx, prefix, fid, peers, acts[j])
+            j: replay(
+                fork, w, order, idx, prefix, fid, peers, acts[j], port_peers=expanded
+            )
             for j in sorted(set(picks.values()))
         }
         delta = {
@@ -149,6 +175,8 @@ def audit(
         margin=margin,
         features=x.tolist(),
         window=window,
+        port=port,
+        expanded_peers=expanded,
         copies=paired,
     )
 
@@ -162,18 +190,26 @@ def main():
         action="store_true",
         help="对比寿命感知预约预览的等待目标和等待加中断目标",
     )
+    parser.add_argument(
+        "--port-preview",
+        action="store_true",
+        help="对比同边与同端口未决流，使用独立种子",
+    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     threshold, scores = calibrate(args.development)
     weights = json.loads((args.development / "weights.json").read_text())["7"]
-    seeds = list(range(341, 351) if args.service_window else range(321, 331))
+    service_window = args.service_window or args.port_preview
+    first_seed = 361 if args.port_preview else 341 if service_window else 321
+    seeds = list(range(first_seed, first_seed + 10))
     plan = dict(
         threshold=threshold,
         development_gains=scores,
         seeds=seeds,
         weights=weights,
-        service_window=args.service_window,
-        service_window_threshold=0.0 if args.service_window else None,
+        service_window=service_window,
+        service_window_threshold=0.0 if service_window else None,
+        port_preview=args.port_preview,
     )
     (args.output / "protocol.json").write_text(json.dumps(plan, indent=2))
     print(f"[1/11] 开发集阈值已冻结：{threshold:g} 流秒", flush=True)
@@ -195,7 +231,12 @@ def main():
                 s,
                 weights,
                 True,
-                partial(audit, threshold, service_window=args.service_window),
+                partial(
+                    audit,
+                    threshold,
+                    service_window=service_window,
+                    port_preview=args.port_preview,
+                ),
             ): s
             for s in seeds
         }
