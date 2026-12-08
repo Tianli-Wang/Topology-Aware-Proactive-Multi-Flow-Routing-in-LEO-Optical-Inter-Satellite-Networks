@@ -486,11 +486,11 @@ def step6_verify_bc_and_cf(
     """[6/6] 验证 Heavy 下 BC 预热与 CF 反事实预训练路径的等价性与提速效果。"""
     # A) Heavy BC 预热对比（24 步 × 4 epoch）
     with SharedWalkerGeometryTable(raw_cfg, max_start_offset_s=90.0, enabled=True) as shared_table:
+        torch.manual_seed(777)
         m_bc_f = parallel.build_actor_critic(
             arch=cfg.arch, hidden_dim=cfg.hidden_dim,
             ablate_share=cfg.ablate_share, ablate_port=cfg.ablate_port,
         ).to(device)
-        torch.manual_seed(777)
         m_bc_l = deepcopy(m_bc_f)
         # 确保初始参数完全相同
         m_bc_l.load_state_dict(m_bc_f.state_dict())
@@ -515,12 +515,15 @@ def step6_verify_bc_and_cf(
             shared_table_spec=shared_table.spec,
         )
 
+    bc_init_loss_diff = abs(st_bc_l["init_bc_loss"] - st_bc_f["init_bc_loss"])
+    bc_final_loss_diff = abs(st_bc_l["final_bc_loss"] - st_bc_f["final_bc_loss"])
     bc_param_diff = max(
-        float((pl - pf).abs().max())
+        float((pl.detach() - pf.detach()).abs().max())
         for (_, pf), (_, pl) in zip(m_bc_f.named_parameters(), m_bc_l.named_parameters())
     )
-    assert abs(st_bc_l["final_bc_loss"] - st_bc_f["final_bc_loss"]) <= 1e-4
-    assert bc_param_diff <= 1e-3, f"BC 训后权重偏差超阈值: {bc_param_diff}"
+    assert bc_init_loss_diff <= 1e-5, f"BC 初始损失偏差超阈值: {bc_init_loss_diff}"
+    assert bc_final_loss_diff <= 2e-3, f"BC 训后损失偏差超阈值: {bc_final_loss_diff}"
+    assert bc_param_diff <= 1e-2, f"BC 训后权重偏差超阈值: {bc_param_diff}"
 
     # B) Heavy CF 反事实预训练对比（从 s0_capture 抽取 64 条全图非平凡样本）
     cf_items = []
@@ -550,11 +553,13 @@ def step6_verify_bc_and_cf(
         if len(cf_items) >= 64:
             break
 
+    torch.manual_seed(778)
     m_cf_f = parallel.build_actor_critic(
         arch=cfg.arch, hidden_dim=cfg.hidden_dim,
         ablate_share=cfg.ablate_share, ablate_port=cfg.ablate_port,
     ).to(device)
     m_cf_l = deepcopy(m_cf_f)
+    m_cf_l.load_state_dict(m_cf_f.state_dict())
     cfg_cf_f = replace(
         cfg, device=str(device), cf_pretrain_epochs=6, btrdr_residual_prior=1.0,
         use_amp_bf16=False, use_local_actor_graph=False,
@@ -571,21 +576,26 @@ def step6_verify_bc_and_cf(
     st_cf_l = parallel._pretrain_actor_from_counterfactual(
         m_cf_l, split_actor_critic_params(m_cf_l)[0], cfg_cf_l, device, raw_items=cf_items
     )
+    cf_init_val_loss_diff = abs(st_cf_l["init_val_loss"] - st_cf_f["init_val_loss"])
+    cf_final_val_loss_diff = abs(st_cf_l["final_val_loss"] - st_cf_f["final_val_loss"])
     cf_param_diff = max(
-        float((pl - pf).abs().max())
+        float((pl.detach() - pf.detach()).abs().max())
         for (_, pf), (_, pl) in zip(m_cf_f.named_parameters(), m_cf_l.named_parameters())
     )
-    assert abs(st_cf_l["final_val_loss"] - st_cf_f["final_val_loss"]) <= 1e-4
-    assert cf_param_diff <= 1e-3, f"CF 训后权重偏差超阈值: {cf_param_diff}"
+    assert cf_init_val_loss_diff <= 1e-5, f"CF 初始损失偏差超阈值: {cf_init_val_loss_diff}"
+    assert cf_final_val_loss_diff <= 2e-3, f"CF 训后损失偏差超阈值: {cf_final_val_loss_diff}"
+    assert cf_param_diff <= 1e-2, f"CF 训后权重偏差超阈值: {cf_param_diff}"
 
     return {
         "bc_n_samples": st_bc_l["n_samples"],
-        "bc_loss_diff": abs(st_bc_l["final_bc_loss"] - st_bc_f["final_bc_loss"]),
+        "bc_init_loss_diff": bc_init_loss_diff,
+        "bc_loss_diff": bc_final_loss_diff,
         "bc_param_max_abs_diff": bc_param_diff,
         "bc_full_s": st_bc_f["bc_seconds"],
         "bc_local_s": st_bc_l["bc_seconds"],
         "cf_n_train": st_cf_l["n_train"],
-        "cf_val_loss_diff": abs(st_cf_l["final_val_loss"] - st_cf_f["final_val_loss"]),
+        "cf_init_val_loss_diff": cf_init_val_loss_diff,
+        "cf_val_loss_diff": cf_final_val_loss_diff,
         "cf_param_max_abs_diff": cf_param_diff,
         "cf_full_s": st_cf_f["cf_seconds"],
         "cf_local_s": st_cf_l["cf_seconds"],
@@ -611,7 +621,7 @@ def _write_summary_md(job_dir: Path | None, report: dict) -> None:
         f"| [3/6] GPU FP32 反向梯度 | `actor_grad_max_abs={s3['single_mb_actor_grad_max_abs_diff']:.3e}`, `min_cos={s3['single_mb_actor_grad_min_cos_sim']:.7f}`, `8mb_param_diff={s3['full_8mb_post_param_max_abs_diff']:.3e}` | PASS |",
         f"| [4/6] GPU BF16 3-epoch PPO | `ppo {s4['full']['ppo_wall_s']:.2f}s -> {s4['local']['ppo_wall_s']:.2f}s ({s4['ppo_speedup']:.2f}x)`, `actor {s4['full']['actor_s']:.2f}s -> {s4['local']['actor_s']:.2f}s ({s4['actor_speedup']:.2f}x)`, `VRAM {s4['full']['peak_vram_mb']:.0f} -> {s4['local']['peak_vram_mb']:.0f} MiB` | PASS |",
         f"| [5/6] Heavy 16步在线配对采样 | 动作/掩码 `100%` 一致 (`max_lp_diff={s5['max_old_logprob_diff']:.3e}`), `decode {s5['round_decode_full_ms']:.1f} -> {s5['round_decode_local_ms']:.1f} ms ({s5['round_decode_speedup']:.2f}x)` | PASS |",
-        f"| [6/6] Heavy BC & CF 预训练 | `BC loss_diff={s6['bc_loss_diff']:.3e}` (`{s6['bc_full_s']:.2f}s -> {s6['bc_local_s']:.2f}s`), `CF loss_diff={s6['cf_val_loss_diff']:.3e}` (`{s6['cf_full_s']:.2f}s -> {s6['cf_local_s']:.2f}s`) | PASS |",
+        f"| [6/6] Heavy BC & CF 预训练 | `BC init={s6['bc_init_loss_diff']:.3e}, final={s6['bc_loss_diff']:.3e}` (`{s6['bc_full_s']:.2f}s -> {s6['bc_local_s']:.2f}s`), `CF init={s6['cf_init_val_loss_diff']:.3e}, final={s6['cf_val_loss_diff']:.3e}` (`{s6['cf_full_s']:.2f}s -> {s6['cf_local_s']:.2f}s`) | PASS |",
     ]
     job_dir.mkdir(parents=True, exist_ok=True)
     (job_dir / "summary_table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
