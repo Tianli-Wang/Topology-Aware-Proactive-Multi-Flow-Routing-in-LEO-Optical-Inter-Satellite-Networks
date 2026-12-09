@@ -125,6 +125,16 @@ class TrainConfig:
     # 可选直接复用同架构/同配置预训练产物（after_bc.pt / after_cf.pt），超参扫描时免除重复预热开销
     init_bc_checkpoint: str | None = None
     init_cf_checkpoint: str | None = None
+    # ======================== Track 2（默认关闭的可选实验开关） ========================
+    # 5.2 Worker 动态步数负载均衡：按上一轮各 worker 每事件耗时的 EMA 反比调整本轮事件数，保持总事件预算一致
+    dynamic_worker_steps: bool = False
+    dynamic_worker_min_ratio: float = 0.5
+    dynamic_worker_max_ratio: float = 1.5
+    dynamic_worker_ema_alpha: float = 0.5
+    # 5.3 采样与更新异步重叠（1-step off-policy）：GPU 更新第 k 批的同时，CPU worker 使用旧权重并行采样第 k+1 批
+    async_rollout_overlap: bool = False
+    # 异步滞后采样可选裁剪阈值（None 表示沿用 clip_epsilon）
+    async_clip_epsilon: float | None = None
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -225,6 +235,25 @@ class TrainConfig:
             raise ValueError("skip_forced_actor_samples 必须是布尔值")
         if not isinstance(self.use_local_actor_graph, bool):
             raise ValueError("use_local_actor_graph 必须是布尔值")
+        if not isinstance(self.dynamic_worker_steps, bool):
+            raise ValueError("dynamic_worker_steps 必须是布尔值")
+        for name in ("dynamic_worker_min_ratio", "dynamic_worker_max_ratio", "dynamic_worker_ema_alpha"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(f"{name} 必须是有限数值")
+        if not (0.0 < float(self.dynamic_worker_min_ratio) <= 1.0 <= float(self.dynamic_worker_max_ratio)):
+            raise ValueError("需满足 0 < dynamic_worker_min_ratio <= 1 <= dynamic_worker_max_ratio")
+        if not (0.0 < float(self.dynamic_worker_ema_alpha) <= 1.0):
+            raise ValueError("dynamic_worker_ema_alpha 必须在 (0, 1] 内")
+        if not isinstance(self.async_rollout_overlap, bool):
+            raise ValueError("async_rollout_overlap 必须是布尔值")
+        if self.async_clip_epsilon is not None and (
+            isinstance(self.async_clip_epsilon, bool)
+            or not isinstance(self.async_clip_epsilon, (int, float))
+            or not math.isfinite(self.async_clip_epsilon)
+            or float(self.async_clip_epsilon) <= 0.0
+        ):
+            raise ValueError("async_clip_epsilon 必须是 None 或有限正数")
         if self.actor_equal_active_event_weight and (
             not self.skip_forced_actor_samples or self.clip_mode != "per_flow"
         ):

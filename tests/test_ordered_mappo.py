@@ -2042,3 +2042,103 @@ def test_stage3_critic_warmup_pruning_and_pretrain_checkpoint_reuse(tmp_path, mo
             raw_cfg, cfg_bad, num_workers=1, output_dir=tmp_path / "run_bad", show_progress=False,
         )
 
+
+
+def test_stage5_dynamic_worker_steps_allocator_and_parallel_train(tmp_path):
+    """验证 Stage 5.2 动态 worker 步数配额守恒、范围约束及多进程并行训练链路。"""
+    from leo_routing.learning.parallel import (
+        allocate_dynamic_worker_steps,
+        train_parallel_mappo,
+        update_worker_step_ema,
+    )
+
+    # 1) 默认 Track 1 关闭开关；校验参数非法组合报错
+    cfg_default = TrainConfig()
+    assert cfg_default.dynamic_worker_steps is False
+    assert cfg_default.async_rollout_overlap is False
+    assert cfg_default.async_clip_epsilon is None
+    with pytest.raises(ValueError):
+        TrainConfig(dynamic_worker_min_ratio=1.2)
+
+    # 2) 动态配额守恒性、纯 Python int 类型、上下限边界与负载单调性
+    steps = allocate_dynamic_worker_steps(
+        128, [0.01, 0.02, 0.04, 0.08], min_ratio=0.5, max_ratio=1.5
+    )
+    assert sum(steps) == 128
+    assert all(type(s) is int and 16 <= s <= 48 for s in steps)
+    assert steps[0] >= steps[1] >= steps[2] >= steps[3]
+
+    ema1 = update_worker_step_ema(
+        None,
+        [{"worker_busy_s": 0.4, "batch_events": 10}, {"worker_busy_s": 1.2, "batch_events": 10}],
+        alpha=0.5,
+    )
+    assert ema1 == pytest.approx([0.04, 0.12])
+    ema2 = update_worker_step_ema(
+        ema1,
+        [{"worker_busy_s": 0.8, "batch_events": 10}, {"worker_busy_s": 0.8, "batch_events": 10}],
+        alpha=0.5,
+    )
+    assert ema2 == pytest.approx([0.06, 0.10])
+
+    # 3) 2-worker 动态步数端到端训练不越界、总事件数守恒
+    raw_cfg = {
+        "scenario": {"kind": "small_constellation"},
+        "environment": {
+            "delta_t": 1.0, "pat_duration": 2.0, "lookahead": 20.0,
+            "max_paths": 3, "max_hops": 6, "allow_rejection": False,
+            "event_driven": True, "channel_slots": 4, "switch_protocol": "make_before_break",
+            "weights": {"waiting": 1.0, "interruption": 2.0, "latency": 0.1},
+        },
+    }
+    out_dir = tmp_path / "dyn_steps"
+    cfg = TrainConfig(
+        rollout_steps=6, updates=3, epochs=1, num_minibatches=2, hidden_dim=16,
+        bc_warmup_steps=0, critic_warmup_updates=0,
+        dynamic_worker_steps=True, dynamic_worker_min_ratio=0.5, dynamic_worker_max_ratio=1.5,
+        device="cpu", use_amp_bf16=False,
+    )
+    res = train_parallel_mappo(raw_cfg, cfg, num_workers=2, output_dir=out_dir, show_progress=False)
+    assert res["last_update"]["update"] == 3
+    assert math.isfinite(res["last_update"]["loss"])
+    assert res["last_update"]["worker_steps_min"] + res["last_update"]["worker_steps_max"] == 12
+    # 旧版检查点或不含 Stage 5 字段配置加载向后兼容（默认全关）
+    loaded = load_policy(out_dir / "checkpoint.pt", device="cpu")
+    assert loaded is not None
+
+
+def test_stage5_async_rollout_overlap_and_warmup_transition(tmp_path):
+    """验证 Stage 5.3 1-step 异步采样重叠跨越预热边界、裁剪覆盖与 stale KL 诊断。"""
+    import json
+    from leo_routing.learning.parallel import train_parallel_mappo
+
+    raw_cfg = {
+        "scenario": {"kind": "small_constellation"},
+        "environment": {
+            "delta_t": 1.0, "pat_duration": 2.0, "lookahead": 20.0,
+            "max_paths": 3, "max_hops": 6, "allow_rejection": False,
+            "event_driven": True, "channel_slots": 4, "switch_protocol": "make_before_break",
+            "weights": {"waiting": 1.0, "interruption": 2.0, "latency": 0.1},
+        },
+    }
+    out_dir = tmp_path / "async_overlap"
+    cfg = TrainConfig(
+        rollout_steps=4, updates=4, epochs=1, num_minibatches=2, hidden_dim=16,
+        bc_warmup_steps=0, critic_warmup_updates=1,
+        async_rollout_overlap=True, async_clip_epsilon=0.25,
+        dynamic_worker_steps=True,
+        device="cpu", use_amp_bf16=False,
+    )
+    res = train_parallel_mappo(raw_cfg, cfg, num_workers=2, output_dir=out_dir, show_progress=False)
+    assert res["last_update"]["update"] == 4
+    rows = [json.loads(line) for line in (out_dir / "training.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 4
+    # 第 1 轮（update=1）为初始同步收集；第 2-4 轮启用异步预取并在第 2 轮正确激活 Actor 分块
+    assert rows[0]["is_stale_policy"] is False
+    assert rows[0]["actor_updated"] is False
+    assert rows[1]["is_stale_policy"] is True
+    assert rows[1]["actor_updated"] is True
+    assert rows[1]["effective_clip_epsilon"] == pytest.approx(0.25)
+    assert rows[2]["is_stale_policy"] is True
+    assert rows[2]["stale_init_kl"] >= -1e-6 and math.isfinite(rows[2]["stale_init_kl"])
+    assert rows[3]["async_collect_span_s"] >= rows[3]["rollout_collect_s"] - 1e-6

@@ -16,7 +16,8 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import contextlib
 from copy import deepcopy
 import csv
-from dataclasses import asdict, is_dataclass, replace
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, is_dataclass, replace
 import hashlib
 import json
 import math
@@ -27,6 +28,7 @@ import os
 from pathlib import Path
 import random
 from statistics import mean, stdev
+import threading
 from time import perf_counter, process_time
 from typing import Any
 
@@ -1263,10 +1265,11 @@ def _rollout_worker_loop(
                 if cfg.arch in _BATCHED_ARCHES
                 else rollout
             )
+            pack_seconds = perf_counter() - pack_start
             if timing is not None:
                 timing.update(receive_started_at=receive_start, received_at=received,
                               weight_receive_s=received-receive_start,
-                              weight_load_s=collect_start-received, pack_s=perf_counter()-pack_start)
+                              weight_load_s=collect_start-received, pack_s=pack_seconds)
                 busy_parts = ("observe_s", "round_graph_s", "sample_critic_s", "env_step_s",
                               "bootstrap_s", "btrdr_s", "sample_round_s")
                 timing["worker_unattributed_s"] = collect_seconds - sum(timing[k] for k in busy_parts)
@@ -1278,6 +1281,8 @@ def _rollout_worker_loop(
                     {
                         "env_time": float(env.time),
                         "collect_s": collect_seconds,
+                        "pack_s": float(pack_seconds),
+                        "worker_busy_s": float(collect_seconds + pack_seconds),
                         "arrivals": int(env.totals["arrivals"]),
                         "completions": int(env.totals["completions"]),
                         "invalid": int(env.totals["invalid"]),
@@ -1305,6 +1310,108 @@ def _rollout_worker_loop(
         conn.close()
 
 
+def update_worker_step_ema(
+    prev_ema: list[float] | None,
+    worker_stats: Sequence[dict],
+    *,
+    alpha: float = 0.5,
+) -> list[float]:
+    """按各 worker 最近一轮真实单事件耗时（含打包时间）更新指数滑动均值（秒/事件）。"""
+    cur_rates: list[float] = []
+    for ws in worker_stats:
+        prof = ws.get("profile")
+        if isinstance(prof, dict) and "busy_s" in prof:
+            busy_s = float(prof["busy_s"])
+        else:
+            busy_s = float(ws.get("worker_busy_s", ws.get("collect_s", 0.0)))
+        n_ev = max(int(ws.get("batch_events", 1)), 1)
+        cur_rates.append(max(busy_s / float(n_ev), 1e-6))
+    if prev_ema is None or len(prev_ema) != len(cur_rates):
+        return cur_rates
+    a = float(alpha)
+    return [(1.0 - a) * float(old) + a * cur for old, cur in zip(prev_ema, cur_rates)]
+
+
+def allocate_dynamic_worker_steps(
+    total_events: int,
+    sec_per_event: Sequence[float],
+    *,
+    min_ratio: float = 0.5,
+    max_ratio: float = 1.5,
+) -> list[int]:
+    """按各 worker 单事件耗时倒数分配事件步数，在保证总事件数恒定的前提下削平尾部等待。"""
+    w_cnt = len(sec_per_event)
+    if w_cnt <= 0:
+        raise ValueError("sec_per_event 不能为空")
+    if total_events < w_cnt:
+        raise ValueError(f"total_events({total_events}) 不能少于 worker 数({w_cnt})")
+    if w_cnt == 1:
+        return [int(total_events)]
+
+    mean_steps = float(total_events) / float(w_cnt)
+    low = min(total_events // w_cnt, max(1, int(math.floor(mean_steps * float(min_ratio)))))
+    high = max(int(math.ceil(mean_steps)), int(math.ceil(mean_steps * float(max_ratio))))
+    inv_costs = [1.0 / max(float(c), 1e-6) for c in sec_per_event]
+
+    # 对单调分段线性函数 f(lam)=sum(clamp(lam * inv_costs[i], low, high)) 做二分求解，确保连续配额严格求和为 total_events
+    min_inv = min(inv_costs)
+    lo_lam = 0.0
+    hi_lam = float(high) / max(min_inv, 1e-12)
+    target = float(total_events)
+    for _ in range(64):
+        mid = 0.5 * (lo_lam + hi_lam)
+        s = sum(min(float(high), max(float(low), mid * w)) for w in inv_costs)
+        if s < target:
+            lo_lam = mid
+        else:
+            hi_lam = mid
+    opt_lam = 0.5 * (lo_lam + hi_lam)
+    alloc = [min(float(high), max(float(low), opt_lam * w)) for w in inv_costs]
+
+    # 在 [low, high] 边界约束下执行最大余数取整，并强制返回纯 Python int（兼容 ParallelRolloutPool 严格类型校验）
+    steps = [max(low, min(high, int(math.floor(x)))) for x in alloc]
+    diff = int(total_events) - sum(steps)
+    if diff > 0:
+        order = sorted(
+            (i for i in range(w_cnt) if steps[i] < high),
+            key=lambda i: (alloc[i] - steps[i], inv_costs[i], -i),
+            reverse=True,
+        )
+        for i in order[:diff]:
+            steps[i] += 1
+    elif diff < 0:
+        order = sorted(
+            (i for i in range(w_cnt) if steps[i] > low),
+            key=lambda i: (alloc[i] - steps[i], -inv_costs[i], i),
+        )
+        for i in order[: (-diff)]:
+            steps[i] -= 1
+    steps = [int(v) for v in steps]
+    assert sum(steps) == int(total_events) and all(low <= v <= high for v in steps)
+    return steps
+
+
+@dataclass
+class _PendingCollect:
+    """异步采样预取句柄：记录派发时刻并由后台线程持续排空多进程 Pipe，防止 OS 管道阻塞 GPU 更新。"""
+
+    steps: list[int]
+    include_actor_chunks: bool
+    profiling: bool
+    started: float
+    dispatched: float
+    dispatch_starts: list[float]
+    single_state_cpu: dict | None = None
+    raw_payloads: list[bytes | None] | None = None
+    recv_times: list[float] | None = None
+    recv_durations: list[float] | None = None
+    profile_timings: list[dict | None] | None = None
+    profile_durations: list[float] | None = None
+    wait_s_total: float = 0.0
+    receiver_error: BaseException | None = None
+    receiver_thread: threading.Thread | None = None
+
+
 class ParallelRolloutPool:
     """持久化多环境并行采样池（num_workers=1 时自动退化为零拷贝进程内模式）。"""
 
@@ -1328,6 +1435,7 @@ class ParallelRolloutPool:
         self._single_env: RoutingEnv | None = None
         self._single_model = None
         self._single_order_rng = None
+        self._pending_collect: _PendingCollect | None = None
         self.last_collect_profile: dict | None = None
 
         if self.num_workers == 1:
@@ -1387,30 +1495,118 @@ class ParallelRolloutPool:
                 self.close()
                 raise
 
-    def collect(
+    def has_pending_collect(self) -> bool:
+        """返回当前是否存在尚未回收的异步预取采样批次。"""
+        return self._pending_collect is not None
+
+    def start_collect(
         self,
         model: torch.nn.Module,
         rollout_steps: int | list[int],
         *,
         include_actor_chunks: bool = True,
-    ) -> tuple[list[Rollout | PackedRollout], list[dict]]:
-        """同步权重并采集独立轨迹；传列表时可为每条轨迹指定不同事件数。"""
-        steps = ([rollout_steps] * self.num_workers if isinstance(rollout_steps, int)
-                 else rollout_steps)
+    ) -> None:
+        """下发当前权重与各 worker 采样步数并在后台持续接收管道字节，支持与 GPU PPO 异步重叠。"""
+        if self._pending_collect is not None:
+            raise RuntimeError("上一批异步采样尚未通过 finish_collect() 回收")
+        steps = (
+            [rollout_steps] * self.num_workers
+            if isinstance(rollout_steps, int)
+            else list(rollout_steps)
+        )
         if len(steps) != self.num_workers or any(type(n) is not int or n <= 0 for n in steps):
             raise ValueError("每个 worker 必须有一个正的片段长度")
-        profiling = self.config.profile_collect
-        started = perf_counter() if profiling else 0.0
+        profiling = bool(self.config.profile_collect)
         if profiling and self.num_workers == 1:
             # 进程内路径没有 IPC，当前诊断只对多进程采样定义。
             raise ValueError("profile_collect 需要至少两个 worker")
+        started = perf_counter()
+
+        if self.num_workers == 1:
+            device = next(model.parameters()).device
+            single_state_cpu = (
+                {k: v.detach().cpu() for k, v in model.state_dict().items()}
+                if device.type != "cpu"
+                else None
+            )
+            self._pending_collect = _PendingCollect(
+                steps=steps,
+                include_actor_chunks=bool(include_actor_chunks),
+                profiling=profiling,
+                started=started,
+                dispatched=perf_counter(),
+                dispatch_starts=[],
+                single_state_cpu=single_state_cpu,
+            )
+            return
+
+        state_cpu = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        dispatch_starts: list[float] = []
+        for conn, length in zip(self._conns, steps):
+            if profiling:
+                dispatch_starts.append(perf_counter())
+            conn.send((state_cpu, length, bool(include_actor_chunks)))
+        dispatched = perf_counter()
+
+        req = _PendingCollect(
+            steps=steps,
+            include_actor_chunks=bool(include_actor_chunks),
+            profiling=profiling,
+            started=started,
+            dispatched=dispatched,
+            dispatch_starts=dispatch_starts,
+            raw_payloads=[None] * self.num_workers,
+            recv_times=[0.0] * self.num_workers,
+            recv_durations=[0.0] * self.num_workers,
+            profile_timings=[None] * self.num_workers,
+            profile_durations=[0.0] * self.num_workers,
+        )
+
+        conns_snapshot = list(self._conns)
+
+        def _drain_pipes() -> None:
+            pending_conns = {conn: wid for wid, conn in enumerate(conns_snapshot)}
+            try:
+                while pending_conns:
+                    wait_start = perf_counter()
+                    ready = mp_connection.wait(pending_conns.keys())
+                    if profiling:
+                        req.wait_s_total += perf_counter() - wait_start
+                    for conn in ready:
+                        wid = pending_conns.pop(conn)
+                        t_recv0 = perf_counter()
+                        data = conn.recv_bytes()
+                        t_recv1 = perf_counter()
+                        req.raw_payloads[wid] = data
+                        req.recv_durations[wid] = t_recv1 - t_recv0
+                        req.recv_times[wid] = t_recv1
+                        if profiling:
+                            t_p0 = perf_counter()
+                            req.profile_timings[wid] = conn.recv()
+                            req.profile_durations[wid] = perf_counter() - t_p0
+            except BaseException as exc:  # pragma: no cover - 仅在管道异常关闭时捕获回抛主线程
+                req.receiver_error = exc
+
+        recv_thread = threading.Thread(target=_drain_pipes, name="rollout-ipc-drain", daemon=True)
+        req.receiver_thread = recv_thread
+        self._pending_collect = req
+        recv_thread.start()
+
+    def finish_collect(
+        self,
+        *,
+        sync_model: torch.nn.Module | None = None,
+    ) -> tuple[list[Rollout | PackedRollout], list[dict]]:
+        """等待后台采样与管道排空全部完成，反序列化并按 wid 确定性顺序返回结果。"""
+        req = self._pending_collect
+        if req is None:
+            raise RuntimeError("没有正在进行的采样批次可供 finish_collect() 回收")
+        self._pending_collect = None
+        finish_enter = perf_counter()
+
         if self.num_workers == 1:
             assert self._single_env is not None and self._single_order_rng is not None
-            # 单进程下若主模型在 CUDA，为消除小图单步跨 PCIe 开销且与多进程严格一致，保留 CPU 影子模型采样
-            device = next(model.parameters()).device
-            if device.type == "cpu":
-                sample_model = model
-            else:
+            if req.single_state_cpu is not None:
                 if self._single_model is None:
                     self._single_model = build_actor_critic(
                         arch=self.config.arch,
@@ -1419,20 +1615,25 @@ class ParallelRolloutPool:
                         ablate_port=self.config.ablate_port,
                     ).to("cpu")
                     self._single_model.eval()
-                self._single_model.load_state_dict(
-                    {k: v.detach().cpu() for k, v in model.state_dict().items()}
-                )
+                self._single_model.load_state_dict(req.single_state_cpu)
                 sample_model = self._single_model
+            else:
+                if sync_model is None:
+                    raise RuntimeError("CPU 单进程模式缺少模型引用")
+                sample_model = sync_model
             collect_start = perf_counter()
             rollout = collect_rollout(
                 self._single_env,
                 sample_model,
-                steps[0],
+                req.steps[0],
                 self.config,
                 self._single_order_rng,
             )
+            collect_s = perf_counter() - collect_start
             stats = {
-                "collect_s": perf_counter() - collect_start,
+                "collect_s": collect_s,
+                "pack_s": 0.0,
+                "worker_busy_s": collect_s,
                 "env_time": float(self._single_env.time),
                 "arrivals": int(self._single_env.totals["arrivals"]),
                 "completions": int(self._single_env.totals["completions"]),
@@ -1447,54 +1648,65 @@ class ParallelRolloutPool:
             }
             return [rollout], [stats]
 
-        state_cpu = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-        dispatch_starts = []
-        for conn, length in zip(self._conns, steps):
-            if profiling:
-                dispatch_starts.append(perf_counter())
-            conn.send((state_cpu, length, bool(include_actor_chunks)))
-        dispatched = perf_counter() if profiling else 0.0
-        # 按先到先收顺序读取 Pipe，收齐后按 wid 还原确定性顺序
-        pending = {conn: wid for wid, conn in enumerate(self._conns)}
+        if req.receiver_thread is not None:
+            req.receiver_thread.join()
+        if req.receiver_error is not None:
+            raise req.receiver_error
+
         rollouts: list = [None] * self.num_workers
         worker_stats: list[dict] = [{} for _ in range(self.num_workers)]
-        wait_s = receive_s = deserialize_s = profile_receive_s = 0.0
-        while pending:
-            wait_start = perf_counter() if profiling else 0.0
-            ready = mp_connection.wait(pending.keys())
-            if profiling:
-                wait_s += perf_counter() - wait_start
-            for conn in ready:
-                wid = pending.pop(conn)
-                if profiling:
-                    recv_start = perf_counter()
-                    data = conn.recv_bytes()
-                    deserialize_start = perf_counter()
-                    reply = ForkingPickler.loads(data)
-                    received = perf_counter()
-                    del data
-                    receive_s += deserialize_start - recv_start
-                    deserialize_s += received - deserialize_start
-                else:
-                    reply = conn.recv()
-                if not isinstance(reply, tuple) or reply[0] != "ok":
-                    raise RuntimeError(f"采样进程 {wid} 运行失败：{reply}")
-                rollouts[wid] = reply[1]
-                worker_stats[wid] = reply[2]
-                if profiling:
-                    timing = conn.recv()
-                    profile_receive_s += perf_counter() - received
-                    timing.update(dispatch_started_at=dispatch_starts[wid], parent_received_at=received)
-                    worker_stats[wid]["profile"] = timing
-        if profiling:
-            wall = perf_counter() - started
-            phases = dict(weight_dispatch_s=dispatched-started, wait_ready_s=wait_s,
-                          receive_bytes_s=receive_s, deserialize_s=deserialize_s,
-                          profile_receive_s=profile_receive_s)
+        assert req.raw_payloads is not None and req.recv_times is not None and req.recv_durations is not None
+        deserialize_start = perf_counter()
+        for wid in range(self.num_workers):
+            data = req.raw_payloads[wid]
+            if data is None:
+                raise RuntimeError(f"采样进程 {wid} 未返回有效载荷")
+            reply = ForkingPickler.loads(data)
+            req.raw_payloads[wid] = None
+            if not isinstance(reply, tuple) or reply[0] != "ok":
+                raise RuntimeError(f"采样进程 {wid} 运行失败：{reply}")
+            rollouts[wid] = reply[1]
+            worker_stats[wid] = reply[2]
+            if req.profiling:
+                assert req.profile_timings is not None
+                timing = req.profile_timings[wid]
+                assert timing is not None
+                timing.update(
+                    dispatch_started_at=req.dispatch_starts[wid],
+                    parent_received_at=req.recv_times[wid],
+                )
+                worker_stats[wid]["profile"] = timing
+        deserialize_s = perf_counter() - deserialize_start
+
+        if req.profiling:
+            wall = perf_counter() - req.started
+            receive_s = sum(req.recv_durations)
+            profile_receive_s = sum(req.profile_durations or ())
+            phases = dict(
+                weight_dispatch_s=req.dispatched - req.started,
+                wait_ready_s=req.wait_s_total,
+                receive_bytes_s=receive_s,
+                deserialize_s=deserialize_s,
+                profile_receive_s=profile_receive_s,
+            )
             self.last_collect_profile = dict(
-                collect_wall_s=wall, **phases,
-                parent_unattributed_s=wall-sum(phases.values()))
+                collect_wall_s=wall,
+                exposed_wait_s=perf_counter() - finish_enter,
+                **phases,
+                parent_unattributed_s=wall - sum(phases.values()),
+            )
         return rollouts, worker_stats
+
+    def collect(
+        self,
+        model: torch.nn.Module,
+        rollout_steps: int | list[int],
+        *,
+        include_actor_chunks: bool = True,
+    ) -> tuple[list[Rollout | PackedRollout], list[dict]]:
+        """同步权重并采集独立轨迹；传列表时可为每条轨迹指定不同事件数。"""
+        self.start_collect(model, rollout_steps, include_actor_chunks=include_actor_chunks)
+        return self.finish_collect(sync_model=model)
 
     def primary_env_summary(self) -> dict | None:
         if self._single_env is not None:
@@ -1515,6 +1727,8 @@ class ParallelRolloutPool:
         return env_cfg, sc_cfg
 
     def close(self) -> None:
+        pending = self._pending_collect
+        self._pending_collect = None
         for conn in self._conns:
             try:
                 conn.send(None)
@@ -1526,6 +1740,8 @@ class ParallelRolloutPool:
             if proc.is_alive():
                 proc.terminate()
                 proc.join(timeout=1.0)
+        if pending is not None and pending.receiver_thread is not None and pending.receiver_thread.is_alive():
+            pending.receiver_thread.join(timeout=2.0)
         self._conns.clear()
         self._processes.clear()
         if self._shared_table is not None:
@@ -1573,6 +1789,7 @@ def update_mappo_from_rollouts(
     bc_ref_model=None,
     bc_kl_coef: float = 0.0,
     ppo_profile: dict | None = None,
+    is_stale_policy: bool = False,
 ) -> dict:
     """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
     t_update_start = perf_counter() if ppo_profile is not None else 0.0
@@ -1897,6 +2114,17 @@ def update_mappo_from_rollouts(
         model.train()
         last_diag: dict = {}
         denom_clip = total_flows if config.clip_mode == "per_flow" else non_empty_events
+        eff_clip_eps = (
+            float(config.async_clip_epsilon)
+            if (is_stale_policy and config.async_clip_epsilon is not None)
+            else float(config.clip_epsilon)
+        )
+        stale_init_kl_sum = 0.0
+        stale_init_ratio_sum = 0.0
+        stale_init_ratio_abs_dev_sum = 0.0
+        stale_init_count = 0
+        stale_init_clip_count = 0
+        stale_init_clip_denom = 0
         critic_prof_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
         actor_prof_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
         critic_cpu_s = 0.0
@@ -1989,7 +2217,7 @@ def update_mappo_from_rollouts(
                 elif ppo_profile is not None:
                     t_a_epoch = perf_counter()
                 actor_mb_groups = _partition_chunk_indices(len(actor_chunks), config.num_minibatches)
-                for mb_indices in actor_mb_groups:
+                for mb_order_idx, mb_indices in enumerate(actor_mb_groups):
                     actor_optimizer.zero_grad(set_to_none=True)
                     # 按 minibatch 所含可训练流数/非空可训练事件占比缩放全局事件分母，使梯度期望与全批完全同尺度
                     if config.clip_mode == "per_flow":
@@ -2060,15 +2288,24 @@ def update_mappo_from_rollouts(
                         with torch.no_grad():
                             event_log_diff_acc.index_add_(0, meta["ev_idx"], log_diff.detach())
                             kl_terms.append(((ratio.detach() - 1.0) - log_diff.detach()).sum())
+                            if epoch_index == 0 and mb_order_idx == 0:
+                                r_det = ratio.detach()
+                                ld_det = log_diff.detach()
+                                stale_init_kl_sum += float(((r_det - 1.0) - ld_det).sum())
+                                stale_init_ratio_sum += float(r_det.sum())
+                                stale_init_ratio_abs_dev_sum += float((r_det - 1.0).abs().sum())
+                                stale_init_count += int(r_det.numel())
 
                         if config.clip_mode == "per_flow":
                             adv = meta["adv"]
-                            clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
+                            clipped = ratio.clamp(1.0 - eff_clip_eps, 1.0 + eff_clip_eps)
                             actor_obj = torch.minimum(ratio * adv, clipped * adv).sum()
                             with torch.no_grad():
-                                clip_flags_list.append(
-                                    (ratio.detach() - 1.0).abs() > config.clip_epsilon
-                                )
+                                c_flags = (ratio.detach() - 1.0).abs() > eff_clip_eps
+                                clip_flags_list.append(c_flags)
+                                if epoch_index == 0 and mb_order_idx == 0:
+                                    stale_init_clip_count += int(c_flags.sum())
+                                    stale_init_clip_denom += int(c_flags.numel())
                         else:
                             ev_log_diff = log_diff.new_zeros((meta["n_ev"],)).index_add(
                                 0, meta["local_ev_idx"], log_diff
@@ -2076,13 +2313,15 @@ def update_mappo_from_rollouts(
                             joint_ratio = ev_log_diff.exp()
                             adv = meta["ev_adv"]
                             clipped_j = joint_ratio.clamp(
-                                1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon
+                                1.0 - eff_clip_eps, 1.0 + eff_clip_eps
                             )
                             actor_obj = torch.minimum(joint_ratio * adv, clipped_j * adv).sum()
                             with torch.no_grad():
-                                clip_flags_list.append(
-                                    (joint_ratio.detach() - 1.0).abs() > config.clip_epsilon
-                                )
+                                c_flags = (joint_ratio.detach() - 1.0).abs() > eff_clip_eps
+                                clip_flags_list.append(c_flags)
+                                if epoch_index == 0 and mb_order_idx == 0:
+                                    stale_init_clip_count += int(c_flags.sum())
+                                    stale_init_clip_denom += int(c_flags.numel())
 
                         mb_loss_term = -actor_obj - config.entropy_coefficient * ent_sum
                         if chunk_bc_kl_sum is not None:
@@ -2192,6 +2431,20 @@ def update_mappo_from_rollouts(
                 ),
                 "num_minibatches": int(config.num_minibatches),
                 "actor_updated": bool(update_actor),
+                "is_stale_policy": bool(is_stale_policy),
+                "effective_clip_epsilon": float(eff_clip_eps),
+                "stale_init_kl": (
+                    stale_init_kl_sum / stale_init_count if stale_init_count > 0 else 0.0
+                ),
+                "stale_init_ratio_mean": (
+                    stale_init_ratio_sum / stale_init_count if stale_init_count > 0 else 1.0
+                ),
+                "stale_init_ratio_abs_dev": (
+                    stale_init_ratio_abs_dev_sum / stale_init_count if stale_init_count > 0 else 0.0
+                ),
+                "stale_init_clip_fraction": (
+                    stale_init_clip_count / stale_init_clip_denom if stale_init_clip_denom > 0 else 0.0
+                ),
             }
             if epoch_callback:
                 epoch_callback(epoch_index + 1)
@@ -2613,25 +2866,70 @@ def train_parallel_mappo(
                         p.requires_grad_(False)
                 if 0 in stages:
                     save_checkpoint(output_dir / "after_cf.pt", {"algorithm": algo_name, "update": 0})
+            worker_step_ema: list[float] | None = None
+            prefetched_for_update: int | None = None
+            prefetch_dispatch_s = 0.0
+            prefetch_started_at = 0.0
+
+            def _plan_steps_for_update(used_events: int, ema: list[float] | None) -> int | list[int] | None:
+                limit = (
+                    config.rollout_steps
+                    if config.rollout_physical_seconds is None
+                    else config.rollout_event_cap
+                )
+                if config.train_event_budget is not None:
+                    remaining = config.train_event_budget - used_events
+                    if remaining < num_workers:
+                        return None
+                    limit = min(limit, remaining // num_workers)
+                if (
+                    config.dynamic_worker_steps
+                    and num_workers > 1
+                    and config.rollout_physical_seconds is None
+                    and ema is not None
+                ):
+                    return allocate_dynamic_worker_steps(
+                        int(limit) * num_workers,
+                        ema,
+                        min_ratio=config.dynamic_worker_min_ratio,
+                        max_ratio=config.dynamic_worker_max_ratio,
+                    )
+                return int(limit)
+
             for update_index in range(config.updates):
                 # 工作台通过可选观察器记录采样阶段。命令行调用默认跳过全部回调。
                 if observer:
                     observer.phase("rollout_started", update_index + 1)
-                t0 = perf_counter()
-                limit = config.rollout_steps if config.rollout_physical_seconds is None else config.rollout_event_cap
-                if config.train_event_budget is not None:
-                    # 同一更新给所有 worker 相同的事件上限，末批最多剩余 W-1 个事件。
-                    used = history[-1]["steps"] if history else 0
-                    remaining = config.train_event_budget - used
-                    if remaining < num_workers:
+                update_actor = update_index >= config.critic_warmup_updates
+                used_before = history[-1]["steps"] if history else 0
+                if prefetched_for_update == update_index:
+                    t_wait0 = perf_counter()
+                    rollouts, worker_stats = pool.finish_collect(sync_model=model)
+                    t_collect = prefetch_dispatch_s + (perf_counter() - t_wait0)
+                    async_span_s = perf_counter() - prefetch_started_at
+                    batch_is_stale = True
+                    prefetched_for_update = None
+                else:
+                    planned_steps = _plan_steps_for_update(used_before, worker_step_ema)
+                    if planned_steps is None:
                         if not history:
                             raise ValueError("训练总事件预算必须至少等于 worker 数")
                         break
-                    limit = min(limit, remaining // num_workers)
-                update_actor = update_index >= config.critic_warmup_updates
-                # Critic 独立预热期不打包与传输 Actor 分块，显著节省 worker 侧 pack 与主进程 Pipe 反序列化
-                rollouts, worker_stats = pool.collect(model, limit, include_actor_chunks=update_actor)
-                t_collect = perf_counter() - t0
+                    t0 = perf_counter()
+                    # Critic 独立预热期不打包与传输 Actor 分块，显著节省 worker 侧 pack 与主进程 Pipe 反序列化
+                    rollouts, worker_stats = pool.collect(
+                        model, planned_steps, include_actor_chunks=update_actor
+                    )
+                    t_collect = perf_counter() - t0
+                    async_span_s = t_collect
+                    batch_is_stale = False
+
+                batch_total_events = sum(int(ws.get("batch_events", 0)) for ws in worker_stats)
+                if config.dynamic_worker_steps and num_workers > 1:
+                    worker_step_ema = update_worker_step_ema(
+                        worker_step_ema, worker_stats, alpha=config.dynamic_worker_ema_alpha
+                    )
+
                 if update_index == 0 and config.critic_steady_state_init and not is_resumed:
                     critic_init_stats = calibrate_critic_steady_state_bias(
                         model, rollouts, config.discount_rate
@@ -2648,6 +2946,26 @@ def train_parallel_mappo(
                 if observer:
                     observer.phase("rollout_completed", update_index + 1)
                     observer.phase("ppo_started", update_index + 1)
+
+                # Track 2 (5.3)：在完成 Critic 初值校准且进入 GPU PPO 更新前，立即把当前旧权重派发给 worker 预取第 k+1 批
+                if (
+                    config.async_rollout_overlap
+                    and num_workers > 1
+                    and (update_index + 1) < config.updates
+                ):
+                    next_steps = _plan_steps_for_update(
+                        used_before + batch_total_events, worker_step_ema
+                    )
+                    if next_steps is not None:
+                        next_update_actor = (update_index + 1) >= config.critic_warmup_updates
+                        t_disp0 = perf_counter()
+                        pool.start_collect(
+                            model, next_steps, include_actor_chunks=next_update_actor
+                        )
+                        prefetch_started_at = t_disp0
+                        prefetch_dispatch_s = perf_counter() - t_disp0
+                        prefetched_for_update = update_index + 1
+
                 cur_bc_kl_coef = 0.0
                 if update_actor:
                     actor_step = update_index - config.critic_warmup_updates + 1
@@ -2683,9 +3001,9 @@ def train_parallel_mappo(
                     update_actor=update_actor,
                     bc_ref_model=bc_ref_model,
                     bc_kl_coef=cur_bc_kl_coef,
+                    is_stale_policy=batch_is_stale,
                 )
                 t_update = perf_counter() - t1
-                batch_total_events = sum(int(ws.get("batch_events", 0)) for ws in worker_stats)
                 batch_total_physical_s = sum(float(ws.get("batch_physical_s", 0.0)) for ws in worker_stats)
                 mean_event_dt_s = batch_total_physical_s / max(batch_total_events, 1)
                 denom_s = max(batch_total_physical_s, 1e-9)
@@ -2722,6 +3040,10 @@ def train_parallel_mappo(
                     waiting_per_physical_s=waiting_per_physical_s,
                     interruption_per_physical_s=interruption_per_physical_s,
                     non_exempt_switch_penalty_per_physical_s=non_exempt_switch_penalty_per_physical_s,
+                    async_collect_span_s=async_span_s,
+                    async_overlap_saved_s=max(0.0, async_span_s - t_collect),
+                    worker_steps_min=min(int(ws.get("batch_events", 0)) for ws in worker_stats),
+                    worker_steps_max=max(int(ws.get("batch_events", 0)) for ws in worker_stats),
                 )
                 history.append(metrics)
                 if observer:

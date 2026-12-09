@@ -273,6 +273,9 @@ def run_train_method(
             rollout_event_cap=cfg.rollout_event_cap, train_event_budget=cfg.train_event_budget,
             btrdr_residual_prior=cfg.btrdr_residual_prior,
             safe_keep_min_life_s=cfg.safe_keep_min_life_s,
+            dynamic_worker_steps=cfg.dynamic_worker_steps,
+            async_rollout_overlap=cfg.async_rollout_overlap,
+            async_clip_epsilon=cfg.async_clip_epsilon,
             train_switch_exempt_proactive_s=cfg.train_switch_exempt_proactive_s,
             bc_warmup_steps=cfg.bc_warmup_steps, train_switch_weight=cfg.train_switch_weight,
         ), ensure_ascii=False), flush=True)
