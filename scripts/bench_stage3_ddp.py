@@ -214,7 +214,7 @@ def _ddp_ppo_worker(
     use_amp_bf16: bool,
     epochs: int,
     capture_grads: bool,
-    out_queue,
+    out_dir_str: str,
 ) -> None:
     """单卡或双卡 DDP-MAPPO 更新执行器（与单机版保持严格全局 GAE、全局分母与逐步优化语义一致）。"""
     os.environ["MASTER_ADDR"] = "127.0.0.1"
@@ -224,6 +224,13 @@ def _ddp_ppo_worker(
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     dev_name = torch.cuda.get_device_name(rank)
+    if capture_grads:
+        # 梯度核验关闭 TF32，消除 A100 与 RTX6000D 异构矩阵乘精度差异
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    else:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     checkpoint, _, cfg0, model = initial(Path(run_dir_str), device="cpu")
     cfg = replace(
@@ -358,7 +365,12 @@ def _ddp_ppo_worker(
                             p.grad = torch.zeros_like(p)
                         dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
                 if capture_grads and first_critic_grad is None:
-                    first_critic_grad = torch.cat([p.grad.detach().float().flatten().cpu() for p in critic_params])
+                    first_critic_grad = torch.cat([
+                        p.grad.detach().float().flatten().cpu()
+                        if p.grad is not None
+                        else torch.zeros(p.numel(), dtype=torch.float32)
+                        for p in critic_params
+                    ])
                 torch.nn.utils.clip_grad_norm_(critic_params, cfg.max_grad_norm, error_if_nonfinite=True)
                 critic_opt.step()
 
@@ -390,7 +402,7 @@ def _ddp_ppo_worker(
                             cfg.clip_mode,
                         )
                         with parallel._amp_bf16_context(device, cfg.use_amp_bf16):
-                            nlps, ents, _, _ = batching._forward_actor_chunk(model_run, m_chunk)
+                            nlps, ents = batching._forward_actor_chunk(model_run, m_chunk)
                         nlps = nlps.float()
                         ents = ents.float()
                         ratio = torch.exp(nlps - m_meta["old_lp"])
@@ -407,7 +419,12 @@ def _ddp_ppo_worker(
                             p.grad = torch.zeros_like(p)
                         dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
                 if capture_grads and first_actor_grad is None:
-                    first_actor_grad = torch.cat([p.grad.detach().float().flatten().cpu() for p in actor_params])
+                    first_actor_grad = torch.cat([
+                        p.grad.detach().float().flatten().cpu()
+                        if p.grad is not None
+                        else torch.zeros(p.numel(), dtype=torch.float32)
+                        for p in actor_params
+                    ])
                 torch.nn.utils.clip_grad_norm_(actor_params, cfg.max_grad_norm, error_if_nonfinite=True)
                 actor_opt.step()
 
@@ -441,47 +458,54 @@ def _ddp_ppo_worker(
                 "actor_loss": last_a_loss,
             })
 
+    out_file = Path(out_dir_str) / f"ddp_tmp_g{1 if capture_grads else 0}_w{world_size}_r{rank}.pt"
     if rank == 0:
         if capture_grads:
-            out_queue.put({"device_name": dev_name, "grad": captured_grad})
+            torch.save({"device_name": dev_name, "grad": captured_grad}, out_file)
         else:
-            out_queue.put({
+            torch.save(
+                {
+                    "device_name": dev_name,
+                    "rank": rank,
+                    "total_s": mean(x["total_s"] for x in trial_stats),
+                    "h2d_setup_s": mean(x["h2d_setup_s"] for x in trial_stats),
+                    "compute_nccl_s": mean(x["compute_nccl_s"] for x in trial_stats),
+                    "peak_vram_mib": max(x["peak_vram_mib"] for x in trial_stats),
+                    "value_loss": trial_stats[-1]["value_loss"],
+                    "actor_loss": trial_stats[-1]["actor_loss"],
+                },
+                out_file,
+            )
+    elif not capture_grads:
+        torch.save(
+            {
                 "device_name": dev_name,
                 "rank": rank,
-                "total_s": mean(x["total_s"] for x in trial_stats),
-                "h2d_setup_s": mean(x["h2d_setup_s"] for x in trial_stats),
-                "compute_nccl_s": mean(x["compute_nccl_s"] for x in trial_stats),
                 "peak_vram_mib": max(x["peak_vram_mib"] for x in trial_stats),
-                "value_loss": trial_stats[-1]["value_loss"],
-                "actor_loss": trial_stats[-1]["actor_loss"],
-            })
-    elif not capture_grads:
-        out_queue.put({
-            "device_name": dev_name,
-            "rank": rank,
-            "peak_vram_mib": max(x["peak_vram_mib"] for x in trial_stats),
-        })
+            },
+            out_file,
+        )
 
     if world_size > 1:
         dist.destroy_process_group()
 
 
-def run_ddp_suite(run_dir: Path, packed_path: Path) -> dict:
-    ctx = mp.get_context("spawn")
+def run_ddp_suite(run_dir: Path, packed_path: Path, out_dir: Path) -> dict:
     res = {}
 
     # 1) FP32 1-epoch 第一 minibatch 梯度严格等价性 (1-GPU vs 2-GPU DDP)
     grad_data = {}
     for w in (1, 2):
-        q = ctx.SimpleQueue()
         port = _find_free_port()
         mp.spawn(
             _ddp_ppo_worker,
-            args=(w, port, str(run_dir), str(packed_path), False, 1, True, q),
+            args=(w, port, str(run_dir), str(packed_path), False, 1, True, str(out_dir)),
             nprocs=w,
             join=True,
         )
-        grad_data[w] = q.get()["grad"]
+        r0_file = out_dir / f"ddp_tmp_g1_w{w}_r0.pt"
+        grad_data[w] = torch.load(r0_file, map_location="cpu", weights_only=False)["grad"]
+        r0_file.unlink()
 
     ag1, ag2 = grad_data[1]["actor_grad"], grad_data[2]["actor_grad"]
     cg1, cg2 = grad_data[1]["critic_grad"], grad_data[2]["critic_grad"]
@@ -497,15 +521,18 @@ def run_ddp_suite(run_dir: Path, packed_path: Path) -> dict:
 
     # 2) BF16 3-epoch 吞吐对比 (1-GPU vs 2-GPU DDP)
     for w in (1, 2):
-        q = ctx.SimpleQueue()
         port = _find_free_port()
         mp.spawn(
             _ddp_ppo_worker,
-            args=(w, port, str(run_dir), str(packed_path), True, 3, False, q),
+            args=(w, port, str(run_dir), str(packed_path), True, 3, False, str(out_dir)),
             nprocs=w,
             join=True,
         )
-        items = [q.get() for _ in range(w)]
+        items = []
+        for r in range(w):
+            rf = out_dir / f"ddp_tmp_g0_w{w}_r{r}.pt"
+            items.append(torch.load(rf, map_location="cpu", weights_only=False))
+            rf.unlink()
         r0 = next(x for x in items if x["rank"] == 0)
         entry = {
             "world_size": w,
@@ -575,11 +602,11 @@ def main() -> None:
     gpu_cnt = torch.cuda.device_count()
     if gpu_cnt >= 2:
         try:
-            ddp_audit = run_ddp_suite(args.run, packed_tmp)
+            ddp_audit = run_ddp_suite(args.run, packed_tmp, args.out_dir)
         except Exception as exc:
             print(f"[ddp_audit] direct NCCL retry with NCCL_P2P_DISABLE=1 after error: {exc}", flush=True)
             os.environ["NCCL_P2P_DISABLE"] = "1"
-            ddp_audit = run_ddp_suite(args.run, packed_tmp)
+            ddp_audit = run_ddp_suite(args.run, packed_tmp, args.out_dir)
             ddp_audit["nccl_p2p_disabled"] = True
     else:
         ddp_audit = {"skipped": f"visible_gpus={gpu_cnt} < 2"}
