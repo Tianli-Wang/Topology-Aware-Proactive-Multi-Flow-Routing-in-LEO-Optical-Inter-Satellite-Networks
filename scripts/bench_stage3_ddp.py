@@ -9,9 +9,9 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import math
-from multiprocessing.reduction import ForkingPickler
 import os
 from pathlib import Path
+import pickle
 import random
 import socket
 from statistics import mean
@@ -22,6 +22,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from leo_routing.learning import batching, parallel
+from leo_routing.learning.rollout import continuous_time_gae
 from leo_routing.learning.trainer import TrainConfig, split_actor_critic_params
 from perf_round2 import initial, optimizers, snapshot_machine, write_json
 
@@ -35,7 +36,7 @@ def _find_free_port() -> int:
 def _global_gae_and_spans(rollouts: list, cfg: TrainConfig):
     """复刻 parallel.update_mappo_from_rollouts 的全局 GAE、优势标准化与样本映射，确保跨 GPU 严格同尺度。"""
     device_cpu = torch.device("cpu")
-    all_rewards, all_values, all_advantages = [], [], []
+    all_returns, all_advantages = [], []
     per_env_adv = []
     event_total_k: list[int] = []
     active_event_ranges: list[tuple[int, int]] = []
@@ -53,23 +54,21 @@ def _global_gae_and_spans(rollouts: list, cfg: TrainConfig):
         rw = torch.tensor(r.rewards, dtype=torch.float32, device=device_cpu)
         val = torch.tensor(r.values, dtype=torch.float32, device=device_cpu)
         dur = torch.tensor(r.durations, dtype=torch.float32, device=device_cpu)
-        adv = parallel._discounted_gae(
+        adv, ret = continuous_time_gae(
             rw,
             val,
             dur,
             r.bootstrap_value,
             cfg.discount_rate,
             cfg.gae_lambda,
-            decay_rate=cfg.gae_decay_rate,
+            gae_decay_rate=cfg.gae_decay_rate,
         )
-        all_rewards.append(rw)
-        all_values.append(val)
-        all_advantages.append(adv)
+        all_returns.append(ret.detach())
+        all_advantages.append(adv.detach())
         per_env_adv.append((adv - adv.mean()) / (adv.std(unbiased=False) + 1e-8) if adv.numel() > 1 else torch.zeros_like(adv))
 
-    values_all = torch.cat(all_values)
     advantages_all = torch.cat(all_advantages)
-    returns = advantages_all + values_all
+    returns = torch.cat(all_returns)
     actor_adv_raw = (
         torch.cat(per_env_adv)
         if cfg.normalize_advantage
@@ -134,7 +133,7 @@ def audit_critic_warmup_pruning(run_dir: Path, raw_rollouts: list) -> dict:
         pack_s = perf_counter() - t_pk0
 
         t_ser0 = perf_counter()
-        ipc_bytes = sum(len(bytes(ForkingPickler.dumps(p))) for p in packed)
+        ipc_bytes = sum(len(pickle.dumps(p, protocol=pickle.HIGHEST_PROTOCOL)) for p in packed)
         ipc_ser_s = perf_counter() - t_ser0
 
         # 预热 1 次 + 实测 3 次
