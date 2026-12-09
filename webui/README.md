@@ -46,7 +46,7 @@ systemd 模板见 rl-training-studio.service，安装前修改 User、WorkingDir
 3. Pause、Stop、手动保存均由训练进程在 Update 边界执行。暂停保留进程、Worker 和显存。Force Stop 仅针对当前平台记录并核实身份的进程。停止的实验可通过 continue 创建近似续训任务，再点击 start。该任务使用父模型和两组 Adam 状态，重新创建环境、Worker 与随机序列，从零记录本次新增 Update。
 4. Checkpoints 中的编号模型和 latest.pt 均通过同目录临时文件替换。共享网络只写一份 state_dict。eval_interval 默认为 0；正数表示每隔指定 Update 生成编号模型并排队做独立 CPU 评估。自动评估固定种子 10007、20 步、原实验场景与负载，以平均单位物理时间代价最低选择 best.pt。选择依据记录在 best.json；这是可复现的短窗工程默认值，论文评估应另选评估窗与多个种子。
 5. Evaluation 和 Baseline Comparison 支持选择编号模型、种子、步数、可用场景的流量倍数。配对比较使用现有 evaluate_methods_parallel 与 BTRDR-Rand，保留到达指纹核验和多种子均值、标准差；页面可选择场景模板并查看均值及一个标准差区间。评估报告和 CSV 独立保存。Ablation Study 对所选种子创建 Full、Without Share、Without Port、Without Lookahead 四类 R3 训练。
-6. System Resources 采集 CPU、每核心、内存、Swap、磁盘与本平台进程；NVML 可用时显示 GPU 及进程显存。GPU 启动前按 NVML 编号核查其他计算进程和显存，当前空闲判据为无计算进程且已用显存不超过 256 MiB。此检查仅反映启动时采样。Settings 提供主机配置和既有 2D/3D 拓扑查看器入口，查看器读取用户选择的兼容仿真日志。
+6. System Resources 采集 CPU 利用率与温度、每核心负载与温度（传感器可用时）、内存、Swap、磁盘与本平台进程；NVML 可用时显示 GPU 及进程显存。CPU 温度优先读取 IPMI BMC 的 CPU 插座传感器（需要 `ipmitool`，`sudo -n` 可用时自动使用），其次在 Linux 通过 psutil 读取 coretemp/k10temp 等、在 Windows 读取 LibreHardwareMonitor WMI 数据，最后回退 ACPI 热区（可能滞后且不区分核心）；无可用传感器时显示“不可用”。IPMI 的多个 CPU 插座温度分别列出，卡片中的主温度为其中最高值。若服务单元设置了 `NoNewPrivileges=yes`，`sudo` 会被禁止提权，需添加 `NoNewPrivileges=no` 的 systemd drop-in（或改为授权 `/dev/ipmi0`）；IPMI 查询有 10 秒短缓存，避免资源页轮询反复触发慢查询。GPU 启动前按 NVML 编号核查其他计算进程和显存，当前空闲判据为无计算进程且已用显存不超过 256 MiB。此检查仅反映启动时采样。Settings 提供主机配置和既有 2D/3D 拓扑查看器入口，查看器读取用户选择的兼容仿真日志。
 7. 默认数据目录在 outputs/studio，可在启动服务前用 RL_STUDIO_DATA 指定其他专用目录。建议 Windows 使用短路径。每个 UUID 目录保留原始配置、版本元数据、metrics.jsonl、summary.json、logs、training、checkpoints 和 evaluation。归档隐藏列表项，原始数据保留。
 
 ## 集成与验证

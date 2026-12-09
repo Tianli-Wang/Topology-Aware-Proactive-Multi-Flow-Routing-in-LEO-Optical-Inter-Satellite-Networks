@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from leo_routing.learning.trainer import TrainConfig
 from leo_routing.core.config import EnvConfig
+from .sensors import cpu_temperature
 from .store import ACTIVE, CONFIG_ROOT, DATA, PROJECT_ROOT, ROOT, db, state, write_json
 
 
@@ -655,6 +656,7 @@ def resources():
     return dict(
         cpu=psutil.cpu_percent(),
         cores=psutil.cpu_percent(percpu=True),
+        cpu_temp=cpu_temperature(),
         memory=psutil.virtual_memory()._asdict(),
         swap=psutil.swap_memory()._asdict(),
         disk=shutil.disk_usage(DATA)._asdict(),

@@ -9,6 +9,12 @@ export function Resources({ data }: { data: any }) {
   const diskPct = data.disk.total
     ? Math.round((data.disk.used / data.disk.total) * 100)
     : 0;
+  const temp = data.cpu_temp ?? {};
+  const packageTemp = typeof temp.package === "number" ? temp.package : null;
+  const coreTemps: unknown[] = Array.isArray(temp.cores) ? temp.cores : [];
+  const socketTemps: { label: string; value: number }[] = Array.isArray(temp.packages)
+    ? temp.packages
+    : [];
 
   return (
     <>
@@ -17,6 +23,25 @@ export function Resources({ data }: { data: any }) {
           <small>CPU 总利用率</small>
           <strong>{data.cpu.toFixed(1)} %</strong>
           <progress value={data.cpu} max={100} />
+        </div>
+        <div>
+          <small>
+            CPU 温度
+            {temp.source && temp.source !== "unavailable" ? ` · ${temp.source}` : ""}
+          </small>
+          <strong>{packageTemp === null ? "不可用" : `${packageTemp.toFixed(1)} °C`}</strong>
+          {socketTemps.length ? (
+            <small>
+              {socketTemps
+                .map((p) => `${p.label.replace(/\s*temperature$/i, "")} ${p.value.toFixed(1)} °C`)
+                .join(" · ")}
+            </small>
+          ) : null}
+          {packageTemp === null ? (
+            <p className="muted-note">当前主机未提供 CPU 温度传感器</p>
+          ) : (
+            <progress value={Math.min(100, Math.max(0, packageTemp))} max={100} />
+          )}
         </div>
         <div>
           <small>系统内存 ({memPct}%)</small>
@@ -84,13 +109,19 @@ export function Resources({ data }: { data: any }) {
       <section>
         <div className="section-head">
           <h2>CPU 各核心负载</h2>
-          <small>共 {data.cores.length} 逻辑核心</small>
+          <small>
+            共 {data.cores.length} 逻辑核心
+            {coreTemps.length ? ` · 已采集 ${coreTemps.length} 路温度` : ""}
+          </small>
         </div>
         <div className="cores">
           {data.cores.map((v: number, i: number) => (
             <label key={i} className="core-cell">
               <span>
                 CPU {i} <b>{v.toFixed(0)}%</b>
+                {typeof coreTemps[i] === "number" ? (
+                  <b> · {(coreTemps[i] as number).toFixed(1)} °C</b>
+                ) : null}
               </span>
               <progress value={v} max={100} />
             </label>
