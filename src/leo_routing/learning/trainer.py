@@ -373,6 +373,7 @@ def sample_round(
     local_readiness_cache = readiness_cache if readiness_cache is not None else {}
     if round_cache is None:
         round_cache = RoundGraphCache(snapshot)
+    can_preview_batch = getattr(env, "can_preview_actions", None)
     can_preview = getattr(env, "can_preview_action", None)
     actions, samples = {}, []
     for fid in order:
@@ -397,7 +398,10 @@ def sample_round(
             valid_flags = [True] + [False] * (len(options) - 1)
             ref_slot = 0 if btrdr_residual_prior > 0.0 else -1
         else:
-            if can_preview is not None:
+            if can_preview_batch is not None:
+                previews = None
+                valid_flags = can_preview_batch(snapshot, fid, options)
+            elif can_preview is not None:
                 previews = None
                 valid_flags = [can_preview(snapshot, fid, option) for option in options]
             else:

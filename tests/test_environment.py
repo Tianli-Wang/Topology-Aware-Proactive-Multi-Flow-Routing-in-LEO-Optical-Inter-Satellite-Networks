@@ -386,3 +386,120 @@ def test_proactive_timely_ready_rate_tracks_ready_vs_missed_and_ignores_unneeded
     assert sum_c["handover_timely_ready"] == 0
     assert sum_c["handover_missed_expiry"] == 0
     assert sum_c["proactive_timely_ready_rate"] is None
+
+
+def test_stage2_terminal_index_and_batch_preview_equivalence():
+    """阶段2核验：物理终端增量反查表、批量掩码核验与同边/异边/MBB/BBM/CANCEL物理语义严格等价。"""
+    from dataclasses import replace as dc_replace
+
+    # e0=(0:0-1:0), e_conflict=(0:0-1:1) 与 e0 共享终端 (0, 0)；e_parallel=(0:1-1:2) 使用独立终端；e_hop2=(1:3-2:1)
+    e0 = Edge(0, 0, 1, 0)
+    e_conflict = Edge(0, 0, 1, 1)
+    e_parallel = Edge(0, 1, 1, 2)
+    e_bad_loop = Edge(0, 2, 2, 0)
+    e_hop2 = Edge(1, 3, 2, 1)
+
+    def make_slot_env(edges, *, pat=1.0, protocol="make_before_break"):
+        return RoutingEnv(
+            EnvConfig(
+                delta_t=1.0,
+                pat_duration=pat,
+                switch_protocol=protocol,
+                allow_rejection=True,
+                channel_slots=4,
+            ),
+            TestGeometry(edges),
+            TestTraffic(),
+        )
+
+    # 1) 同边并发槽位上限 (channel_slots=4) 与跨边终端互斥
+    env = make_slot_env([e0, e_conflict, e_parallel, e_bad_loop, e_hop2], pat=1.0)
+    for fid in range(5):
+        env.add_flow(Flow(fid, 0, 1, 0.0, 100.0, 100.0, 1.0))
+
+    snap = env.observe()
+    assert snap.occupied_terminals == {}
+    cand_actions = [
+        Action.keep(),
+        Action.cancel(),
+        Action.reject(),
+        Action.route((e0,)),
+        Action.route((e_conflict,)),
+        Action.route((e_parallel,)),
+        Action.route((e_parallel, e_hop2)),
+    ]
+
+    # 依次将前 4 个流接入 e0（验证同边最多占 4 槽；snap0 严格不可变）
+    orig_snap = snap
+    cur = snap
+    for fid in range(4):
+        batch_flags = env.can_preview_actions(cur, fid, cand_actions)
+        single_flags = [env.can_preview_action(cur, fid, act) for act in cand_actions]
+        preview_flags = [env.preview_action(cur, fid, act) is not None for act in cand_actions]
+        assert batch_flags == single_flags == preview_flags
+        # Action.reject() 返回 False（因 ActionKind.ROUTE / CANCEL / KEEP 外均无效），e0 允许共享，e_conflict 仅第 0 个流可选
+        if fid == 0:
+            assert batch_flags == [True, False, False, True, True, True, False]
+        else:
+            assert batch_flags == [True, False, False, True, False, True, False]
+        nxt = env.preview_action(cur, fid, Action.route((e0,)))
+        assert nxt is not None
+        assert nxt.occupied_slots[e0] == fid + 1
+        assert nxt.occupied_terminals[(0, 0)] == e0
+        assert nxt.occupied_terminals[(1, 0)] == e0
+        cur = nxt
+
+    # 原快照不可被污染
+    assert orig_snap.occupied_slots == {}
+    assert orig_snap.occupied_terminals == {}
+
+    # 第 5 个流在 e0 已满 4 槽时不可再选 e0，也不能选 e_conflict，但可选独立终端 e_parallel
+    batch_f4 = env.can_preview_actions(cur, 4, cand_actions)
+    single_f4 = [env.can_preview_action(cur, 4, act) for act in cand_actions]
+    preview_f4 = [env.preview_action(cur, 4, act) is not None for act in cand_actions]
+    assert batch_f4 == single_f4 == preview_f4
+    assert batch_f4 == [True, False, False, False, False, True, False]
+
+    # 2) 回退路径等价性：当 Snapshot.occupied_terminals is None（旧/合成快照）时结果完全一致
+    legacy_cur = dc_replace(cur, occupied_terminals=None)
+    assert env.can_preview_actions(legacy_cur, 4, cand_actions) == batch_f4
+    assert [env.can_preview_action(legacy_cur, 4, act) for act in cand_actions] == single_f4
+
+    # 3) 验证 CANCEL 释放单占终端后，后续流可合法使用冲突边 e_conflict
+    env_cancel = make_slot_env([e0, e_conflict, e_parallel], pat=2.0)
+    env_cancel.add_flow(Flow(0, 0, 1, 0.0, 100.0, 100.0, 1.0))
+    env_cancel.add_flow(Flow(1, 0, 1, 0.0, 100.0, 100.0, 1.0))
+    # 首步流 0 建立 e0（PAT 2s），步长 1s 后仍处于 PAT 中
+    s_cancel = env_cancel.step({0: Action.route((e0,)), 1: Action.keep()}, order=(0, 1)).snapshot
+    assert s_cancel.occupied_terminals == {(0, 0): e0, (1, 0): e0}
+    assert env_cancel.can_preview_action(s_cancel, 1, Action.route((e_conflict,))) is False
+    s_after_cancel = env_cancel.preview_action(s_cancel, 0, Action.cancel())
+    assert s_after_cancel is not None
+    assert s_after_cancel.occupied_slots == {}
+    assert s_after_cancel.occupied_terminals == {}
+    assert env_cancel.can_preview_action(s_after_cancel, 1, Action.route((e_conflict,))) is True
+
+    # 4) 验证 BBM 下孤占释放可重用同一终端 vs 多流共享(cnt=2)时禁止重用，以及 MBB 新旧路径并集仅占 1 槽
+    for protocol in ("break_before_make", "make_before_break"):
+        env_sw = make_slot_env([e0, e_conflict, e_parallel], pat=1.0, protocol=protocol)
+        # 情况 4a：流 0 独占 e0 并完成 1s PAT 激活服务，切换至冲突边 e_conflict；BBM 允许（释放 e0），MBB 拒绝（新旧并集互斥）
+        env_sw.add_flow(Flow(0, 0, 1, 0.0, 100.0, 100.0, 1.0))
+        snap_solo = env_sw.step({0: Action.route((e0,))}, order=(0,)).snapshot
+        assert snap_solo.flows[0].service_path == (e0,)
+        expected_conflict = protocol == "break_before_make"
+        assert env_sw.can_preview_action(snap_solo, 0, Action.route((e_conflict,))) is expected_conflict
+        assert env_sw.can_preview_actions(
+            snap_solo, 0, [Action.route((e0,)), Action.route((e_conflict,)), Action.route((e_parallel,))]
+        ) == [True, expected_conflict, True]
+
+        # 情况 4b：流 1 也接入 e0（cnt=2），此时即便 BBM 释放流 0 的槽位，e0 仍被流 1 占用，切换至 e_conflict 必须失败
+        env_sw.add_flow(Flow(1, 0, 1, snap_solo.time, 100.0, 100.0, 1.0))
+        snap_shared = env_sw.step({0: Action.keep(), 1: Action.route((e0,))}, order=(0, 1)).snapshot
+        assert snap_shared.occupied_slots[e0] == 2
+        assert env_sw.can_preview_action(snap_shared, 0, Action.route((e_conflict,))) is False
+        assert (env_sw.preview_action(snap_shared, 0, Action.route((e_conflict,))) is not None) is False
+        # 流 0 切换至自身 e0 或无冲突边 e_parallel 仍然合法，且 MBB 保留 e0、BBM 退回 1 槽
+        nxt_sw = env_sw.preview_action(snap_shared, 0, Action.route((e_parallel,)))
+        assert nxt_sw is not None
+        assert nxt_sw.occupied_slots[e_parallel] == 1
+        assert nxt_sw.occupied_slots[e0] == (2 if protocol == "make_before_break" else 1)

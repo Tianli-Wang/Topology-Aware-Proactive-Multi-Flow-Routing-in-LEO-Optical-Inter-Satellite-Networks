@@ -405,6 +405,7 @@ def _bc_warmup_actor_from_btrdr(
             ep_ratios = compute_endpoint_avail_ratios(snap) if use_compact else None
             readiness_cache: dict = {}
             round_cache = RoundGraphCache(snap)
+            can_preview_batch = getattr(env, "can_preview_actions", None)
             can_preview = getattr(env, "can_preview_action", None)
             actions: dict[int, Action] = {}
 
@@ -423,7 +424,10 @@ def _bc_warmup_actor_from_btrdr(
                     )
                 index = initial_graph.flow_ids.index(fid)
                 options = initial_graph.actions[index]
-                if can_preview is not None:
+                if can_preview_batch is not None:
+                    previews = None
+                    valid_flags = can_preview_batch(snap, fid, options)
+                elif can_preview is not None:
                     previews = None
                     valid_flags = [can_preview(snap, fid, opt) for opt in options]
                 else:

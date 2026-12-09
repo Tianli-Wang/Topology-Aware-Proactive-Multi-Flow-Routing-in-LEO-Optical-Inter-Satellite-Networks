@@ -421,12 +421,16 @@ class RoundGraphCache:
         # 1) 仅当存在脏终端时扫描在占终端并更新终端占用标志位（第 0 列）
         if self.dirty_terminals:
             if len(snapshot.links) > 500 and (compact_edges or self.base_compact_edges):
-                occ_terms = {
-                    t
-                    for e in snapshot.occupied_slots
-                    if e in snapshot.links and snapshot.links[e].status != LinkStatus.OFF
-                    for t in e.endpoints
-                }
+                # 优先直接复用快照内增量物理终端反查表 O(1) 判定，避免遍历全网 occupied_slots
+                if snapshot.occupied_terminals is not None:
+                    occ_terms = snapshot.occupied_terminals
+                else:
+                    occ_terms = {
+                        t
+                        for e in snapshot.occupied_slots
+                        if e in snapshot.links and snapshot.links[e].status != LinkStatus.OFF
+                        for t in e.endpoints
+                    }
             else:
                 occ_terms = {
                     t
@@ -863,8 +867,11 @@ def build_hetero_graph(
                 for e in snapshot.occupied_slots
                 if e in snapshot.links and snapshot.links[e].status != LinkStatus.OFF
             }
-            for e in relevant_edges:
-                occupied_terminals.update(e.endpoints)
+            if snapshot.occupied_terminals is not None:
+                occupied_terminals = snapshot.occupied_terminals  # type: ignore[assignment]
+            else:
+                for e in relevant_edges:
+                    occupied_terminals.update(e.endpoints)
         else:
             relevant_edges = {
                 e

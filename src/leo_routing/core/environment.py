@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, replace
+from typing import Sequence
 import math
 import random
 
@@ -55,6 +56,9 @@ class RoutingEnv:
         self.channel_slots = config.channel_slots
         if self.channel_slots is None and config.event_driven:
             self.channel_slots = 4
+        # 缓存只读几何辅助属性，避免热循环逐跳重复 getattr 查询
+        self._ground_nodes = getattr(self.geometry, "ground_nodes", frozenset())
+        self._has_edge = getattr(self.geometry, "has_edge", None)
         # 帧级可见边排序缓存：同一几何帧内 frame_data["edges"] 身份不变时避免每步重排上万条链路
         self._cached_frame_edges_ref: object | None = None
         self._cached_frame_edges_set: set[Edge] = set()
@@ -301,6 +305,7 @@ class RoutingEnv:
             light_speed=self.config.light_speed, delta_t=self.config.delta_t,
             switch_protocol=self.config.switch_protocol, cost_weights=vars(self.config.weights).copy(),
             active_slots=dict(active), occupied_slots=dict(slots), channel_slots=self.channel_slots,
+            occupied_terminals=self._build_terminal_index(slots),
             pat_elapsed_s=elapsed,
             angular_rate_rad_s=angular_rates,
             pat_descriptors=pat_descriptors,
@@ -347,20 +352,31 @@ class RoutingEnv:
             self._pat_descriptors.pop(e, None)
         self._occupied.intersection_update(required)
 
-    def _valid_path(self, flow: Flow, path: Path | None) -> bool:
+    def _valid_path(
+        self,
+        flow: Flow,
+        path: Path | None,
+        *,
+        available_map: dict[Edge, bool] | None = None,
+    ) -> bool:
         """验证显式终端路径的连通性、无环性及当前几何，不替策略改路。"""
         if not path:
             return False
         node = flow.source
         seen = {node}
-        has_edge = getattr(self.geometry, "has_edge", None)
+        has_edge = self._has_edge
+        ground_nodes = self._ground_nodes
+        links = self.links
         for edge in path:
-            if edge not in self.links:
+            if edge not in links:
                 if has_edge is not None and has_edge(edge):
-                    self.links[edge] = LinkState(edge=edge)
+                    links[edge] = LinkState(edge=edge)
                 else:
                     return False
-            if not self.geometry.available(edge, self.time):
+            avail = available_map.get(edge) if available_map is not None else None
+            if avail is None:
+                avail = self.geometry.available(edge, self.time)
+            if not avail:
                 return False
             if node == edge.i:
                 node = edge.j
@@ -370,10 +386,22 @@ class RoutingEnv:
                 return False
             if node in seen:
                 return False
-            if node in getattr(self.geometry, 'ground_nodes', ()) and node != flow.destination:
+            if node in ground_nodes and node != flow.destination:
                 return False
             seen.add(node)
         return node == flow.destination
+
+    @staticmethod
+    def _build_terminal_index(
+        occupied_slots: dict[Edge, int] | Counter[Edge],
+    ) -> dict[tuple[int, int], Edge]:
+        """构造物理终端到当前唯一占用边的 O(1) 反查表 {(node, port): Edge}。"""
+        term_index: dict[tuple[int, int], Edge] = {}
+        for edge, cnt in occupied_slots.items():
+            if cnt > 0:
+                term_index[(edge.i, edge.k)] = edge
+                term_index[(edge.j, edge.m)] = edge
+        return term_index
 
     @staticmethod
     def _fits(edges: set[Edge]) -> bool:
@@ -661,88 +689,221 @@ class RoutingEnv:
         action: Action,
         *,
         need_slots: bool = True,
-    ) -> tuple[bool, bool, Path | None, Path | None, Counter[Edge] | None]:
-        """纯物理合法性核验：返回 (是否合法, 是否状态不变, 新service_path, 新target_path, 新槽位计数)。"""
+        occupied_terminals: dict[tuple[int, int], Edge] | None = None,
+        available_map: dict[Edge, bool] | None = None,
+        mutate_in_place: bool = False,
+        old_edges: set[Edge] | None = None,
+    ) -> tuple[
+        bool,
+        bool,
+        Path | None,
+        Path | None,
+        dict[Edge, int] | None,
+        dict[tuple[int, int], Edge] | None,
+    ]:
+        """增量物理合法性核验：O(|added|) 终端反查，彻底消除全网 occupied_slots 线性扫描。"""
         if action.kind == ActionKind.KEEP:
-            return True, True, flow.service_path, flow.target_path, None
+            return True, True, flow.service_path, flow.target_path, None, None
         if action.kind == ActionKind.CANCEL and flow.target_path is not None:
             service, target = flow.service_path, None
-        elif action.kind == ActionKind.ROUTE and self._valid_path(flow, action.path):
+        elif action.kind == ActionKind.ROUTE and self._valid_path(
+            flow, action.path, available_map=available_map
+        ):
             if action.path == flow.target_path or (
                 action.path == flow.service_path and flow.target_path is None
             ):
-                return True, True, flow.service_path, flow.target_path, None
+                return True, True, flow.service_path, flow.target_path, None, None
             service = flow.service_path if switch_protocol == "make_before_break" else None
             target = action.path
         else:
-            return False, False, None, None, None
+            return False, False, None, None, None, None
 
-        # 按当前流引用的差集校验或更新槽位；新旧路径重合时依旧只占一槽。
-        old_edges = set((flow.service_path or ()) + (flow.target_path or ()))
-        new_edges = set((service or ()) + (target or ()))
-        removed = old_edges - new_edges
-        added = new_edges - old_edges
+        # 按当前流引用的差集校验并增量维护槽位与终端映射；新旧路径重合时依旧只占一槽。
+        if old_edges is None:
+            old_edges = set((flow.service_path or ()) + (flow.target_path or ()))
+        new_edges = set(service).union(target) if (service and target) else set(service or target or ())
+        added = [edge for edge in new_edges if edge not in old_edges]
+        term_index = (
+            occupied_terminals
+            if occupied_terminals is not None
+            else self._build_terminal_index(occupied_slots)
+        )
 
-        if not need_slots:
-            if added:
-                if channel_slots is not None:
-                    for edge in added:
-                        if occupied_slots.get(edge, 0) >= channel_slots:
-                            return False, False, None, None, None
-                # 仅检查新增边内部与保留占边之间的终端互斥，免去克隆整网 Counter 与 +slots
-                added_terms: set[tuple[int, int]] = set()
+        if added:
+            if channel_slots is not None:
                 for edge in added:
-                    t0 = (edge.i, edge.k)
-                    t1 = (edge.j, edge.m)
+                    if occupied_slots.get(edge, 0) >= channel_slots:
+                        return False, False, None, None, None, None
+            # 若新增多条边，需检查新增边之间是否互争同一物理终端（Edge 保证自身两端 i<j 必不重合）
+            added_terms: set[tuple[int, int]] | None = set() if len(added) > 1 else None
+            for edge in added:
+                t0 = (edge.i, edge.k)
+                t1 = (edge.j, edge.m)
+                if added_terms is not None:
                     if t0 in added_terms or t1 in added_terms:
-                        return False, False, None, None, None
+                        return False, False, None, None, None, None
                     added_terms.add(t0)
                     added_terms.add(t1)
-                for edge2, cnt in occupied_slots.items():
-                    if edge2 in added:
-                        continue
-                    if cnt > (1 if edge2 in removed else 0):
-                        if (edge2.i, edge2.k) in added_terms or (edge2.j, edge2.m) in added_terms:
-                            return False, False, None, None, None
-            return True, False, service, target, None
+                # O(1) 查询物理终端当前唯一占用边：允许同边复用；若为异边，仅当该流是其唯一占有者且会释放时合法
+                owner0 = term_index.get(t0)
+                if owner0 is not None and owner0 != edge:
+                    if owner0 not in old_edges or owner0 in new_edges or occupied_slots.get(owner0, 0) > 1:
+                        return False, False, None, None, None, None
+                owner1 = term_index.get(t1)
+                if owner1 is not None and owner1 != edge:
+                    if owner1 not in old_edges or owner1 in new_edges or occupied_slots.get(owner1, 0) > 1:
+                        return False, False, None, None, None, None
 
-        slots = Counter(occupied_slots)
-        slots.subtract(removed)
-        slots.update(added)
-        slots = +slots
-        if not self._fits(slots) or (
-            channel_slots is not None and any(count > channel_slots for count in slots.values())
-        ):
-            return False, False, None, None, None
-        return True, False, service, target, slots
+        if not need_slots:
+            return True, False, service, target, None, None
+
+        removed = old_edges - new_edges
+        if mutate_in_place:
+            slots = occupied_slots  # type: ignore[assignment]
+            terms = term_index
+        else:
+            slots = dict(occupied_slots)
+            terms = dict(term_index)
+        # 必须先释放 removed 再写入 added，保证单流 BBM 释放原边后立即被新边接管同一终端时不误删索引
+        for edge in removed:
+            cnt = slots.get(edge, 0) - 1
+            if cnt <= 0:
+                slots.pop(edge, None)
+                t0 = (edge.i, edge.k)
+                t1 = (edge.j, edge.m)
+                if terms.get(t0) == edge:
+                    del terms[t0]
+                if terms.get(t1) == edge:
+                    del terms[t1]
+            else:
+                slots[edge] = cnt
+        for edge in added:
+            prev = slots.get(edge, 0)
+            slots[edge] = prev + 1
+            if prev == 0:
+                terms[(edge.i, edge.k)] = edge
+                terms[(edge.j, edge.m)] = edge
+        return True, False, service, target, slots, terms
 
     def can_preview_action(self, snapshot: Snapshot, fid: int, action: Action) -> bool:
-        """轻量物理可行性核验：增量校验几何、终端互斥与槽位上限，不拷贝链路与槽位表。"""
-        valid, _, _, _, _ = self._validate_preview_action(
+        """轻量物理可行性核验：增量校验几何、O(1) 终端反查与槽位上限，不拷贝链路与槽位表。"""
+        avail_map = snapshot.available if snapshot.time == self.time else None
+        valid, _, _, _, _, _ = self._validate_preview_action(
             snapshot.flows[fid],
             snapshot.occupied_slots,
             snapshot.switch_protocol,
             snapshot.channel_slots,
             action,
             need_slots=False,
+            occupied_terminals=snapshot.occupied_terminals,
+            available_map=avail_map,
         )
         return valid
+
+    def can_preview_actions(
+        self, snapshot: Snapshot, fid: int, actions: Sequence[Action]
+    ) -> list[bool]:
+        """单流全候选动作批量掩码核验：扁平内联循环，免去逐候选函数调用与集合构造开销。"""
+        if not actions:
+            return []
+        flow = snapshot.flows[fid]
+        occupied_slots = snapshot.occupied_slots
+        term_index = (
+            snapshot.occupied_terminals
+            if snapshot.occupied_terminals is not None
+            else self._build_terminal_index(occupied_slots)
+        )
+        mbb = snapshot.switch_protocol == "make_before_break"
+        channel_slots = snapshot.channel_slots
+        avail_map = snapshot.available if snapshot.time == self.time else None
+        service_path = flow.service_path
+        target_path = flow.target_path
+        old_edges = set((service_path or ()) + (target_path or ()))
+        service_set = set(service_path) if (mbb and service_path) else ()
+        has_removable = (not mbb and bool(old_edges)) or (target_path is not None)
+        valid_path = self._valid_path
+
+        results: list[bool] = []
+        append = results.append
+        for action in actions:
+            kind = action.kind
+            if kind == ActionKind.KEEP:
+                append(True)
+                continue
+            if kind == ActionKind.CANCEL:
+                append(target_path is not None)
+                continue
+            if kind != ActionKind.ROUTE:
+                append(False)
+                continue
+            path = action.path
+            if not valid_path(flow, path, available_map=avail_map):
+                append(False)
+                continue
+            if path == target_path or (path == service_path and target_path is None):
+                append(True)
+                continue
+            assert path is not None
+            # 新旧边重合不增占槽位；由于 service 必为 old_edges 子集，所有新增边均来自 path
+            added_terms: set[tuple[int, int]] = set()
+            ok = True
+            for edge in path:
+                if edge in old_edges:
+                    continue
+                if channel_slots is not None and occupied_slots.get(edge, 0) >= channel_slots:
+                    ok = False
+                    break
+                t0 = (edge.i, edge.k)
+                t1 = (edge.j, edge.m)
+                if t0 in added_terms or t1 in added_terms:
+                    ok = False
+                    break
+                added_terms.add(t0)
+                added_terms.add(t1)
+                owner0 = term_index.get(t0)
+                if owner0 is not None and owner0 != edge:
+                    if (
+                        not has_removable
+                        or owner0 not in old_edges
+                        or owner0 in service_set
+                        or owner0 in path
+                        or occupied_slots.get(owner0, 0) > 1
+                    ):
+                        ok = False
+                        break
+                owner1 = term_index.get(t1)
+                if owner1 is not None and owner1 != edge:
+                    if (
+                        not has_removable
+                        or owner1 not in old_edges
+                        or owner1 in service_set
+                        or owner1 in path
+                        or occupied_slots.get(owner1, 0) > 1
+                    ):
+                        ok = False
+                        break
+            append(ok)
+        return results
 
     def preview_action(self, snapshot: Snapshot, fid: int, action: Action) -> Snapshot | None:
         """在独立轮内快照核验单流动作；保留旧服务引用且不抽样 PAT。"""
         flow = snapshot.flows[fid]
-        valid, unchanged, service, target, slots = self._validate_preview_action(
+        avail_map = snapshot.available if snapshot.time == self.time else None
+        valid, unchanged, service, target, slots, terms = self._validate_preview_action(
             flow,
             snapshot.occupied_slots,
             snapshot.switch_protocol,
             snapshot.channel_slots,
             action,
+            occupied_terminals=snapshot.occupied_terminals,
+            available_map=avail_map,
+            mutate_in_place=False,
         )
         if not valid:
             return None
         if unchanged:
             return snapshot
-        assert slots is not None
+        assert slots is not None and terms is not None
         flows = dict(snapshot.flows)
         flows[fid] = replace(flow, service_path=service, target_path=target)
         # 尚未提交的建链只显示名义 PAT 时间。仅当占用边集合发生变化时才拷贝 links 字典。
@@ -781,29 +942,36 @@ class RoutingEnv:
             active.update(service or ())
             active = +active
         return replace(
-            snapshot, flows=flows, links=links, occupied_slots=dict(slots), active_slots=dict(active)
+            snapshot,
+            flows=flows,
+            links=links,
+            occupied_slots=slots,
+            occupied_terminals=terms,
+            active_slots=dict(active),
         )
 
     def _execute_ordered(self, actions, order) -> None:
-        """按采样顺序核验全批；直接基于当前状态增量校验，避免重复构造万级观测快照。"""
+        """按采样顺序核验全批；基于单一可变槽位与终端反查表原地增量演进，零字典拷贝。"""
         if len(order) != len(self.flows) or set(order) != self.flows.keys() or actions.keys() != set(order):
             raise ValueError("轮内顺序与动作须完整覆盖当轮所有流")
-        slots = self._slot_counts()
+        slots: dict[Edge, int] = dict(self._slot_counts())
+        terms = self._build_terminal_index(slots)
         planned_paths: dict[int, tuple[Path | None, Path | None]] = {}
         for fid in order:
             flow = self.flows[fid]
-            valid, _, service, target, new_slots = self._validate_preview_action(
+            valid, _, service, target, _, _ = self._validate_preview_action(
                 flow,
                 slots,
                 self.config.switch_protocol,
                 self.channel_slots,
                 actions[fid],
+                need_slots=True,
+                occupied_terminals=terms,
+                mutate_in_place=True,
             )
             if not valid:
                 raise ValueError(f"流 {fid} 的逐流动作违反物理掩码")
             planned_paths[fid] = (service, target)
-            if new_slots is not None:
-                slots = new_slots
         attempts = {
             edge: self._sample_attempt(edge)
             for edge in sorted(slots)

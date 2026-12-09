@@ -165,3 +165,5 @@ class Snapshot:
     relay_processing_s: float = 0.0
     # 巨型星座几何帧静态压缩缓存（仅供 C++ BTRDR 增量覆盖路径只读复用，外部勿修改）
     btrdr_frame: dict[str, Any] | None = None
+    # 物理终端到唯一占用边的增量映射 {(node, port): Edge}；为 None 时由调用方按需回退构造
+    occupied_terminals: dict[tuple[int, int], Edge] | None = None
