@@ -133,3 +133,23 @@ def test_btrdr_top_eight_matches_exhaustive_multiport_mixed_scores():
     actual = btrdr_candidate_snapshot(snapshot, max_paths=8).candidates[0]
     assert len(actual) == len(set(actual)) == 8
     assert [objective(p) for p in actual] == pytest.approx(expected)
+
+def test_success_distribution_and_first_failure_release():
+    """单扫描模型可解析计算成功均值及实际预约退出时刻，覆盖几何截尾。"""
+    from leo_routing.core.candidates import expected_reservation_s, path_readiness_features
+    from leo_routing.core.pat import PATDescriptor
+
+    a, b = Edge(0, 0, 1, 0), Edge(1, 1, 2, 0)
+    snap = Snapshot(0, 0, {e: LinkState(e) for e in (a, b)}, {}, {},
+                    {a: True, b: True}, {a: 30., b: 30.}, 30., 0.,
+                    pat_duration_s={a: 10., b: 12.})
+    snap.pat_descriptors[a] = PATDescriptor(0.5, 10., 1, 1, 0.)
+    stats = path_readiness_features(snap, (a,))
+    assert (stats["ready_prob"], stats["expected_ready_s"], stats["p90_ready_s"]) == pytest.approx((.5, 5., 9.))
+    # 两跳并行，第二跳确定性 12 s。第一跳失败则 10 s 释放；成功则 12+2 s 释放。
+    assert expected_reservation_s(snap, (a, b), 2., 30.) == pytest.approx(12.)
+    snap.future_lifetime[a] = 4.
+    stats = path_readiness_features(snap, (a,))
+    assert (stats["ready_prob"], stats["expected_ready_s"], stats["p90_ready_s"]) == pytest.approx((.2, 2., 3.6))
+    assert path_readiness_features(snap, (a, b))["ready_prob"] == 0.
+    assert expected_reservation_s(snap, (a, b), 2., 30.) == pytest.approx(4.)

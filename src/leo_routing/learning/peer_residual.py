@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from leo_routing.core.candidates import path_readiness_features
+from leo_routing.core.candidates import expected_reservation_s, path_readiness_features
 from leo_routing.core.models import Action
 from leo_routing.learning.hetero_model import build_actor_critic
 
@@ -39,7 +39,7 @@ def features(env, work, fid, peers, actions, *, preview_wait=False):
         own = 0.0 if keep else ready(work, act.path)
         # A 释放新占资源的时间代理，仅使用当前剩余业务量和速率。
         # 这是预测量，不读取尚未到达的业务，也不读取未来 PAT 随机结果。
-        release = own + flow.remaining_data / flow.rate
+        release = expected_reservation_s(work, act.path, flow.remaining_data / flow.rate, work.horizon) if not keep else 0.0
         delay = lost = stranded = 0.0
         for b in peers:
             paths = [
@@ -69,7 +69,7 @@ def features(env, work, fid, peers, actions, *, preview_wait=False):
                     if nxt is not None:
                         peer = projected.flows[b]
                         releases.append(
-                            ready(projected, p) + peer.remaining_data / peer.rate
+                            expected_reservation_s(projected, p, peer.remaining_data / peer.rate, work.horizon)
                         )
                         projected = nxt
                         break

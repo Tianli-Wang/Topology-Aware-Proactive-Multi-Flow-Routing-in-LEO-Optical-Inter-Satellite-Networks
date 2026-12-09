@@ -95,6 +95,24 @@ class ConditionalRemCDF:
                 acc += prob * ((window - left) / (right - left))
         return min(1.0, max(0.0, acc))
 
+    def success_before(self, window_s: float):
+        """截取成功子分布并归一化，返回成功概率及成功条件分布；无成功质量时返回 None。
+
+        仅用于随机扫描描述符。确定性跳上的点质量代表成功，而随机扫描末端的点质量
+        代表失败，调用方必须从链路类型区分二者，不能根据点质量大小猜测语义。
+        """
+        pieces = []
+        for mass, left, right in self.segments:
+            end = min(window_s, right)
+            if end > left:
+                pieces.append((mass * (end - left) / (right - left), left, end))
+        total = sum(part[0] for part in pieces)
+        if total == 0:
+            return 0.0, None
+        segments = tuple((mass / total, left, end) for mass, left, end in pieces)
+        bounds = tuple(sorted({0.0, *(t for _, left, end in pieces for t in (left, end))}))
+        return min(1.0, total), ConditionalRemCDF(segments, 0.0, bounds[-1], bounds[-1], bounds)
+
     def mean(self) -> float:
         """计算单跳条件期望剩余停止时长 E[T_e^rem | T_e^stop > elapsed]。"""
         expected = sum(prob * 0.5 * (left + right) for prob, left, right in self.segments)
@@ -308,6 +326,12 @@ class PATDescriptor:
                 hit_offset = rng.random() * self.scan_fail_s
                 return scan_index * self.scan_fail_s + hit_offset, True
         return self.max_scans * self.scan_fail_s, False
+
+    def success_probability(self) -> float:
+        """冷启动在重试预算内最终捕获的概率；对极小单轮概率避免 1-q**N 相消。"""
+        if self.scan_success_prob == 1.0:
+            return 1.0
+        return -math.expm1(self.max_scans * math.log1p(-self.scan_success_prob))
 
     def nominal_mean_s(self) -> float:
         """冷启动成功条件下的平均耗时 E[T_e^stop | J_e = succ]。"""

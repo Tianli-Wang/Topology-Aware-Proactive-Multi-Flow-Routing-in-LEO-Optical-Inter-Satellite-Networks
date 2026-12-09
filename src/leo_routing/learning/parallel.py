@@ -2717,6 +2717,8 @@ def train_parallel_mappo(
             torch.save(
                 {
                     "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    # 旧检查点无此字段；严格复现旧特征可使用提交 2714165。
+                    "pat_feature_version": 2,
                     "optimizer_state": {"actor": actor_optimizer.state_dict(), "critic": critic_optimizer.state_dict()},
                     "config": asdict(config),
                     "environment_config": env_config_dict,

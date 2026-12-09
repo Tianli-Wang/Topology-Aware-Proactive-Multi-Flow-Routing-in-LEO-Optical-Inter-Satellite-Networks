@@ -700,10 +700,11 @@ def test_btrdr_cpp_matches_python_fast_mode_scores():
                 if state.status == LinkStatus.ACTIVE:
                     prob, setup_s = 1.0, 0.0
                 elif desc is not None:
-                    prob = desc.scan_success_prob
+                    prob = desc.success_probability()
                     if state.status == LinkStatus.PAT:
                         age = s.pat_elapsed_s.get(e, 0.0)
-                        setup_s = desc.conditional_rem_cdf(age).mean()
+                        prob, success = desc.conditional_rem_cdf(age).success_before(math.inf)
+                        setup_s = success.mean()
                     else:
                         setup_s = desc.nominal_mean_s()
                 else:

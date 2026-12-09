@@ -390,12 +390,12 @@ def _solve_btrdr_fast_frame_cpp(
         elif state.status == LinkStatus.PAT:
             desc = descs.get(edge)
             if desc is not None:
-                prob = desc.scan_success_prob
+                age = elapsed_map.get(edge, 0.0)
+                prob, success = desc.conditional_rem_cdf(age).success_before(math.inf)
                 if not math.isfinite(prob) or not 0 <= prob <= 1:
                     raise ValueError("BTRDR 捕获概率须位于 [0, 1]")
                 new_add = math.inf if prob == 0.0 else float(prop_proc[idx]) - math.log(prob)
-                age = elapsed_map.get(edge, 0.0)
-                new_setup = float(desc.conditional_rem_cdf(age).mean())
+                new_setup = success.mean() if success is not None else 0.0
             else:
                 new_add = float(prop_proc[idx])
                 new_setup = float(setup_seconds(snapshot, edge))
@@ -456,7 +456,7 @@ def btrdr_candidate_snapshot(
     """从轮首状态生成每流前 max_paths 条新路径，保留潜在跨流竞争路径。
 
     优先读取 snapshot.relay_processing_s（当 processing_s 为 None 时）以及
-    snapshot.pat_descriptors 中的可观测一轮捕获概率与条件期望建链时长；
+    snapshot.pat_descriptors 中的可观测重试预算内的捕获概率与成功条件期望建链时长；
     当尚未提供 FOU 描述符时，自动退化为名义 PAT 与零捕获风险惩罚。
     当 use_lookahead=False（用于 E5b 星历前瞻消融）时，完全屏蔽 future_lifetime，
     仅依据当前可用性与当前建链进度排序生成候选池；千星巨型图（links > 500）
@@ -508,10 +508,11 @@ def btrdr_candidate_snapshot(
             probability = capture_probabilities[edge]
             setup_s = setup_seconds(snapshot, edge)
         elif desc is not None:
-            probability = desc.scan_success_prob
+            probability = desc.success_probability()
             if state.status == LinkStatus.PAT:
                 age = snapshot.pat_elapsed_s.get(edge, 0.0)
-                setup_s = desc.conditional_rem_cdf(age).mean()
+                probability, success = desc.conditional_rem_cdf(age).success_before(math.inf)
+                setup_s = success.mean() if success is not None else 0.0
             else:
                 setup_s = desc.nominal_mean_s()
         else:
@@ -602,7 +603,7 @@ def path_readiness_features(
             "p90_ready_s": 0.0,
         }
     min_lifetime = min(snapshot.future_lifetime.get(e, 0.0) for e in path)
-    window_s = min_lifetime if use_lookahead else 0.0
+    window_s = min_lifetime if use_lookahead else math.inf
     ready_prob = 1.0
     hop_cdfs: list[ConditionalRemCDF] = []
     for edge in path:
@@ -613,7 +614,7 @@ def path_readiness_features(
         age = snapshot.pat_elapsed_s.get(edge, 0.0) if state.status == LinkStatus.PAT else 0.0
         if desc is not None:
             hop_cdf = desc.conditional_rem_cdf(age)
-            prob_e = hop_cdf.window_ready_prob(window_s)
+            prob_e, hop_cdf = hop_cdf.success_before(window_s)
         else:
             # 确定性或名义 PAT 模式下的等价就绪判断。
             rem_e = (
@@ -623,9 +624,14 @@ def path_readiness_features(
             )
             hop_cdf = ConditionalRemCDF.deterministic(rem_e)
             prob_e = 1.0 if (not use_lookahead or hop_cdf.point_rem < window_s) else 0.0
-        ready_prob *= prob_e if use_lookahead else 1.0
+        if prob_e == 0.0:
+            # 成功条件分布未定义，用窗口截止时间作有限编码；成功概率 0 标明不可就绪。
+            fallback = window_s if math.isfinite(window_s) else 0.0
+            return dict(min_lifetime_s=min_lifetime if use_lookahead else 0.0, ready_prob=0.0,
+                        expected_ready_s=fallback, p90_ready_s=fallback)
+        ready_prob *= prob_e
         hop_cdfs.append(hop_cdf)
-    # 多跳并行建链：必须依据各非激活跳的条件联合 CDF 乘积 F_P(t) = prod_e F_e(t)
+    # 条件于各跳在窗口内成功，独立跳的归一化 CDF 之积给出整路就绪分布。
     # 精确求路径最大就绪时长 T_P^ready = max_e T_e^rem 的条件期望与 P90 分位数，
     # 而非对逐跳期望或逐跳 P90 直接取最大值。
     expected_ready, p90_ready = joint_max_mean_and_quantile(
@@ -637,6 +643,53 @@ def path_readiness_features(
         "expected_ready_s": expected_ready,
         "p90_ready_s": p90_ready,
     }
+
+
+def expected_reservation_s(snapshot: Snapshot, path: Path, tx_s: float, horizon: float) -> float:
+    """估算本流在固定路上持有预约的时长，截止于首次 PAT 失败、传输完成或观测窗口。
+
+    各跳同时启动且条件独立。失败只在对应跳重试耗尽时发生；共享资源上其他流的
+    引用不随本流退出而释放。此函数不估计未来改路、重试或其他业务的释放时间。
+    """
+    if not path:
+        return 0.0
+    end = max(0.0, min(horizon, *(snapshot.future_lifetime[e] for e in path)))
+    # 对「还没有任何跳宣告失败」的生存函数做分段积分。
+    failures = []
+    success_cdfs = []
+    success_prob = 1.0
+    deadline = end - max(0.0, tx_s)
+    for edge in path:
+        link = snapshot.links[edge]
+        if link.status == LinkStatus.ACTIVE:
+            continue
+        descriptor = snapshot.pat_descriptors.get(edge)
+        if descriptor is None:
+            rem = setup_seconds(snapshot, edge)
+            if rem >= deadline:
+                success_prob = 0.0
+            success_cdfs.append(ConditionalRemCDF.deterministic(rem))
+            continue
+        age = snapshot.pat_elapsed_s.get(edge, 0.0) if link.status == LinkStatus.PAT else 0.0
+        raw = descriptor.conditional_rem_cdf(age)
+        if raw.point_prob and raw.point_rem < end:
+            failures.append((raw.point_rem, raw.point_prob))
+        prob, conditional = raw.success_before(deadline)
+        success_prob *= prob
+        if conditional is not None:
+            success_cdfs.append(conditional)
+    last = area = 0.0
+    survival = 1.0
+    for time, prob in sorted(failures):
+        area += (time - last) * survival
+        survival *= 1.0 - prob
+        last = time
+    area += (end - last) * survival
+    # 成功且能提前传完的分支不会失败；减去其从完成到窗口末尾的多计面积。
+    if deadline > 0.0 and success_prob:
+        mean_ready, _ = joint_max_mean_and_quantile(success_cdfs)
+        area -= success_prob * (deadline - mean_ready)
+    return min(end, max(0.0, area))
 
 
 def path_node_sequence(source: int, path: Path) -> tuple[int, ...]:

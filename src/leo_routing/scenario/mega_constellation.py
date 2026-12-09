@@ -699,8 +699,8 @@ class WalkerMegaGeometry:
                         if e not in desc_map
                         else (
                             math.inf
-                            if desc_map[e].scan_success_prob == 0.0
-                            else -math.log(desc_map[e].scan_success_prob)
+                            if desc_map[e].success_probability() == 0.0
+                            else -math.log(desc_map[e].success_probability())
                         )
                     )
                     for e in edges_t

@@ -373,7 +373,7 @@ def test_path_readiness_joint_cdf_matches_monte_carlo_and_beats_naive_max():
     assert det_feat["expected_ready_s"] == pytest.approx(3.5)
     assert det_feat["p90_ready_s"] == pytest.approx(3.5)
 
-    # 2. 单跳 FOU-PAT：与 desc.conditional_stats 完全一致
+    # 2. 单跳 FOU-PAT：路径统计量与窗口成功条件分布一致。
     fou_cfg = {
         "min_grid_points": 80,
         "max_grid_points": 80,
@@ -400,7 +400,8 @@ def test_path_readiness_joint_cdf_matches_monte_carlo_and_beats_naive_max():
     snap_1.links[e1].status = LinkStatus.PAT
     snap_1.pat_elapsed_s[e1] = 0.4
     single_feat = path_readiness_features(snap_1, (e1,), use_lookahead=True)
-    exp_prob, exp_mean, exp_p90 = desc_single.conditional_stats(0.4, snap_1.future_lifetime[e1])
+    exp_prob, conditional = desc_single.conditional_rem_cdf(0.4).success_before(snap_1.future_lifetime[e1])
+    exp_mean, exp_p90 = conditional.mean(), conditional.quantile(0.9)
     assert single_feat["ready_prob"] == pytest.approx(exp_prob)
     assert single_feat["expected_ready_s"] == pytest.approx(exp_mean)
     assert single_feat["p90_ready_s"] == pytest.approx(exp_p90)
@@ -450,13 +451,15 @@ def test_path_readiness_joint_cdf_matches_monte_carlo_and_beats_naive_max():
     samples: list[float] = []
     for _ in range(50_000):
         while True:
-            t1, _ = desc1.sample(rng)
+            t1, ok1 = desc1.sample(rng)
             if t1 > 0.4:
                 t1 -= 0.4
                 break
-        t2, _ = desc2.sample(rng)
-        t3, _ = desc3.sample(rng)
-        samples.append(max(t1, t2, t3))
+        t2, ok2 = desc2.sample(rng)
+        t3, ok3 = desc3.sample(rng)
+        # 仅成功且早于几何截止的路径具有条件就绪时间。
+        if ok1 and ok2 and ok3 and max(t1, t2, t3) < feat_3["min_lifetime_s"]:
+            samples.append(max(t1, t2, t3))
     samples.sort()
     mc_mean = sum(samples) / len(samples)
     mc_p90 = samples[int(0.9 * len(samples))]

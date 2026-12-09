@@ -32,8 +32,8 @@ HETERO_FLOW_DIM = 15
 - `[10]` 在服路径 `service_path` 最短剩余几何寿命按 `horizon` 归一化（截断至 `1.0`；无 `service_path` 或关闭 `use_lookahead` 时为 `0.0`）
 - `[11]` 在建目标路径 `target_path` 最短剩余几何寿命按 `horizon` 归一化（截断至 `1.0`；无 `target_path` 或关闭 `use_lookahead` 时为 `0.0`）
 - `[12]` 在建目标路径 `target_path` 可见窗口内联合就绪概率（无 `target_path` 或关闭 `use_lookahead` 时为 `0.0`）
-- `[13]` 在建目标路径 `target_path` 条件期望联合就绪时长对数 `log1p(expected_ready_s)`（无 `target_path` 时为 `0.0`）
-- `[14]` 在建目标路径 `target_path` 条件联合就绪时长 P90 分位数对数 `log1p(p90_ready_s)`（无 `target_path` 时为 `0.0`）
+- `[13]` 在建目标路径 `target_path` 窗口内全跳成功条件下的期望就绪时长对数 `log1p(expected_ready_s)`（无 `target_path` 时为 `0.0`）
+- `[14]` 在建目标路径 `target_path` 窗口内全跳成功条件下的就绪时长 P90 分位数对数 `log1p(p90_ready_s)`（无 `target_path` 时为 `0.0`）
 """
 
 HETERO_PATH_DIM = 14
@@ -47,8 +47,8 @@ HETERO_PATH_DIM = 14
 - `[5]` 路径中 `OFF` 状态链路占比
 - `[6]` 路径瓶颈边最小剩余并发槽位占比
 - `[7]` 可见窗口内整条路径联合就绪概率（关闭 `use_lookahead` 时为 `0.0`）
-- `[8]` 条件期望联合就绪时长对数 `log1p(expected_ready_s)`
-- `[9]` 条件联合就绪时长 P90 分位数对数 `log1p(p90_ready_s)`
+- `[8]` 窗口内全跳成功条件下的期望就绪时长对数 `log1p(expected_ready_s)`
+- `[9]` 窗口内全跳成功条件下的就绪时长 P90 分位数对数 `log1p(p90_ready_s)`
 - `[10]` 路径瓶颈最短剩余几何寿命按 `horizon` 归一化（截断至 `1.0`；关闭 `use_lookahead` 时为 `0.0`）
 - `[11]` 整条路径是否已全部处于 `ACTIVE` 状态（即刻可传，0/1）
 - `[12]` 是否与当前 `service_path` 共享至少一条物理边（0/1）
@@ -134,8 +134,8 @@ class HeteroGraphInput:
     - `[10]` 在服路径 `service_path` 最短剩余几何寿命按 `horizon` 归一化（截断至 `1.0`；无 `service_path` 或关闭 `use_lookahead` 时为 `0.0`）
     - `[11]` 在建目标路径 `target_path` 最短剩余几何寿命按 `horizon` 归一化（截断至 `1.0`；无 `target_path` 或关闭 `use_lookahead` 时为 `0.0`）
     - `[12]` 在建目标路径 `target_path` 可见窗口内联合就绪概率（无 `target_path` 或关闭 `use_lookahead` 时为 `0.0`）
-    - `[13]` 在建目标路径 `target_path` 条件期望联合就绪时长对数 `log1p(expected_ready_s)`（无 `target_path` 时为 `0.0`）
-    - `[14]` 在建目标路径 `target_path` 条件联合就绪时长 P90 分位数对数 `log1p(p90_ready_s)`（无 `target_path` 时为 `0.0`）
+    - `[13]` 在建目标路径 `target_path` 窗口内全跳成功条件下的期望就绪时长对数 `log1p(expected_ready_s)`（无 `target_path` 时为 `0.0`）
+    - `[14]` 在建目标路径 `target_path` 窗口内全跳成功条件下的就绪时长 P90 分位数对数 `log1p(p90_ready_s)`（无 `target_path` 时为 `0.0`）
     """
     path_features: torch.Tensor
     """候选绑定路径节点特征矩阵 `x_{fP}`，形状 `(N_path, 14)`。
@@ -148,8 +148,8 @@ class HeteroGraphInput:
     - `[5]` 路径中 `OFF` 状态链路占比
     - `[6]` 路径瓶颈边最小剩余并发槽位占比
     - `[7]` 可见窗口内整条路径联合就绪概率（关闭 `use_lookahead` 时为 `0.0`）
-    - `[8]` 条件期望联合就绪时长对数 `log1p(expected_ready_s)`
-    - `[9]` 条件联合就绪时长 P90 分位数对数 `log1p(p90_ready_s)`
+    - `[8]` 窗口内全跳成功条件下的期望就绪时长对数 `log1p(expected_ready_s)`
+    - `[9]` 窗口内全跳成功条件下的就绪时长 P90 分位数对数 `log1p(p90_ready_s)`
     - `[10]` 路径瓶颈最短剩余几何寿命按 `horizon` 归一化（截断至 `1.0`；关闭 `use_lookahead` 时为 `0.0`）
     - `[11]` 整条路径是否已全部处于 `ACTIVE` 状态（即刻可传，0/1）
     - `[12]` 是否与当前 `service_path` 共享至少一条物理边（0/1）

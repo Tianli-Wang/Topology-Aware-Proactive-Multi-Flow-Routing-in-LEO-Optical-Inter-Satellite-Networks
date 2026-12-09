@@ -1,6 +1,6 @@
 """从可观测星历、PAT 和剩余数据量估计局部让路代价。"""
 
-from leo_routing.core.candidates import path_readiness_features
+from leo_routing.core.candidates import expected_reservation_s, path_readiness_features
 from leo_routing.core.models import Action
 
 
@@ -85,8 +85,11 @@ def preview_cost(env, work, fid, peers, action, *, horizon=60.0):
                 usable_s=lifetime - ready,
                 breaks=breaks,
             )
+            # 预约释放还包含失败和截止分支，独立于成功条件下的服务窗口。
+            held = expected_reservation_s(projected, path, flow.remaining_data / flow.rate,
+                                          max(0.0, min(lifetime, horizon) - t))
+            pending.append((t + held, flow_id))
             projected = nxt
-            pending.append((end, flow_id))
             return True
         return False
 
