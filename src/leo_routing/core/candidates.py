@@ -645,15 +645,27 @@ def path_readiness_features(
     }
 
 
-def expected_reservation_s(snapshot: Snapshot, path: Path, tx_s: float, horizon: float) -> float:
+def expected_reservation_s(
+    snapshot: Snapshot,
+    path: Path,
+    tx_s: float,
+    horizon: float,
+    *,
+    use_lookahead: bool = True,
+) -> float:
     """估算本流在固定路上持有预约的时长，截止于首次 PAT 失败、传输完成或观测窗口。
 
     各跳同时启动且条件独立。失败只在对应跳重试耗尽时发生；共享资源上其他流的
     引用不随本流退出而释放。此函数不估计未来改路、重试或其他业务的释放时间。
+    当 use_lookahead=False（E5b 星历前瞻消融）时，严格不访问 snapshot.future_lifetime，
+    仅以当前 horizon 作为窗口上限估计持有时长。
     """
     if not path:
         return 0.0
-    end = max(0.0, min(horizon, *(snapshot.future_lifetime[e] for e in path)))
+    if use_lookahead:
+        end = max(0.0, min(horizon, *(snapshot.future_lifetime[e] for e in path)))
+    else:
+        end = max(0.0, float(horizon))
     # 对「还没有任何跳宣告失败」的生存函数做分段积分。
     failures = []
     success_cdfs = []

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from .graph import HeteroGraphInput
+from .graph import HETERO_DEMAND_DIM, HeteroGraphInput
 from .hetero_model import (
     HeteroFlowActorCritic,
     _distinct_port_competitor_counts,
@@ -59,10 +59,12 @@ def _merge_disjoint_graphs(
     f_off = p_off = e_off = t_off = d_off = 0
     ffs, pfs, efs, tfs = [], [], [], []
     pof, pep, pee, ped, pef = [], [], [], [], []
-    df, de, et, hc = [], [], [], []
+    df, de, dfeats, et, hc = [], [], [], [], []
     f_gid, e_gid = [], []
     f_starts: list[int] = []
     p_slices: list[tuple[int, int]] = []
+    has_any_df = any(getattr(g, "demand_features", None) is not None for g in graphs)
+    legacy_obs = any(bool(getattr(g, "legacy_observability", False)) for g in graphs)
 
     for gi, g in enumerate(graphs):
         nf = g.flow_features.shape[0]
@@ -82,6 +84,13 @@ def _merge_disjoint_graphs(
         pef.append(g.pe_features)
         df.append(g.demand_flow_idx + f_off)
         de.append(g.demand_edge_idx + e_off)
+        if has_any_df:
+            g_df = getattr(g, "demand_features", None)
+            dfeats.append(
+                g_df
+                if g_df is not None
+                else g.flow_features.new_zeros((nd, HETERO_DEMAND_DIM))
+            )
         et.append(g.edge_terminal_idx + t_off)
         hc.extend(g.has_cancel)
 
@@ -115,6 +124,8 @@ def _merge_disjoint_graphs(
         edge_terminal_idx=torch.cat(et, dim=0),
         flow_counts=(0, 0, 0),
         has_cancel=tuple(hc),
+        demand_features=torch.cat(dfeats, dim=0) if has_any_df else None,
+        legacy_observability=legacy_obs,
     )
     return (
         merged,
@@ -133,6 +144,7 @@ def _to_device_graph(graph: HeteroGraphInput, device: torch.device) -> HeteroGra
     port_counts = getattr(graph, "port_competitor_counts", None)
     ft_inv_idx = getattr(graph, "ft_inv_idx", None)
     num_ft_groups = getattr(graph, "num_ft_groups", None)
+    demand_features = getattr(graph, "demand_features", None)
     return HeteroGraphInput(
         flow_features=graph.flow_features.to(device, non_blocking=nb),
         path_features=graph.path_features.to(device, non_blocking=nb),
@@ -158,6 +170,12 @@ def _to_device_graph(graph: HeteroGraphInput, device: torch.device) -> HeteroGra
         ft_inv_idx=ft_inv_idx.to(device, non_blocking=nb) if ft_inv_idx is not None else None,
         num_ft_groups=num_ft_groups,
         is_local_actor_graph=bool(getattr(graph, "is_local_actor_graph", False)),
+        demand_features=(
+            demand_features.to(device, non_blocking=nb)
+            if demand_features is not None
+            else None
+        ),
+        legacy_observability=bool(getattr(graph, "legacy_observability", False)),
     )
 
 
@@ -206,6 +224,8 @@ def precompute_r3_port_cache(graph: HeteroGraphInput) -> HeteroGraphInput:
             ),
             ft_inv_idx=graph.ft_inv_idx if has_ft else d_flow.to(dev).new_zeros((0, 2)),
             num_ft_groups=graph.num_ft_groups if has_ft else 0,
+            demand_features=getattr(graph, "demand_features", None),
+            legacy_observability=bool(getattr(graph, "legacy_observability", False)),
         )
 
     if num_terms == 0:
@@ -261,6 +281,8 @@ def precompute_r3_port_cache(graph: HeteroGraphInput) -> HeteroGraphInput:
         port_competitor_counts=n_port,
         ft_inv_idx=ft_inv_pair,
         num_ft_groups=num_ft_groups,
+        demand_features=getattr(graph, "demand_features", None),
+        legacy_observability=bool(getattr(graph, "legacy_observability", False)),
     )
 
 
@@ -289,9 +311,11 @@ def _merge_batched_graphs(
     f_off = p_off = e_off = t_off = d_off = 0
     ffs, pfs, efs, tfs, gfs = [], [], [], [], []
     pof, pep, pee, ped, pef = [], [], [], [], []
-    df, de, et, hc = [], [], [], []
+    df, de, dfeats, et, hc = [], [], [], [], []
     f_offs: list[int] = []
     p_offs: list[int] = []
+    has_any_df = any(getattr(g, "demand_features", None) is not None for g in graphs)
+    legacy_obs = any(bool(getattr(g, "legacy_observability", False)) for g in graphs)
 
     all_port = all(getattr(g, "port_competitor_counts", None) is not None for g in graphs)
     all_ft = all(
@@ -324,6 +348,13 @@ def _merge_batched_graphs(
         pef.append(g.pe_features)
         df.append(g.demand_flow_idx + f_off)
         de.append(g.demand_edge_idx + e_off)
+        if has_any_df:
+            g_df = getattr(g, "demand_features", None)
+            dfeats.append(
+                g_df
+                if g_df is not None
+                else g.flow_features.new_zeros((nd, HETERO_DEMAND_DIM))
+            )
         et.append(g.edge_terminal_idx + t_off)
         hc.extend(g.has_cancel)
 
@@ -364,6 +395,8 @@ def _merge_batched_graphs(
         port_competitor_counts=torch.cat(port_parts, dim=0) if all_port else None,
         ft_inv_idx=torch.cat(ft_parts, dim=0) if all_ft else None,
         num_ft_groups=ft_off if all_ft else None,
+        demand_features=torch.cat(dfeats, dim=0) if has_any_df else None,
+        legacy_observability=legacy_obs,
     )
     return merged, f_offs, p_offs
 

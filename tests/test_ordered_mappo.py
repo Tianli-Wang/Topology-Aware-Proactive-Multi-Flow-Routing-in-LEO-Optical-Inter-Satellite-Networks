@@ -2142,3 +2142,90 @@ def test_stage5_async_rollout_overlap_and_warmup_transition(tmp_path):
     assert rows[2]["is_stale_policy"] is True
     assert rows[2]["stale_init_kl"] >= -1e-6 and math.isfinite(rows[2]["stale_init_kl"])
     assert rows[3]["async_collect_span_s"] >= rows[3]["rollout_collect_s"] - 1e-6
+
+
+def test_p0_1_round_cache_and_batching_with_held_service_and_mbb():
+    """验证存在在服背景流与先建后拆切换时，RoundGraphCache 局部直出与合批超图前向严格等价。"""
+    from dataclasses import replace
+    from leo_routing.learning.batching import _batched_actor_logprobs_and_entropy, _batched_critic_values
+    from leo_routing.learning.graph import RoundGraphCache, build_hetero_graph, compute_endpoint_avail_ratios
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.trainer import FlowSample
+
+    e01 = Edge(0, 0, 1, 0)
+    e02 = Edge(0, 1, 2, 0)
+    e03 = Edge(0, 0, 3, 0)  # 与 e01 共用 (0, 0)
+    e12 = Edge(1, 1, 2, 1)
+    e45 = Edge(4, 0, 5, 0)
+    durations = {e01: 4, e02: 5, e03: 4, e12: 4, e45: 4}
+    flows = [
+        task(10, source=0, destination=1),  # 背景在服流
+        task(0, source=0, destination=2),
+        task(1, source=0, destination=3),
+        task(2, source=0, destination=2),
+        task(3, source=4, destination=5),
+    ]
+    env = make_round_env(durations, flows=flows, heartbeat=1, slots=4)
+    env.step(
+        {
+            10: Action.route((e01,)),
+            0: Action.route((e02,)),
+            1: Action.keep(),
+            2: Action.keep(),
+            3: Action.route((e45,)),
+        },
+        order=(10, 0, 1, 2, 3),
+    )
+    # 推进至 e01 / e02 / e45 均进入 ACTIVE 在服状态
+    env.step({f: Action.keep() for f in sorted(env.flows)}, order=tuple(sorted(env.flows)))
+    snap = env.observe()
+    snap.candidates = {
+        10: [],
+        0: [(e01, e12)],
+        1: [(e03,), (e01, e12)],  # (e03,) 与流 10 的服务边 e01 端口冲突
+        2: [(e02,), (e01, e12)],
+        3: [],
+    }
+    torch.manual_seed(23)
+    model = build_actor_critic("r3_hetero", 16).eval()
+    cache = RoundGraphCache(snap)
+    ep = compute_endpoint_avail_ratios(snap)
+    rcache: dict = {}
+    g0 = build_hetero_graph(
+        snap, allow_cancel=True, use_lookahead=True, compact_edges=True, endpoint_avail_ratios=ep, readiness_cache=rcache, round_cache=cache
+    )
+    samples = []
+    graphs_for_critic = [g0]
+    for fid, act in [(0, Action.route((e01, e12))), (2, Action.route((e02,))), (1, Action.keep())]:
+        ref_g = build_hetero_graph(snap, allow_cancel=True, use_lookahead=True, compact_edges=True)
+        graphs_for_critic.append(ref_g)
+        ref_idx = ref_g.flow_ids.index(fid)
+        sub_g = cache.build_substep_graph(
+            snap, allow_cancel=True, use_lookahead=True, compact_edges=True, endpoint_avail_ratios=ep, readiness_cache=rcache
+        )
+        sub_idx = sub_g.flow_ids.index(fid)
+        loc_g, loc_idx = cache.build_local_substep_graph(
+            snap, sub_idx, allow_cancel=True, use_lookahead=True, compact_edges=True, endpoint_avail_ratios=ep, readiness_cache=rcache
+        )
+        mask = torch.tensor([env.can_preview_action(snap, fid, o) for o in ref_g.actions[ref_idx]])
+        with torch.no_grad():
+            l_ref = model.masked_distribution(ref_g, ref_idx, mask).logits
+            l_sub = model.masked_distribution(sub_g, sub_idx, mask).logits
+            l_loc = model.masked_distribution(loc_g, loc_idx, mask, _is_local=True).logits
+        torch.testing.assert_close(l_sub, l_ref, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(l_loc, l_ref, atol=1e-5, rtol=1e-5)
+        samples.append(FlowSample(fid, loc_g, loc_idx, mask, 0, 0.0))
+        nxt = env.preview_action(snap, fid, act)
+        assert nxt is not None
+        cache.advance(snap, nxt, fid)
+        snap = replace(nxt, candidates={k: v for k, v in snap.candidates.items() if k != fid})
+
+    with torch.no_grad():
+        bv = _batched_critic_values(model, graphs_for_critic, chunk_size=2)
+        rv = torch.stack([model.value(g) for g in graphs_for_critic])
+        torch.testing.assert_close(bv, rv, atol=1e-5, rtol=1e-5)
+        blp, bent = _batched_actor_logprobs_and_entropy(model, samples, chunk_size=2)
+        rlp = torch.stack([model.masked_distribution(s.graph, s.flow_index, s.mask, _is_local=True).log_prob(torch.tensor(s.action_index)) for s in samples])
+        rent = torch.stack([model.masked_distribution(s.graph, s.flow_index, s.mask, _is_local=True).entropy() for s in samples])
+        torch.testing.assert_close(blp, rlp, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(bent, rent, atol=1e-5, rtol=1e-5)

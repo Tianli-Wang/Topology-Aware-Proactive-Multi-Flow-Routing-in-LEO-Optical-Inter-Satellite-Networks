@@ -616,7 +616,8 @@ def _bc_warmup_actor_from_btrdr(
         route_weight = 1.0
 
     bc_optimizer = torch.optim.Adam(actor_params, lr=config.bc_learning_rate)
-    n_mb_target = max(4, int(config.num_minibatches))
+    # 样本极少时（如单元测试仅数条样本）避免拆分为单样本噪声小批，常规规模仍保持 >=4 个 minibatch
+    n_mb_target = max(1, min(max(4, int(config.num_minibatches)), len(bc_samples) // 4))
 
     if model.arch in _BATCHED_ARCHES:
         default_chunk_size, max_demands = _configured_chunk_limits(config, device, arch=model.arch)
@@ -644,11 +645,14 @@ def _bc_warmup_actor_from_btrdr(
             chunk_meta.append((w_t, c_t, a_t))
 
         init_bc_loss, _ = _evaluate_bc_actor_chunks(model, actor_chunks, chunk_meta)
+        total_w = sum(sample_weights)
         model.train()
         for _ in range(config.bc_epochs):
-            for mb_indices in _partition_chunk_indices(len(actor_chunks), n_mb_target):
+            mb_groups = _partition_chunk_indices(len(actor_chunks), n_mb_target)
+            # 按全局平均 minibatch 权重缩放，避免小 batch 内按 mb_w_sum 归一化抹除少数类加权
+            avg_mb_w = total_w / max(1, len(mb_groups))
+            for mb_indices in mb_groups:
                 bc_optimizer.zero_grad()
-                mb_w_sum = sum(float(chunk_meta[idx][0].sum()) for idx in mb_indices)
                 mb_loss_val = 0.0
                 for idx in mb_indices:
                     w_t = chunk_meta[idx][0]
@@ -659,7 +663,7 @@ def _bc_warmup_actor_from_btrdr(
                     masked_logits = masked_logits.float()
                     log_probs_all = masked_logits - masked_logits.logsumexp(dim=-1, keepdim=True)
                     lps = log_probs_all.gather(1, acts_t.unsqueeze(1)).squeeze(1)
-                    chunk_loss = -(w_t * lps).sum() / max(mb_w_sum, 1e-8)
+                    chunk_loss = -(w_t * lps).sum() / max(avg_mb_w, 1e-8)
                     chunk_loss.backward()
                     mb_loss_val += float(chunk_loss.detach())
                 if not math.isfinite(mb_loss_val):
@@ -2719,6 +2723,7 @@ def train_parallel_mappo(
                     "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
                     # 旧检查点无此字段；严格复现旧特征可使用提交 2714165。
                     "pat_feature_version": 2,
+                    "graph_feature_version": 2,
                     "optimizer_state": {"actor": actor_optimizer.state_dict(), "critic": critic_optimizer.state_dict()},
                     "config": asdict(config),
                     "environment_config": env_config_dict,

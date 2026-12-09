@@ -640,7 +640,8 @@ def test_handover_actor_observes_service_and_target_path_state():
 
     g4_on = build_hetero_graph(snap4, allow_cancel=True, use_lookahead=True)
     g1_on = build_hetero_graph(snap1, allow_cancel=True, use_lookahead=True)
-    assert g4_on.flow_features.shape[1] == 15
+    from leo_routing.learning.graph import HETERO_FLOW_DIM
+    assert g4_on.flow_features.shape[1] == HETERO_FLOW_DIM
     assert float(g4_on.flow_features[0, 10]) == pytest.approx(4.0 / snap4.horizon)
     assert float(g1_on.flow_features[0, 10]) == pytest.approx(1.0 / snap1.horizon)
 
@@ -804,21 +805,81 @@ def test_handover_checkpoint_default_cli_evaluate_roundtrip(tmp_path):
 
 @pytest.mark.parametrize("arch", ["r3_hetero", "r2_attention"])
 def test_legacy_10dim_hetero_checkpoint_migration(tmp_path, arch):
-    """验证旧版 10 维流特征的 R3/R2 检查点可无损迁移加载，且前向数值严格等价。"""
+    """验证旧版 10 维与 15/14 维流/边/路径/终端特征的 R3/R2 检查点可无损迁移加载，且前向数值严格等价。"""
     from dataclasses import asdict
+    from leo_routing.learning.graph import (
+        HETERO_EDGE_DIM,
+        HETERO_FLOW_DIM,
+        HETERO_PATH_DIM,
+        HETERO_PATH_EDGE_DIM,
+        HETERO_TERMINAL_DIM,
+        LEGACY_HETERO_EDGE_DIM,
+        LEGACY_HETERO_FLOW_DIM_V1,
+        LEGACY_HETERO_PATH_DIM,
+        LEGACY_HETERO_TERMINAL_DIM,
+    )
 
     torch.manual_seed(11)
     ref_model = HeteroFlowActorCritic(16, arch=arch)
     with torch.no_grad():
-        ref_model.actor_encoder.phi_f[0].weight[:, 10:15].zero_()
-        ref_model.critic_encoder.phi_f[0].weight[:, 10:15].zero_()
+        for enc in (ref_model.actor_encoder, ref_model.critic_encoder):
+            enc.phi_f[0].weight[:, LEGACY_HETERO_FLOW_DIM_V1:HETERO_FLOW_DIM].zero_()
+            enc.path_init[0].weight[:, LEGACY_HETERO_PATH_DIM:].zero_()
+            enc.edge_init[0].weight[:, LEGACY_HETERO_EDGE_DIM:].zero_()
+            enc.phi_z[0].weight[:, 32 + LEGACY_HETERO_EDGE_DIM : 32 + HETERO_EDGE_DIM].zero_()
+            for p in enc.phi_d.parameters():
+                p.zero_()
+            if arch == "r3_hetero":
+                enc.phi_s[0].weight[:, 16 + LEGACY_HETERO_EDGE_DIM :].zero_()
+                enc.phi_c[0].weight[:, 16 + LEGACY_HETERO_EDGE_DIM : 16 + HETERO_EDGE_DIM].zero_()
+                enc.phi_c[0].weight[:, 16 + HETERO_EDGE_DIM + LEGACY_HETERO_TERMINAL_DIM :].zero_()
+                enc.phi_r[0].weight[:, LEGACY_HETERO_EDGE_DIM:HETERO_EDGE_DIM].zero_()
+            else:
+                enc.q_proj.weight[:, 16 + LEGACY_HETERO_EDGE_DIM :].zero_()
+                enc.k_proj.weight[:, 16 + LEGACY_HETERO_EDGE_DIM :].zero_()
+                enc.v_proj[0].weight[:, 16 + LEGACY_HETERO_EDGE_DIM :].zero_()
+                enc.phi_r[0].weight[:, LEGACY_HETERO_EDGE_DIM:HETERO_EDGE_DIM].zero_()
 
-    # 构造旧版 [16, 26] 首层权重的检查点
-    legacy_state = {k: v.clone() for k, v in ref_model.state_dict().items()}
-    for key in ("actor_encoder.phi_f.0.weight", "critic_encoder.phi_f.0.weight"):
-        w = legacy_state[key]
-        legacy_state[key] = torch.cat([w[:, :10], w[:, 15:]], dim=1)
-        assert legacy_state[key].shape == (16, 26)
+    # 构造旧版 10 维流特征 + 14 维路径/边 + 5 维终端且不含 phi_d 的检查点
+    legacy_state = {}
+    for k, v in ref_model.state_dict().items():
+        if ".phi_d." in k:
+            continue
+        if k.endswith("phi_f.0.weight"):
+            legacy_state[k] = torch.cat([v[:, :10], v[:, HETERO_FLOW_DIM:]], dim=1)
+            assert legacy_state[k].shape == (16, 26)
+        elif k.endswith("path_init.0.weight"):
+            legacy_state[k] = v[:, :LEGACY_HETERO_PATH_DIM]
+        elif k.endswith("edge_init.0.weight"):
+            legacy_state[k] = v[:, :LEGACY_HETERO_EDGE_DIM]
+        elif k.endswith("phi_z.0.weight"):
+            legacy_state[k] = torch.cat(
+                [v[:, : 32 + LEGACY_HETERO_EDGE_DIM], v[:, 32 + HETERO_EDGE_DIM :]], dim=1
+            )
+            assert legacy_state[k].shape == (16, 32 + LEGACY_HETERO_EDGE_DIM + HETERO_PATH_EDGE_DIM)
+        elif arch == "r3_hetero" and k.endswith("phi_s.0.weight"):
+            legacy_state[k] = v[:, : 16 + LEGACY_HETERO_EDGE_DIM]
+        elif arch == "r3_hetero" and k.endswith("phi_c.0.weight"):
+            legacy_state[k] = torch.cat(
+                [
+                    v[:, : 16 + LEGACY_HETERO_EDGE_DIM],
+                    v[
+                        :,
+                        16 + HETERO_EDGE_DIM : 16 + HETERO_EDGE_DIM + LEGACY_HETERO_TERMINAL_DIM,
+                    ],
+                ],
+                dim=1,
+            )
+        elif arch == "r3_hetero" and k.endswith("phi_r.0.weight"):
+            legacy_state[k] = torch.cat([v[:, :LEGACY_HETERO_EDGE_DIM], v[:, HETERO_EDGE_DIM:]], dim=1)
+        elif arch == "r2_attention" and (
+            k.endswith("q_proj.weight") or k.endswith("k_proj.weight") or k.endswith("v_proj.0.weight")
+        ):
+            legacy_state[k] = v[:, : 16 + LEGACY_HETERO_EDGE_DIM]
+        elif arch == "r2_attention" and k.endswith("phi_r.0.weight"):
+            legacy_state[k] = torch.cat([v[:, :LEGACY_HETERO_EDGE_DIM], v[:, HETERO_EDGE_DIM:]], dim=1)
+        else:
+            legacy_state[k] = v.clone()
 
     ckpt_path = tmp_path / f"legacy_{arch}.pt"
     t_cfg = TrainConfig(
@@ -840,13 +901,15 @@ def test_legacy_10dim_hetero_checkpoint_migration(tmp_path, arch):
     )
 
     loaded = load_policy(ckpt_path)
-    assert loaded.model.actor_encoder.phi_f[0].weight.shape == (16, 31)
-    assert loaded.model.critic_encoder.phi_f[0].weight.shape == (16, 31)
+    assert loaded.model.actor_encoder.phi_f[0].weight.shape == (16, HETERO_FLOW_DIM + 16)
+    assert loaded.model.critic_encoder.phi_f[0].weight.shape == (16, HETERO_FLOW_DIM + 16)
     torch.testing.assert_close(
-        loaded.model.actor_encoder.phi_f[0].weight[:, 10:15], torch.zeros((16, 5))
+        loaded.model.actor_encoder.phi_f[0].weight[:, 10:HETERO_FLOW_DIM],
+        torch.zeros((16, HETERO_FLOW_DIM - 10)),
     )
     torch.testing.assert_close(
-        loaded.model.critic_encoder.phi_f[0].weight[:, 10:15], torch.zeros((16, 5))
+        loaded.model.critic_encoder.phi_f[0].weight[:, 10:HETERO_FLOW_DIM],
+        torch.zeros((16, HETERO_FLOW_DIM - 10)),
     )
 
     cfg, geom, traf, _ = make_two_flow_contention_scenario(
@@ -1685,6 +1748,124 @@ def test_gate2_r2_attention_batched_equiv_and_smoke(tmp_path):
         assert math.isfinite(last[key]) and last[key] >= 0.0
     curve = evaluate_flip_curve(trained, random_seeds=(11, 13))
     assert all(row["invalid_random"] == 0 for row in curve)
+
+
+def test_p0_1_observability_held_demands_infeasible_filter_and_lookahead_gate():
+    """验证 P0-1 持有需求入图、非法候选消息隔离、局部子图等价性与 E5b 无前瞻因果边界。"""
+    from leo_routing.core.candidates import expected_reservation_s
+    from leo_routing.learning.graph import (
+        HETERO_DEMAND_DIM,
+        HETERO_EDGE_DIM,
+        HETERO_FLOW_DIM,
+        HETERO_PATH_DIM,
+        HETERO_TERMINAL_DIM,
+        RoundGraphCache,
+        _is_snapshot_route_feasible,
+        _resolve_occupancy,
+    )
+    from leo_routing.learning.hetero_model import build_actor_critic, extract_local_actor_subgraph
+
+    # 1. 背景在服流占用 e_a0 锁死终端 (0,0)，验证持有需求入图、释放时间与非法候选屏蔽
+    e_bak = Edge(0, 1, 3, 1)
+    e_a0 = Edge(0, 0, 1, 0)
+    e_locked = Edge(0, 0, 5, 0)  # 与 e_a0 共用终端 (0, 0)
+    e_tail = Edge(3, 0, 5, 1)
+
+    class _P01Geom:
+        nodes = (0, 1, 3, 5)
+        edges = (e_bak, e_a0, e_locked, e_tail)
+        ground_nodes = frozenset()
+
+        def available(self, edge, time):
+            return True
+
+        def lifetime(self, edge, time, horizon):
+            return float(horizon)
+
+        def distance(self, edge, time):
+            return 300_000.0
+
+        def next_event(self, time):
+            return time + 10.0
+
+        def phase(self, time):
+            return 0.0
+
+        def pat_duration(self, edge, default):
+            return 2.0
+
+    # 流 10 在 e_a0 在服传 20s（占终端 (0,0)）；流 0 候选有 (e_locked, e_tail)（因终端冲突非法）与 (e_bak,)（合法）
+    cfg = EnvConfig(event_driven=True, delta_t=1.0, channel_slots=4, lookahead=30.0, allow_rejection=False)
+    flows = [
+        Flow(10, 0, 1, 0.0, 20.0, 20.0, 1.0),
+        Flow(0, 0, 3, 0.0, 4.0, 4.0, 1.0),
+    ]
+    env = RoutingEnv(cfg, _P01Geom(), ScriptedTraffic(flows))
+    env.step({10: Action.route((e_a0,)), 0: Action.keep()}, order=(10, 0))
+    env.step({10: Action.keep(), 0: Action.keep()}, order=(10, 0))
+    snap = env.observe()
+    snap.candidates = {10: [], 0: [(e_locked, e_tail), (e_bak,)]}
+
+    occ, term_idx = _resolve_occupancy(snap)
+    for fid_chk, f_chk in snap.flows.items():
+        for cand in snap.candidates[fid_chk]:
+            assert _is_snapshot_route_feasible(snap, f_chk, cand, occ, term_idx) == env.can_preview_action(
+                snap, fid_chk, Action.route(cand)
+            )
+
+    g_p01 = build_hetero_graph(snap, allow_cancel=True, use_lookahead=True)
+    assert g_p01.flow_features.shape[1] == HETERO_FLOW_DIM
+    assert g_p01.path_features.shape[1] == HETERO_PATH_DIM
+    assert g_p01.edge_features.shape[1] == HETERO_EDGE_DIM
+    assert g_p01.terminal_features.shape[1] == HETERO_TERMINAL_DIM
+    assert g_p01.demand_features is not None and g_p01.demand_features.shape[1] == HETERO_DEMAND_DIM
+
+    # 流 10 无候选但仍因 service_path=(e_a0,) 保留在 demand 图中并带有 >0 释放时间
+    idx_f10 = g_p01.flow_ids.index(10)
+    idx_f0 = g_p01.flow_ids.index(0)
+    d_f10_mask = g_p01.demand_flow_idx == idx_f10
+    assert int(d_f10_mask.sum()) == 1
+    assert float(g_p01.demand_features[d_f10_mask][0, 0]) == pytest.approx(1.0)
+    assert float(g_p01.demand_features[d_f10_mask][0, 3]) > math.log1p(15.0)
+    # 流 0 的第 0 条候选路径（非法）应标记 is_feasible=0，且其独有边 e_locked / e_tail 不应进入 demand；同时流级受阻解锁等待摘要大于 0
+    p0_idx = (g_p01.path_owner_flow == idx_f0).nonzero(as_tuple=True)[0]
+    assert float(g_p01.path_features[p0_idx[0], 14]) == 0.0
+    assert float(g_p01.path_features[p0_idx[1], 14]) == 1.0
+    assert float(g_p01.path_features[p0_idx[1], 17]) == 1.0  # 唯一可行路径
+    assert int(g_p01.pe_path_idx.numel()) == 1  # 仅合法的 (e_bak,) 产生 pe 条目
+    assert float(g_p01.flow_features[idx_f0, 18]) > math.log1p(15.0)
+
+    # 修改流 10 剩余数据量（释放时间变化），核验流 10 的需求边特征与流 0 受阻解锁等待时间同步单调更新
+    snap_short = deepcopy(snap)
+    snap_short.flows[10].remaining_data = 0.5
+    g_short = build_hetero_graph(snap_short, allow_cancel=True, use_lookahead=True)
+    assert float(g_short.demand_features[g_short.demand_flow_idx == idx_f10][0, 3]) < float(
+        g_p01.demand_features[d_f10_mask][0, 3]
+    )
+    assert float(g_short.flow_features[idx_f0, 18]) < float(g_p01.flow_features[idx_f0, 18])
+
+    # 验证提取的局部子图与全图在有持有需求、无候选背景流下前向分布严格等价
+    torch.manual_seed(17)
+    model = build_actor_critic("r3_hetero", 16).eval()
+    mask_0 = torch.tensor([env.can_preview_action(snap, 0, o) for o in g_p01.actions[idx_f0]])
+    with torch.no_grad():
+        loc_g, loc_i = extract_local_actor_subgraph(g_p01, idx_f0)
+        p_full = model.masked_distribution(g_p01, idx_f0, mask_0, _is_local=True).logits
+        p_loc = model.masked_distribution(loc_g, loc_i, mask_0, _is_local=True).logits
+    torch.testing.assert_close(p_full, p_loc, atol=1e-5, rtol=1e-5)
+
+    # 验证 expected_reservation_s 与构图在 use_lookahead=False 下不读取 future_lifetime
+    snap_a = deepcopy(snap)
+    snap_b = deepcopy(snap)
+    snap_b.future_lifetime[e_a0] = 1.0
+    assert expected_reservation_s(snap_a, (e_a0,), 10.0, 20.0, use_lookahead=False) == pytest.approx(
+        expected_reservation_s(snap_b, (e_a0,), 10.0, 20.0, use_lookahead=False)
+    )
+    ga_off = build_hetero_graph(snap_a, use_lookahead=False)
+    gb_off = build_hetero_graph(snap_b, use_lookahead=False)
+    torch.testing.assert_close(ga_off.flow_features, gb_off.flow_features)
+    torch.testing.assert_close(ga_off.demand_features, gb_off.demand_features)
+
 
 
 

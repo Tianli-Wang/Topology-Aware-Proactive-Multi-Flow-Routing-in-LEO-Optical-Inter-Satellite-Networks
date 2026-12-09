@@ -16,6 +16,7 @@ from torch import nn
 from torch.distributions import Categorical
 
 from .graph import (
+    HETERO_DEMAND_DIM,
     HETERO_EDGE_DIM,
     HETERO_FLOW_DIM,
     HETERO_GLOBAL_DIM,
@@ -154,9 +155,14 @@ class HeteroDualPathEncoder(nn.Module):
         self.edge_init = _mlp(HETERO_EDGE_DIM, hidden_dim, hidden_dim)
         # 式(30) 第 1 行：phi_f([x_f; Pool h^(0)_{fP}])
         self.phi_f = _mlp(HETERO_FLOW_DIM + hidden_dim, hidden_dim, hidden_dim)
-        # 式(30) 第 2 行：phi_z([h^(0)_{gP}; h_g; x_e; x_{gP,e}])
+        # 式(30) 第 2 行：候选路径关联需求编码 phi_z 与流—边持有/绕行关系编码 phi_d
         self.phi_z = _mlp(
             2 * hidden_dim + HETERO_EDGE_DIM + HETERO_PATH_EDGE_DIM,
+            hidden_dim,
+            hidden_dim,
+        )
+        self.phi_d = _mlp(
+            hidden_dim + HETERO_EDGE_DIM + HETERO_DEMAND_DIM,
             hidden_dim,
             hidden_dim,
         )
@@ -213,30 +219,57 @@ class HeteroDualPathEncoder(nn.Module):
         )
         owner_flow = graph.path_owner_flow.to(device)
 
-        # 1) 式(30)第 1 行：流汇聚自身全部候选池，生成备路上下文向量 h_f
-        pooled_init_paths = _scatter_mean(h0_path, owner_flow, num_flows)
+        # 1) 式(30)第 1 行：流汇聚自身可行候选池，生成备路上下文向量 h_f（过滤非法死路防污染）
+        legacy_obs = bool(getattr(graph, "legacy_observability", False))
+        if num_paths > 0 and not legacy_obs and x_path.shape[1] >= HETERO_PATH_DIM:
+            feas_mask = x_path[:, 14] > 0.5
+            if bool(feas_mask.any()):
+                pooled_init_paths = _scatter_mean(
+                    h0_path[feas_mask], owner_flow[feas_mask], num_flows
+                )
+            else:
+                pooled_init_paths = x_flow.new_zeros((num_flows, self.hidden_dim))
+        else:
+            pooled_init_paths = _scatter_mean(h0_path, owner_flow, num_flows)
         h_flow = self.norm_flow(self.phi_f(torch.cat([x_flow, pooled_init_paths], dim=-1)))
 
-        if num_paths == 0 or graph.pe_path_idx.numel() == 0:
-            h_path = x_path.new_zeros((num_paths, self.hidden_dim))
+        if num_paths == 0:
+            return h_flow, x_path.new_zeros((0, self.hidden_dim)), h_edge
+
+        d_flow = graph.demand_flow_idx.to(device)
+        d_edge = graph.demand_edge_idx.to(device)
+        num_demands = d_flow.shape[0]
+        if num_demands == 0 or graph.pe_path_idx.numel() == 0:
+            pooled_path_ctx = x_path.new_zeros((num_paths, self.hidden_dim))
+            h_path = self.norm_path(
+                h0_path
+                + self.phi_p(
+                    torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+                )
+            )
             return h_flow, h_path, h_edge
 
         pe_path = graph.pe_path_idx.to(device)
         pe_edge = graph.pe_edge_idx.to(device)
         pe_demand = graph.pe_demand_idx.to(device)
         pe_feat = graph.pe_features.to(device)
-        d_flow = graph.demand_flow_idx.to(device)
-        d_edge = graph.demand_edge_idx.to(device)
         edge_terms = graph.edge_terminal_idx.to(device)
-        num_demands = d_flow.shape[0]
 
-        # 2) 式(30)第 2 行：按 (flow, edge) 去重池化，生成需求向量 z_{g,e}
+        # 2) 式(30)第 2 行：候选沿途贡献 z_cand + 流—边持有/机会成本关系特征 z_rel，生成需求向量 z_{g,e}
         pe_flow = owner_flow[pe_path]
         z_inputs = torch.cat(
             [h0_path[pe_path], h_flow[pe_flow], x_edge[pe_edge], pe_feat],
             dim=-1,
         )
-        z_demand = self.norm_demand(_scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands))
+        z_cand = _scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands)
+        raw_demand_feat = getattr(graph, "demand_features", None)
+        x_demand = (
+            raw_demand_feat.to(device)
+            if raw_demand_feat is not None
+            else x_flow.new_zeros((num_demands, HETERO_DEMAND_DIM))
+        )
+        z_rel = self.phi_d(torch.cat([h_flow[d_flow], x_edge[d_edge], x_demand], dim=-1))
+        z_demand = self.norm_demand(z_cand + z_rel)
 
         # 3a) 式(29)第 1 行：同边共享通路 m^share_{f,e}（排除自身 g != f，并按共享邻居数归一化）
         # graph.py 中 demand 已按 (flow_idx, edge_idx) 去重，故 edge_counts[d_edge] - 1 即独立共享流数 n^share
@@ -359,6 +392,11 @@ class AttentionHeteroEncoder(nn.Module):
             hidden_dim,
             hidden_dim,
         )
+        self.phi_d = _mlp(
+            hidden_dim + HETERO_EDGE_DIM + HETERO_DEMAND_DIM,
+            hidden_dim,
+            hidden_dim,
+        )
         self.q_proj = nn.Linear(hidden_dim + HETERO_EDGE_DIM, hidden_dim)
         self.k_proj = nn.Linear(hidden_dim + HETERO_EDGE_DIM, hidden_dim)
         self.v_proj = _mlp(hidden_dim + HETERO_EDGE_DIM, hidden_dim, hidden_dim)
@@ -400,27 +438,54 @@ class AttentionHeteroEncoder(nn.Module):
             else x_path.new_zeros((0, self.hidden_dim))
         )
         owner_flow = graph.path_owner_flow.to(device)
-        h_flow = self.norm_flow(
-            self.phi_f(torch.cat([x_flow, _scatter_mean(h0_path, owner_flow, num_flows)], dim=-1))
-        )
+        legacy_obs = bool(getattr(graph, "legacy_observability", False))
+        if num_paths > 0 and not legacy_obs and x_path.shape[1] >= HETERO_PATH_DIM:
+            feas_mask = x_path[:, 14] > 0.5
+            if bool(feas_mask.any()):
+                pooled_init = _scatter_mean(
+                    h0_path[feas_mask], owner_flow[feas_mask], num_flows
+                )
+            else:
+                pooled_init = x_flow.new_zeros((num_flows, self.hidden_dim))
+        else:
+            pooled_init = _scatter_mean(h0_path, owner_flow, num_flows)
+        h_flow = self.norm_flow(self.phi_f(torch.cat([x_flow, pooled_init], dim=-1)))
 
-        if num_paths == 0 or graph.pe_path_idx.numel() == 0:
-            return h_flow, x_path.new_zeros((num_paths, self.hidden_dim)), h_edge
+        if num_paths == 0:
+            return h_flow, x_path.new_zeros((0, self.hidden_dim)), h_edge
+
+        d_flow = graph.demand_flow_idx.to(device)
+        d_edge = graph.demand_edge_idx.to(device)
+        num_demands = d_flow.shape[0]
+        if num_demands == 0 or graph.pe_path_idx.numel() == 0:
+            pooled_path_ctx = x_path.new_zeros((num_paths, self.hidden_dim))
+            h_path = self.norm_path(
+                h0_path
+                + self.phi_p(
+                    torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+                )
+            )
+            return h_flow, h_path, h_edge
 
         pe_path = graph.pe_path_idx.to(device)
         pe_edge = graph.pe_edge_idx.to(device)
         pe_demand = graph.pe_demand_idx.to(device)
         pe_feat = graph.pe_features.to(device)
-        d_flow = graph.demand_flow_idx.to(device)
-        d_edge = graph.demand_edge_idx.to(device)
         edge_terms = graph.edge_terminal_idx.to(device)
-        num_demands = d_flow.shape[0]
 
         z_inputs = torch.cat(
             [h0_path[pe_path], h_flow[owner_flow[pe_path]], x_edge[pe_edge], pe_feat],
             dim=-1,
         )
-        z_demand = self.norm_demand(_scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands))
+        z_cand = _scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands)
+        raw_demand_feat = getattr(graph, "demand_features", None)
+        x_demand = (
+            raw_demand_feat.to(device)
+            if raw_demand_feat is not None
+            else x_flow.new_zeros((num_demands, HETERO_DEMAND_DIM))
+        )
+        z_rel = self.phi_d(torch.cat([h_flow[d_flow], x_edge[d_edge], x_demand], dim=-1))
+        z_demand = self.norm_demand(z_cand + z_rel)
 
         # 不区分同边共享或异向争用：同一边或共用任一终端的所有其他流均视为无类型注意力邻居。
         kv_in = torch.cat([z_demand, x_edge[d_edge]], dim=-1)
@@ -627,6 +692,12 @@ def extract_local_actor_subgraph(
             flow_counts=graph.flow_counts,
             has_cancel=(graph.has_cancel[flow_index],),
             is_local_actor_graph=True,
+            demand_features=(
+                graph.demand_features.new_zeros((0, HETERO_DEMAND_DIM))
+                if getattr(graph, "demand_features", None) is not None
+                else None
+            ),
+            legacy_observability=bool(getattr(graph, "legacy_observability", False)),
         )
         return local_graph, 0
 
@@ -683,6 +754,12 @@ def extract_local_actor_subgraph(
         flow_counts=graph.flow_counts,
         has_cancel=tuple(graph.has_cancel[i] for i in kept_f_indices),
         is_local_actor_graph=True,
+        demand_features=(
+            graph.demand_features[keep_d_mask]
+            if getattr(graph, "demand_features", None) is not None
+            else None
+        ),
+        legacy_observability=bool(getattr(graph, "legacy_observability", False)),
     )
     return local_graph, int(f_map[flow_index])
 

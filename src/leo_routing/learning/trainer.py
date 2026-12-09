@@ -24,16 +24,25 @@ from leo_routing.core.candidates import btrdr_candidate_snapshot, path_node_sequ
 from leo_routing.core.models import ActionKind
 from leo_routing.core.progress import make_progress
 from .graph import (
+    HETERO_DEMAND_DIM,
     HETERO_EDGE_DIM,
-    RoundGraphCache,
     HETERO_FLOW_DIM,
+    HETERO_PATH_DIM,
+    HETERO_PATH_EDGE_DIM,
+    HETERO_TERMINAL_DIM,
+    LEGACY_HETERO_EDGE_DIM,
+    LEGACY_HETERO_FLOW_DIM_V1,
+    LEGACY_HETERO_FLOW_DIM_V2,
+    LEGACY_HETERO_PATH_DIM,
+    LEGACY_HETERO_TERMINAL_DIM,
+    RoundGraphCache,
     build_hetero_graph,
     compute_endpoint_avail_ratios,
 )
 from .hetero_model import build_actor_critic
 from .rollout import Rollout, continuous_time_gae
 
-LEGACY_HETERO_FLOW_DIM = 10
+LEGACY_HETERO_FLOW_DIM = LEGACY_HETERO_FLOW_DIM_V1
 
 if TYPE_CHECKING:
     from leo_routing.core.environment import RoutingEnv
@@ -985,6 +994,7 @@ def train(
                 "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
                 # 旧检查点无此字段；严格复现旧特征可使用提交 2714165。
                 "pat_feature_version": 2,
+                "graph_feature_version": 2,
                 "optimizer_state": {
                     "actor": actor_optimizer.state_dict(),
                     "critic": critic_optimizer.state_dict(),
@@ -1094,34 +1104,127 @@ def _migrate_legacy_hetero_state(
 ) -> dict[str, torch.Tensor]:
     """将旧版异构检查点首层权重无损迁移至当前特征维度。
 
-    1. 旧版 10 维流特征检查点（R3/R2）：phi_f 输入拼接为 [x_flow(10), pooled_paths(H)]；
-       新版为 [x_flow(15), pooled_paths(H)]，中间 [10:15] 补零，保持前向数值严格等价。
-    2. 未含对数计数列的 R3 检查点（已具 LayerNorm/残差/均值聚合）：仅在 phi_r 首层末尾
-       补零 2 列（对应 log1p(n_share) 与 log1p(n_port)），保持双通路前向输出与分布完全不变。
+    1. 兼容 10 维与 15 维旧版流特征（phi_f）、14 维旧版路径特征（path_init）、
+       14 维旧版物理边特征（edge_init、phi_z、phi_s、phi_c、phi_r、q/k/v_proj）
+       与 5 维旧版终端特征（phi_c），对新增列严格按拼接位置补零；
+    2. 兼容未含对数计数列的 R3 检查点（phi_r 末尾补零 2 列）；
+    3. 对不含需求关系编码器 phi_d 的旧检查点，将其全部权重与偏置严格置零，
+       保证 z_rel == 0，使迁移前后分布与价值估计保持数值严格等价。
     """
     migrated = dict(state_dict)
-    if HETERO_FLOW_DIM != LEGACY_HETERO_FLOW_DIM:
-        legacy_cols = LEGACY_HETERO_FLOW_DIM + hidden_dim
-        target_cols = HETERO_FLOW_DIM + hidden_dim
-        for key in ("actor_encoder.phi_f.0.weight", "critic_encoder.phi_f.0.weight"):
-            weight = migrated.get(key)
-            if weight is None or weight.shape != (hidden_dim, legacy_cols):
-                continue
-            padded = weight.new_zeros((hidden_dim, target_cols))
-            padded[:, :LEGACY_HETERO_FLOW_DIM] = weight[:, :LEGACY_HETERO_FLOW_DIM]
-            padded[:, HETERO_FLOW_DIM:] = weight[:, LEGACY_HETERO_FLOW_DIM:]
-            migrated[key] = padded
 
-    if arch == "r3_hetero":
-        legacy_phi_r_cols = HETERO_EDGE_DIM + 2 * hidden_dim
-        target_phi_r_cols = legacy_phi_r_cols + 2
-        for key in ("actor_encoder.phi_r.0.weight", "critic_encoder.phi_r.0.weight"):
-            weight = migrated.get(key)
-            if weight is None or weight.shape != (hidden_dim, legacy_phi_r_cols):
-                continue
-            padded_r = weight.new_zeros((hidden_dim, target_phi_r_cols))
-            padded_r[:, :legacy_phi_r_cols] = weight
-            migrated[key] = padded_r
+    for prefix in ("actor_encoder", "critic_encoder"):
+        # 1) path_init.0: 14 -> HETERO_PATH_DIM (18)
+        k_path = f"{prefix}.path_init.0.weight"
+        w_path = migrated.get(k_path)
+        if w_path is not None and w_path.shape == (hidden_dim, LEGACY_HETERO_PATH_DIM):
+            padded = w_path.new_zeros((hidden_dim, HETERO_PATH_DIM))
+            padded[:, :LEGACY_HETERO_PATH_DIM] = w_path
+            migrated[k_path] = padded
+
+        # 2) edge_init.0: 14 -> HETERO_EDGE_DIM (18)
+        k_edge = f"{prefix}.edge_init.0.weight"
+        w_edge = migrated.get(k_edge)
+        if w_edge is not None and w_edge.shape == (hidden_dim, LEGACY_HETERO_EDGE_DIM):
+            padded = w_edge.new_zeros((hidden_dim, HETERO_EDGE_DIM))
+            padded[:, :LEGACY_HETERO_EDGE_DIM] = w_edge
+            migrated[k_edge] = padded
+
+        # 3) phi_f.0: 10+H or 15+H -> 18+H
+        k_flow = f"{prefix}.phi_f.0.weight"
+        w_flow = migrated.get(k_flow)
+        if w_flow is not None:
+            for old_f_dim in (LEGACY_HETERO_FLOW_DIM_V1, LEGACY_HETERO_FLOW_DIM_V2):
+                if old_f_dim != HETERO_FLOW_DIM and w_flow.shape == (hidden_dim, old_f_dim + hidden_dim):
+                    padded = w_flow.new_zeros((hidden_dim, HETERO_FLOW_DIM + hidden_dim))
+                    padded[:, :old_f_dim] = w_flow[:, :old_f_dim]
+                    padded[:, HETERO_FLOW_DIM:] = w_flow[:, old_f_dim:]
+                    migrated[k_flow] = padded
+                    break
+
+        # 4) phi_z.0: [h0_path(H), h_flow(H), x_edge(14->18), pe_feat(4)]
+        k_z = f"{prefix}.phi_z.0.weight"
+        w_z = migrated.get(k_z)
+        old_z_cols = 2 * hidden_dim + LEGACY_HETERO_EDGE_DIM + HETERO_PATH_EDGE_DIM
+        new_z_cols = 2 * hidden_dim + HETERO_EDGE_DIM + HETERO_PATH_EDGE_DIM
+        if w_z is not None and w_z.shape == (hidden_dim, old_z_cols):
+            padded = w_z.new_zeros((hidden_dim, new_z_cols))
+            split_at = 2 * hidden_dim + LEGACY_HETERO_EDGE_DIM
+            padded[:, :split_at] = w_z[:, :split_at]
+            padded[:, 2 * hidden_dim + HETERO_EDGE_DIM :] = w_z[:, split_at:]
+            migrated[k_z] = padded
+
+        # 5) phi_d: 旧检查点缺少需求关系编码器时严格置零，保证 z_rel == 0
+        k_d0_w = f"{prefix}.phi_d.0.weight"
+        if k_d0_w not in migrated:
+            ref_tensor = next(iter(migrated.values()))
+            d_in = hidden_dim + HETERO_EDGE_DIM + HETERO_DEMAND_DIM
+            migrated[f"{prefix}.phi_d.0.weight"] = ref_tensor.new_zeros((hidden_dim, d_in))
+            migrated[f"{prefix}.phi_d.0.bias"] = ref_tensor.new_zeros((hidden_dim,))
+            migrated[f"{prefix}.phi_d.2.weight"] = ref_tensor.new_zeros((hidden_dim, hidden_dim))
+            migrated[f"{prefix}.phi_d.2.bias"] = ref_tensor.new_zeros((hidden_dim,))
+
+        if arch == "r3_hetero":
+            # 6) phi_s.0: [z(H), x_edge(14->18)]
+            k_s = f"{prefix}.phi_s.0.weight"
+            w_s = migrated.get(k_s)
+            if w_s is not None and w_s.shape == (hidden_dim, hidden_dim + LEGACY_HETERO_EDGE_DIM):
+                padded = w_s.new_zeros((hidden_dim, hidden_dim + HETERO_EDGE_DIM))
+                padded[:, : hidden_dim + LEGACY_HETERO_EDGE_DIM] = w_s
+                migrated[k_s] = padded
+
+            # 7) phi_c.0: [z(H), x_edge(14->18), x_term(5->7)]
+            k_c = f"{prefix}.phi_c.0.weight"
+            w_c = migrated.get(k_c)
+            old_c_cols = hidden_dim + LEGACY_HETERO_EDGE_DIM + LEGACY_HETERO_TERMINAL_DIM
+            new_c_cols = hidden_dim + HETERO_EDGE_DIM + HETERO_TERMINAL_DIM
+            if w_c is not None and w_c.shape == (hidden_dim, old_c_cols):
+                padded = w_c.new_zeros((hidden_dim, new_c_cols))
+                e_end = hidden_dim + LEGACY_HETERO_EDGE_DIM
+                padded[:, :e_end] = w_c[:, :e_end]
+                t_start = hidden_dim + HETERO_EDGE_DIM
+                padded[:, t_start : t_start + LEGACY_HETERO_TERMINAL_DIM] = w_c[:, e_end:]
+                migrated[k_c] = padded
+
+            # 8) phi_r.0: [x_edge(14->18), m_share(H), m_port(H), (可选 2 维对数计数)]
+            k_r = f"{prefix}.phi_r.0.weight"
+            w_r = migrated.get(k_r)
+            if w_r is not None:
+                old_r_nocnt = LEGACY_HETERO_EDGE_DIM + 2 * hidden_dim
+                old_r_cnt = old_r_nocnt + 2
+                cur_r_nocnt = HETERO_EDGE_DIM + 2 * hidden_dim
+                target_r_cols = cur_r_nocnt + 2
+                if w_r.shape == (hidden_dim, old_r_nocnt):
+                    padded = w_r.new_zeros((hidden_dim, target_r_cols))
+                    padded[:, :LEGACY_HETERO_EDGE_DIM] = w_r[:, :LEGACY_HETERO_EDGE_DIM]
+                    padded[:, HETERO_EDGE_DIM : HETERO_EDGE_DIM + 2 * hidden_dim] = w_r[
+                        :, LEGACY_HETERO_EDGE_DIM:
+                    ]
+                    migrated[k_r] = padded
+                elif w_r.shape == (hidden_dim, old_r_cnt):
+                    padded = w_r.new_zeros((hidden_dim, target_r_cols))
+                    padded[:, :LEGACY_HETERO_EDGE_DIM] = w_r[:, :LEGACY_HETERO_EDGE_DIM]
+                    padded[:, HETERO_EDGE_DIM:] = w_r[:, LEGACY_HETERO_EDGE_DIM:]
+                    migrated[k_r] = padded
+                elif w_r.shape == (hidden_dim, cur_r_nocnt):
+                    padded = w_r.new_zeros((hidden_dim, target_r_cols))
+                    padded[:, :cur_r_nocnt] = w_r
+                    migrated[k_r] = padded
+        else:
+            # R2 注意力对照：q_proj, k_proj, v_proj.0 (H+14 -> H+18), phi_r.0 (14+H -> 18+H)
+            for proj_key in (f"{prefix}.q_proj.weight", f"{prefix}.k_proj.weight", f"{prefix}.v_proj.0.weight"):
+                w_p = migrated.get(proj_key)
+                if w_p is not None and w_p.shape == (hidden_dim, hidden_dim + LEGACY_HETERO_EDGE_DIM):
+                    padded = w_p.new_zeros((hidden_dim, hidden_dim + HETERO_EDGE_DIM))
+                    padded[:, : hidden_dim + LEGACY_HETERO_EDGE_DIM] = w_p
+                    migrated[proj_key] = padded
+            k_r = f"{prefix}.phi_r.0.weight"
+            w_r = migrated.get(k_r)
+            if w_r is not None and w_r.shape == (hidden_dim, LEGACY_HETERO_EDGE_DIM + hidden_dim):
+                padded = w_r.new_zeros((hidden_dim, HETERO_EDGE_DIM + hidden_dim))
+                padded[:, :LEGACY_HETERO_EDGE_DIM] = w_r[:, :LEGACY_HETERO_EDGE_DIM]
+                padded[:, HETERO_EDGE_DIM:] = w_r[:, LEGACY_HETERO_EDGE_DIM:]
+                migrated[k_r] = padded
     return migrated
 
 
