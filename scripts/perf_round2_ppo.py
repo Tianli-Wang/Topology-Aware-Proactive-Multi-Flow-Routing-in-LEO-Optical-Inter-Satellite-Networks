@@ -142,7 +142,7 @@ def ab(args, output):
     event_groups = [[(paths[w].stem, i) for w in group for i in range(32)] for group in members]
     membership_hash = hashlib.sha256(json.dumps(event_groups).encode()).hexdigest()
     write_json(output / "minibatches.json", dict(event_groups=event_groups, sha256=membership_hash))
-    versions = {factor: [] for factor in (1, 2, 4, 8)}
+    versions = {factor: [] for factor in (1, 2, 4, 8, 16, 32)}
     audits = defaultdict(list)
     for path in make_progress(paths, total=len(paths), desc="固定成员再打包", unit="worker"):
         rollout = torch.load(path, weights_only=False)
@@ -167,7 +167,13 @@ def ab(args, output):
     model = model.cuda()
     rows = []
     # 先交错预热两轮，再交错测三轮；每次都恢复相同模型、Adam 状态和随机种子。
-    orders = ((1, 2, 4, 8), (2, 4, 8, 1), (4, 8, 1, 2), (8, 1, 2, 4), (1, 2, 4, 8))
+    orders = (
+        (1, 2, 4, 8, 16, 32),
+        (2, 4, 8, 16, 32, 1),
+        (4, 8, 16, 32, 1, 2),
+        (8, 16, 32, 1, 2, 4),
+        (16, 32, 1, 2, 4, 8),
+    )
     total_trials = sum(len(o) for o in orders)
     trial_idx = 0
     with (
@@ -285,7 +291,7 @@ def verify_one_minibatch(args, output):
     raw = [torch.load(paths[i], weights_only=False) for i in first_group]
     rows = []
     versions = {}
-    for factor in (1, 2, 4, 8):
+    for factor in (1, 2, 4, 8, 16, 32):
         versions[factor] = [batching.pack_rollout_for_ipc(
             rollout, arch=cfg.arch, clip_mode=cfg.clip_mode,
             chunk_size=256*factor, max_demands_per_chunk=32768*factor,
@@ -321,7 +327,7 @@ def verify_one_minibatch(args, output):
 
 
 def ppo_suite(args, output):
-    """串联执行 1x–8x GPU PPO 分块耗时拆解与单 minibatch 梯度核对，并输出 WebUI 摘要。"""
+    """串联执行 1x–32x GPU PPO 分块耗时拆解与单 minibatch 梯度核对，并输出 WebUI 摘要。"""
     d_ab = output / "ab"
     d_verify = output / "verify"
     for folder in (d_ab, d_verify):
@@ -334,7 +340,7 @@ def ppo_suite(args, output):
         comp = json.loads((d_ab / "summary.json").read_text(encoding="utf-8"))
         grad = json.loads((d_verify / "summary.json").read_text(encoding="utf-8"))
         lines = [
-            "### Heavy GPU PPO 分块 (1x–8x) 耗时拆解与梯度一致性",
+            "### Heavy GPU PPO 分块 (1x–32x) 耗时拆解与梯度一致性",
             "",
             "| Factor | Graphs | PPO (s) | Critic (s) | Actor (s) | H2D (s) | PortCache (s) | GAE (s) | Peak VRAM (MiB) | SM Util (%) | Max Grad Delta |",
             "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",

@@ -129,32 +129,33 @@ def _to_device_graph(graph: HeteroGraphInput, device: torch.device) -> HeteroGra
     """将合并后的异构图全部张量一次性迁移到目标计算设备，避免每个 PPO epoch 重复跨 PCIe 拷贝。"""
     if graph.flow_features.device == device:
         return graph
+    nb = device.type == "cuda"
     port_counts = getattr(graph, "port_competitor_counts", None)
     ft_inv_idx = getattr(graph, "ft_inv_idx", None)
     num_ft_groups = getattr(graph, "num_ft_groups", None)
     return HeteroGraphInput(
-        flow_features=graph.flow_features.to(device),
-        path_features=graph.path_features.to(device),
-        edge_features=graph.edge_features.to(device),
-        terminal_features=graph.terminal_features.to(device),
-        global_features=graph.global_features.to(device),
+        flow_features=graph.flow_features.to(device, non_blocking=nb),
+        path_features=graph.path_features.to(device, non_blocking=nb),
+        edge_features=graph.edge_features.to(device, non_blocking=nb),
+        terminal_features=graph.terminal_features.to(device, non_blocking=nb),
+        global_features=graph.global_features.to(device, non_blocking=nb),
         flow_ids=graph.flow_ids,
         actions=graph.actions,
-        path_owner_flow=graph.path_owner_flow.to(device),
-        path_action_slot=graph.path_action_slot.to(device),
-        pe_path_idx=graph.pe_path_idx.to(device),
-        pe_edge_idx=graph.pe_edge_idx.to(device),
-        pe_demand_idx=graph.pe_demand_idx.to(device),
-        pe_features=graph.pe_features.to(device),
-        demand_flow_idx=graph.demand_flow_idx.to(device),
-        demand_edge_idx=graph.demand_edge_idx.to(device),
-        edge_terminal_idx=graph.edge_terminal_idx.to(device),
+        path_owner_flow=graph.path_owner_flow.to(device, non_blocking=nb),
+        path_action_slot=graph.path_action_slot.to(device, non_blocking=nb),
+        pe_path_idx=graph.pe_path_idx.to(device, non_blocking=nb),
+        pe_edge_idx=graph.pe_edge_idx.to(device, non_blocking=nb),
+        pe_demand_idx=graph.pe_demand_idx.to(device, non_blocking=nb),
+        pe_features=graph.pe_features.to(device, non_blocking=nb),
+        demand_flow_idx=graph.demand_flow_idx.to(device, non_blocking=nb),
+        demand_edge_idx=graph.demand_edge_idx.to(device, non_blocking=nb),
+        edge_terminal_idx=graph.edge_terminal_idx.to(device, non_blocking=nb),
         flow_counts=graph.flow_counts,
         has_cancel=graph.has_cancel,
         port_competitor_counts=(
-            port_counts.to(device) if port_counts is not None else None
+            port_counts.to(device, non_blocking=nb) if port_counts is not None else None
         ),
-        ft_inv_idx=ft_inv_idx.to(device) if ft_inv_idx is not None else None,
+        ft_inv_idx=ft_inv_idx.to(device, non_blocking=nb) if ft_inv_idx is not None else None,
         num_ft_groups=num_ft_groups,
         is_local_actor_graph=bool(getattr(graph, "is_local_actor_graph", False)),
     )
@@ -528,8 +529,9 @@ def _move_critic_chunks(
     """将 CPU 预合并 Critic 分块迁移至目标计算设备（CPU 设备零拷贝直通）。"""
     if device.type == "cpu":
         return chunks_cpu
+    nb = device.type == "cuda"
     return [
-        (_to_device_graph(bg, device), fgid.to(device), egid.to(device), n_sub)
+        (_to_device_graph(bg, device), fgid.to(device, non_blocking=nb), egid.to(device, non_blocking=nb), n_sub)
         for bg, fgid, egid, n_sub in chunks_cpu
     ]
 
@@ -653,6 +655,7 @@ def _move_actor_chunks(chunks_cpu: list[tuple], device: torch.device) -> list[tu
     """将 CPU 预合并 Actor 分块迁移至目标计算设备（CPU 设备零拷贝直通）。"""
     if device.type == "cpu":
         return chunks_cpu
+    nb = device.type == "cuda"
     moved = []
     for c in chunks_cpu:
         if len(c) == 11:
@@ -661,14 +664,14 @@ def _move_actor_chunks(chunks_cpu: list[tuple], device: torch.device) -> list[tu
                 _to_device_graph(bg, device),
                 n_sub,
                 max_actions,
-                gf_indices.to(device),
-                has_cancel_t.to(device),
-                masks_pad.to(device),
-                acts_t.to(device),
-                dst_s.to(device),
-                dst_slot.to(device),
-                src_idx.to(device),
-                ref_slots_t.to(device),
+                gf_indices.to(device, non_blocking=nb),
+                has_cancel_t.to(device, non_blocking=nb),
+                masks_pad.to(device, non_blocking=nb),
+                acts_t.to(device, non_blocking=nb),
+                dst_s.to(device, non_blocking=nb),
+                dst_slot.to(device, non_blocking=nb),
+                src_idx.to(device, non_blocking=nb),
+                ref_slots_t.to(device, non_blocking=nb),
             ))
         else:
             bg, n_sub, max_actions, gf_indices, has_cancel_t, masks_pad, acts_t, dst_s, dst_slot, src_idx = c
@@ -676,13 +679,13 @@ def _move_actor_chunks(chunks_cpu: list[tuple], device: torch.device) -> list[tu
                 _to_device_graph(bg, device),
                 n_sub,
                 max_actions,
-                gf_indices.to(device),
-                has_cancel_t.to(device),
-                masks_pad.to(device),
-                acts_t.to(device),
-                dst_s.to(device),
-                dst_slot.to(device),
-                src_idx.to(device),
+                gf_indices.to(device, non_blocking=nb),
+                has_cancel_t.to(device, non_blocking=nb),
+                masks_pad.to(device, non_blocking=nb),
+                acts_t.to(device, non_blocking=nb),
+                dst_s.to(device, non_blocking=nb),
+                dst_slot.to(device, non_blocking=nb),
+                src_idx.to(device, non_blocking=nb),
             ))
     return moved
 
@@ -740,8 +743,13 @@ class PackedRollout:
     event_total_k: list[int] = field(default_factory=list)
 
 
-def resolve_chunk_limits(arch: str, device: torch.device) -> tuple[int, int]:
-    """按模型架构与目标设备显存自适应选择 (chunk_size, max_demands_per_chunk)。"""
+def resolve_chunk_limits(
+    arch: str,
+    device: torch.device,
+    *,
+    local_actor_graph: bool = False,
+) -> tuple[int, int]:
+    """按模型架构、是否启用局部子图与目标设备显存自适应选择 (chunk_size, max_demands_per_chunk)。"""
     total_gib = 0.0
     if device.type == "cuda" and torch.cuda.is_available():
         idx = device.index if device.index is not None else torch.cuda.current_device()
@@ -756,7 +764,16 @@ def resolve_chunk_limits(arch: str, device: torch.device) -> tuple[int, int]:
         return 32, 1536
 
     if total_gib > 0.0:
-        # 按显存容量分级放大分块上限，80 GB A100 等大卡显著降低 kernel 调度与尾块碎片开销
+        # 局部子图体积仅全图约 10%，大显存下将分块进一步合并为超大分块（每 minibatch 约 1 块）以压低 kernel 调度耗时
+        if local_actor_graph:
+            if total_gib >= 64.0:
+                return 8192, 1048576
+            if total_gib >= 38.0:
+                return 4096, 524288
+            if total_gib >= 24.0:
+                return 2048, 262144
+            return 512, 65536
+        # 全图模式保持保守分块上限防大显存抖动
         if total_gib >= 64.0:
             return 2048, 262144
         if total_gib >= 38.0:
@@ -775,6 +792,7 @@ def pack_rollout_for_ipc(
     chunk_size: int = 32,
     max_demands_per_chunk: int | None = None,
     skip_forced: bool = True,
+    include_actor_chunks: bool = True,
 ) -> PackedRollout:
     """在采样进程内完成 Critic/Actor 分块超图合并并剥离无用/零梯度样本，大幅降低 Pipe 反序列化与 GPU 算力开销。"""
     max_demands = (
@@ -812,7 +830,7 @@ def pack_rollout_for_ipc(
                 active_samples.append(s)
         event_sample_ranges.append((s_start, len(active_samples)))
 
-    if active_samples:
+    if active_samples and include_actor_chunks:
         sample_graphs = [s.graph for s in active_samples]
         actor_spans = (
             _split_event_sample_spans(
@@ -835,6 +853,7 @@ def pack_rollout_for_ipc(
             spans=actor_spans,
         )
     else:
+        # Critic 独立预热期或无有效样本时跳过 Actor 分块打包，诊断字段与 old_lp 仍完整保留
         actor_spans = []
         actor_chunks_cpu = []
 

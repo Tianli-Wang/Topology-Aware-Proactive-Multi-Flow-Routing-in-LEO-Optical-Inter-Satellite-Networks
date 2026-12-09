@@ -1884,3 +1884,161 @@ def test_stage1_local_graph_rollout_equivalence_across_ppo_bc_and_cf(clip_mode):
         assert st_cf_l[k] == pytest.approx(st_cf_f[k], abs=1e-5, rel=1e-5)
     for (_, pf), (_, pl) in zip(m_cf_f.named_parameters(), m_cf_l.named_parameters()):
         torch.testing.assert_close(pl, pf, atol=1e-5, rtol=1e-5)
+
+
+def test_stage3_critic_warmup_pruning_and_pretrain_checkpoint_reuse(tmp_path, monkeypatch):
+    """阶段3核验：局部子图分块阈值、Critic 预热裁剪 Actor IPC/H2D 位等价性、以及 BC/CF 检查点复用。"""
+    from copy import deepcopy
+    import math
+    from types import SimpleNamespace
+    import random
+    import torch
+    from leo_routing.learning.batching import pack_rollout_for_ipc, resolve_chunk_limits
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import train_parallel_mappo, update_mappo_from_rollouts
+    from leo_routing.learning.trainer import TrainConfig, collect_rollout, split_actor_critic_params
+
+    # 1) 验证 local_actor_graph=True 下大显存分块上限放大且全图路径不受影响
+    with monkeypatch.context() as mp:
+        fake_gib = 80.0
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "current_device", lambda: 0)
+        mp.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda idx: SimpleNamespace(total_memory=int(fake_gib * (1024**3)), major=8, minor=0),
+        )
+        cuda_dev = torch.device("cuda", 0)
+        assert resolve_chunk_limits("r3_hetero", cuda_dev, local_actor_graph=False) == (2048, 262144)
+        assert resolve_chunk_limits("r3_hetero", cuda_dev, local_actor_graph=True) == (8192, 1048576)
+        fake_gib = 40.0
+        assert resolve_chunk_limits("r3_hetero", cuda_dev, local_actor_graph=True) == (4096, 524288)
+        fake_gib = 24.0
+        assert resolve_chunk_limits("r3_hetero", cuda_dev, local_actor_graph=True) == (2048, 262144)
+        fake_gib = 12.0
+        assert resolve_chunk_limits("r3_hetero", cuda_dev, local_actor_graph=True) == (512, 65536)
+
+    # 2) Critic 预热期裁剪 Actor 分块：Critic 损失、梯度与参数更新须与保留 Actor 分块位等价
+    e0, e1 = Edge(0, 0, 1, 0), Edge(0, 1, 1, 1)
+    env = make_round_env(
+        {e0: 3.0, e1: 3.0},
+        flows=[task(0, data=20.0), task(1, data=20.0)],
+        heartbeat=1.0,
+        slots=2,
+    )
+    raw_obs = env.observe
+    raw_step = env.step
+    env.observe = lambda: (lambda s: setattr(s, "candidates", {fid: [(e0,), (e1,)] for fid in s.flows}) or s)(raw_obs())
+    def _step(actions, **kw):
+        res = raw_step(actions, **kw)
+        res.snapshot.candidates = {fid: [(e0,), (e1,)] for fid in res.snapshot.flows}
+        return res
+    env.step = _step
+
+    cfg_collect = TrainConfig(
+        rollout_steps=3, updates=1, epochs=2, num_minibatches=2,
+        arch="r3_hetero", hidden_dim=16, use_amp_bf16=False, use_local_actor_graph=True,
+    )
+    torch.manual_seed(11)
+    base_model = build_actor_critic(arch="r3_hetero", hidden_dim=16)
+    rollout = collect_rollout(env, base_model, 3, cfg_collect, random.Random(5))
+
+    packed_keep = pack_rollout_for_ipc(
+        rollout, arch="r3_hetero", clip_mode="per_flow", chunk_size=2, include_actor_chunks=True
+    )
+    packed_prune = pack_rollout_for_ipc(
+        rollout, arch="r3_hetero", clip_mode="per_flow", chunk_size=2, include_actor_chunks=False
+    )
+    assert len(packed_keep.actor_chunks_cpu) > 0
+    assert packed_prune.actor_chunks_cpu == []
+    assert packed_prune.actor_spans == []
+    assert packed_prune.total_flows == packed_keep.total_flows
+    assert packed_prune.active_flows == packed_keep.active_flows
+    assert packed_prune.sample_old_lps == packed_keep.sample_old_lps
+    assert packed_prune.event_sample_ranges == packed_keep.event_sample_ranges
+
+    m_keep = deepcopy(base_model)
+    m_prune = deepcopy(base_model)
+    ap_k, cp_k = split_actor_critic_params(m_keep)
+    ap_p, cp_p = split_actor_critic_params(m_prune)
+    torch.manual_seed(21)
+    met_k = update_mappo_from_rollouts(
+        m_keep,
+        torch.optim.Adam(ap_k, lr=1e-3),
+        torch.optim.Adam(cp_k, lr=1e-3),
+        ap_k, cp_k, [packed_keep], cfg_collect, update_actor=False,
+    )
+    torch.manual_seed(21)
+    met_p = update_mappo_from_rollouts(
+        m_prune,
+        torch.optim.Adam(ap_p, lr=1e-3),
+        torch.optim.Adam(cp_p, lr=1e-3),
+        ap_p, cp_p, [packed_prune], cfg_collect, update_actor=False,
+    )
+    assert met_p["value_loss"] == met_k["value_loss"]
+    assert met_p["critic_gradient_norm"] == met_k["critic_gradient_norm"]
+    assert met_p["actor_loss"] == 0.0 and met_p["actor_gradient_norm"] == 0.0
+    for (_, pk), (_, pp) in zip(m_keep.named_parameters(), m_prune.named_parameters()):
+        torch.testing.assert_close(pp, pk, atol=0.0, rtol=0.0)
+
+    # 3) 验证 after_bc.pt / after_cf.pt 检查点复用及架构不匹配校验
+    raw_cfg = {
+        "scenario": {"kind": "small_constellation"},
+        "environment": {
+            "delta_t": 1.0, "pat_duration": 2.0, "lookahead": 20.0,
+            "max_paths": 3, "max_hops": 6, "allow_rejection": False,
+            "event_driven": True, "channel_slots": 4, "switch_protocol": "make_before_break",
+            "weights": {"waiting": 1.0, "interruption": 2.0, "latency": 0.1},
+        },
+    }
+    base_dir = tmp_path / "run_base"
+    cfg_base = TrainConfig(
+        rollout_steps=2, updates=2, epochs=1, num_minibatches=1, hidden_dim=16,
+        bc_warmup_steps=2, bc_epochs=2, critic_warmup_updates=1, device="cpu", use_amp_bf16=False,
+    )
+    train_parallel_mappo(
+        raw_cfg, cfg_base, num_workers=1, output_dir=base_dir,
+        checkpoint_updates=(0,), show_progress=False,
+    )
+    after_bc = base_dir / "after_bc.pt"
+    assert after_bc.exists()
+
+    # 3a) init_bc_checkpoint 跳过 BC 并完成 Critic 预热期训练
+    reuse_bc_dir = tmp_path / "run_reuse_bc"
+    cfg_reuse_bc = TrainConfig(
+        rollout_steps=2, updates=1, epochs=1, num_minibatches=1, hidden_dim=16,
+        bc_warmup_steps=2, bc_epochs=2, bc_kl_coef=0.05, critic_warmup_updates=1,
+        init_bc_checkpoint=str(after_bc), device="cpu", use_amp_bf16=False,
+    )
+    res_bc = train_parallel_mappo(
+        raw_cfg, cfg_reuse_bc, num_workers=1, output_dir=reuse_bc_dir, show_progress=False,
+    )
+    assert "bc_warmup" not in res_bc
+    assert res_bc["last_update"]["update"] == 1
+    assert res_bc["last_update"]["actor_loss"] == 0.0
+
+    # 3b) init_cf_checkpoint 同时跳过 BC 和 CF，即使 cf_dataset_path 指向占位路径也不触发 CF 预训练，并建立 KL 参考
+    reuse_cf_dir = tmp_path / "run_reuse_cf"
+    cfg_reuse_cf = TrainConfig(
+        rollout_steps=2, updates=1, epochs=1, num_minibatches=1, hidden_dim=16,
+        bc_warmup_steps=2, cf_dataset_path=str(tmp_path / "nonexistent_cf.pt"),
+        cf_kl_coef=0.05, critic_warmup_updates=0, init_cf_checkpoint=str(after_bc),
+        device="cpu", use_amp_bf16=False,
+    )
+    res_cf = train_parallel_mappo(
+        raw_cfg, cfg_reuse_cf, num_workers=1, output_dir=reuse_cf_dir, show_progress=False,
+    )
+    assert "bc_warmup" not in res_cf and "cf_pretrain" not in res_cf
+    assert res_cf["last_update"]["update"] == 1
+    assert math.isfinite(res_cf["last_update"]["bc_kl"])
+
+    # 3c) 架构/隐藏维度不匹配必须显式报错拒绝复用
+    cfg_bad = TrainConfig(
+        rollout_steps=2, updates=1, epochs=1, num_minibatches=1, hidden_dim=32,
+        init_bc_checkpoint=str(after_bc), device="cpu", use_amp_bf16=False,
+    )
+    with pytest.raises(ValueError, match="不匹配"):
+        train_parallel_mappo(
+            raw_cfg, cfg_bad, num_workers=1, output_dir=tmp_path / "run_bad", show_progress=False,
+        )
+

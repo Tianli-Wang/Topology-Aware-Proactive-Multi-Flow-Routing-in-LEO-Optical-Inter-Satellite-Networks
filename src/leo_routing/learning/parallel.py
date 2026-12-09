@@ -78,7 +78,11 @@ def _configured_chunk_limits(
 ) -> tuple[int, int]:
     """统一解析 learner 和 worker 预合批上限，显式配置优先于设备默认值。"""
     actual_arch = config.arch if arch is None else arch
-    graph_limit, demand_limit = resolve_chunk_limits(actual_arch, device)
+    graph_limit, demand_limit = resolve_chunk_limits(
+        actual_arch,
+        device,
+        local_actor_graph=bool(config.use_local_actor_graph),
+    )
     if actual_arch == "r3_hetero":
         return config.r3_chunk_size or graph_limit, config.r3_max_demands_per_chunk or demand_limit
     return graph_limit, demand_limit
@@ -1230,7 +1234,11 @@ def _rollout_worker_loop(
             msg = conn.recv()
             if msg is None:
                 break
-            state_dict_cpu, rollout_steps = msg
+            if len(msg) == 3:
+                state_dict_cpu, rollout_steps, include_actor_chunks = msg
+            else:
+                state_dict_cpu, rollout_steps = msg
+                include_actor_chunks = True
             # perf_counter 跨同一台主机的进程共享时钟，可对齐派发、发送和收齐时间。
             timing = {} if cfg.profile_collect else None
             received = perf_counter() if timing is not None else 0.0
@@ -1241,7 +1249,7 @@ def _rollout_worker_loop(
             )
             pack_start = perf_counter()
             collect_seconds = pack_start - collect_start
-            # 合批架构在 worker 侧预合并分块并剥离无用字段，避免主进程 Pipe 单线程反序列化数十万零散对象
+            # 合批架构在 worker 侧预合并分块并剥离无用字段；Critic 独立预热期不打包 Actor 分块以省 CPU 与 Pipe 传输
             payload = (
                 pack_rollout_for_ipc(
                     rollout,
@@ -1250,6 +1258,7 @@ def _rollout_worker_loop(
                     chunk_size=pack_chunk_size,
                     max_demands_per_chunk=pack_max_demands,
                     skip_forced=cfg.skip_forced_actor_samples,
+                    include_actor_chunks=bool(include_actor_chunks),
                 )
                 if cfg.arch in _BATCHED_ARCHES
                 else rollout
@@ -1379,7 +1388,11 @@ class ParallelRolloutPool:
                 raise
 
     def collect(
-        self, model: torch.nn.Module, rollout_steps: int | list[int]
+        self,
+        model: torch.nn.Module,
+        rollout_steps: int | list[int],
+        *,
+        include_actor_chunks: bool = True,
     ) -> tuple[list[Rollout | PackedRollout], list[dict]]:
         """同步权重并采集独立轨迹；传列表时可为每条轨迹指定不同事件数。"""
         steps = ([rollout_steps] * self.num_workers if isinstance(rollout_steps, int)
@@ -1439,7 +1452,7 @@ class ParallelRolloutPool:
         for conn, length in zip(self._conns, steps):
             if profiling:
                 dispatch_starts.append(perf_counter())
-            conn.send((state_cpu, length))
+            conn.send((state_cpu, length, bool(include_actor_chunks)))
         dispatched = perf_counter() if profiling else 0.0
         # 按先到先收顺序读取 Pipe，收齐后按 wid 还原确定性顺序
         pending = {conn: wid for wid, conn in enumerate(self._conns)}
@@ -1742,13 +1755,15 @@ def update_mappo_from_rollouts(
                         torch.cuda.synchronize(device)
                     h2d_critic_s += perf_counter() - t_hc
                     t_ha = perf_counter()
-                actor_chunks.extend(_move_actor_chunks(r.actor_chunks_cpu, device))
+                # Critic 独立预热阶段完全跳过 Actor H2D 传输、张量封装与端口缓存构造
+                if update_actor and r.actor_chunks_cpu:
+                    actor_chunks.extend(_move_actor_chunks(r.actor_chunks_cpu, device))
+                    for a_s, a_e in r.actor_spans:
+                        actor_spans.append((active_offset + a_s, active_offset + a_e))
                 if ppo_profile is not None:
                     if device.type == "cuda":
                         torch.cuda.synchronize(device)
                     h2d_actor_s += perf_counter() - t_ha
-                for a_s, a_e in r.actor_spans:
-                    actor_spans.append((active_offset + a_s, active_offset + a_e))
                 sample_old_lps.extend(r.sample_old_lps)
                 active_offset += r.active_flows if r.event_total_k else r.total_flows
         else:
@@ -1774,7 +1789,7 @@ def update_mappo_from_rollouts(
                 h2d_critic_s = perf_counter() - t_hc
                 t_ha = perf_counter()
             sample_graphs = [s.graph for s in flat_samples]
-            if flat_samples:
+            if update_actor and flat_samples:
                 actor_chunk_size = (
                     min(eff_chunk_size, max(1, len(flat_samples) // config.num_minibatches))
                     if config.num_minibatches > 1
@@ -1828,31 +1843,32 @@ def update_mappo_from_rollouts(
                 sample_k_flows[idx] = k_f
 
         actor_chunk_meta: list[dict] = []
-        for start, end in actor_spans:
-            ev_idx_t = torch.tensor(sample_event_idx[start:end], dtype=torch.long, device=device)
-            old_lp_t = torch.tensor(sample_old_lps[start:end], dtype=torch.float32, device=device)
-            n_flows_chunk = end - start
-            if config.clip_mode == "joint":
-                unique_ev, local_ev_idx = torch.unique(ev_idx_t, sorted=True, return_inverse=True)
-                ev_adv_t = actor_advantages[unique_ev]
-                ev_k_cpu = [event_total_k[e_id] for e_id in unique_ev.tolist()]
-                actor_chunk_meta.append({
-                    "ev_idx": ev_idx_t,
-                    "old_lp": old_lp_t,
-                    "local_ev_idx": local_ev_idx,
-                    "n_ev": len(ev_k_cpu),
-                    "ev_adv": ev_adv_t,
-                    "n_flows": n_flows_chunk,
-                    "clip_k_labels": ev_k_cpu,
-                })
-            else:
-                actor_chunk_meta.append({
-                    "ev_idx": ev_idx_t,
-                    "old_lp": old_lp_t,
-                    "adv": actor_advantages[ev_idx_t],
-                    "n_flows": n_flows_chunk,
-                    "clip_k_labels": sample_k_flows[start:end],
-                })
+        if update_actor and actor_chunks:
+            for start, end in actor_spans:
+                ev_idx_t = torch.tensor(sample_event_idx[start:end], dtype=torch.long, device=device)
+                old_lp_t = torch.tensor(sample_old_lps[start:end], dtype=torch.float32, device=device)
+                n_flows_chunk = end - start
+                if config.clip_mode == "joint":
+                    unique_ev, local_ev_idx = torch.unique(ev_idx_t, sorted=True, return_inverse=True)
+                    ev_adv_t = actor_advantages[unique_ev]
+                    ev_k_cpu = [event_total_k[e_id] for e_id in unique_ev.tolist()]
+                    actor_chunk_meta.append({
+                        "ev_idx": ev_idx_t,
+                        "old_lp": old_lp_t,
+                        "local_ev_idx": local_ev_idx,
+                        "n_ev": len(ev_k_cpu),
+                        "ev_adv": ev_adv_t,
+                        "n_flows": n_flows_chunk,
+                        "clip_k_labels": ev_k_cpu,
+                    })
+                else:
+                    actor_chunk_meta.append({
+                        "ev_idx": ev_idx_t,
+                        "old_lp": old_lp_t,
+                        "adv": actor_advantages[ev_idx_t],
+                        "n_flows": n_flows_chunk,
+                        "clip_k_labels": sample_k_flows[start:end],
+                    })
         non_empty_ev_t = torch.tensor(non_empty_ev_ids, dtype=torch.long, device=device)
 
         port_cache_s = 0.0
@@ -1897,7 +1913,7 @@ def update_mappo_from_rollouts(
                 else:
                     t_c_epoch = perf_counter()
             for mb_indices in critic_mb_groups:
-                critic_optimizer.zero_grad()
+                critic_optimizer.zero_grad(set_to_none=True)
                 mb_events = sum(
                     critic_chunk_slices[idx][1] - critic_chunk_slices[idx][0]
                     for idx in mb_indices
@@ -1974,7 +1990,7 @@ def update_mappo_from_rollouts(
                     t_a_epoch = perf_counter()
                 actor_mb_groups = _partition_chunk_indices(len(actor_chunks), config.num_minibatches)
                 for mb_indices in actor_mb_groups:
-                    actor_optimizer.zero_grad()
+                    actor_optimizer.zero_grad(set_to_none=True)
                     # 按 minibatch 所含可训练流数/非空可训练事件占比缩放全局事件分母，使梯度期望与全批完全同尺度
                     if config.clip_mode == "per_flow":
                         mb_flows = sum(actor_chunk_meta[idx]["n_flows"] for idx in mb_indices)
@@ -2273,8 +2289,8 @@ def update_mappo_from_rollouts(
                 )
                 if not torch.isfinite(loss):
                     raise FloatingPointError("并行 MAPPO 损失出现非有限值")
-                actor_optimizer.zero_grad()
-                critic_optimizer.zero_grad()
+                actor_optimizer.zero_grad(set_to_none=True)
+                critic_optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 actor_norm = (
                     torch.nn.utils.clip_grad_norm_(
@@ -2295,7 +2311,7 @@ def update_mappo_from_rollouts(
                 loss = config.value_coefficient * value_loss
                 if not torch.isfinite(loss):
                     raise FloatingPointError("并行 MAPPO Critic 损失出现非有限值")
-                critic_optimizer.zero_grad()
+                critic_optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 actor_norm = 0.0
                 critic_norm = torch.nn.utils.clip_grad_norm_(
@@ -2429,8 +2445,17 @@ def train_parallel_mappo(
             if config.critic_learning_rate is not None
             else config.learning_rate
         )
-        actor_optimizer = torch.optim.Adam(actor_params, lr=config.learning_rate)
-        critic_optimizer = torch.optim.Adam(critic_params, lr=critic_lr)
+        def _make_adam(params: list[torch.nn.Parameter], lr: float) -> torch.optim.Optimizer:
+            """CUDA 设备优先启用单步融合内核 fused=True，降低 Adam 小张量循环发射开销。"""
+            if device.type == "cuda":
+                try:
+                    return torch.optim.Adam(params, lr=lr, fused=True)
+                except (RuntimeError, TypeError):
+                    pass
+            return torch.optim.Adam(params, lr=lr)
+
+        actor_optimizer = _make_adam(actor_params, config.learning_rate)
+        critic_optimizer = _make_adam(critic_params, critic_lr)
         algo_name = f"continuous_time_sequential_{config.arch}_mappo"
 
         def save_checkpoint(path, summary):
@@ -2451,10 +2476,14 @@ def train_parallel_mappo(
             temporary.replace(path)
 
         is_resumed = bool(observer and getattr(observer, "spec", {}).get("parent_run"))
+        has_pretrain_reuse = bool(
+            (config.init_bc_checkpoint is not None or config.init_cf_checkpoint is not None)
+            and not is_resumed
+        )
         if observer:
             # 可选续训只载入模型和优化器；新任务仍按原有方式初始化各条环境轨迹。
             observer.initialize(model, actor_optimizer, critic_optimizer)
-        if config.btrdr_residual_prior > 0.0 and not is_resumed:
+        if config.btrdr_residual_prior > 0.0 and not is_resumed and not has_pretrain_reuse:
             # 启用基线引导残差先验时缩小 Actor 末层输出权重，使初始策略平稳等价于 BTRDR-Rand
             with torch.no_grad():
                 for layer in (model.actor_score, model.actor_keep_head[-1], model.actor_cancel_head[-1]):
@@ -2493,46 +2522,75 @@ def train_parallel_mappo(
             ):
                 _restore_unshaped_weights(raw_config, env_config_dict)
             allow_rej = bool(env_config_dict.get("allow_rejection", False))
+            def _load_reused_pretrain_ckpt(ckpt_path_str: str, stage_label: str) -> None:
+                """校验并复用已有 BC/CF 阶段检查点，避免同架构超参扫描重复付出预训练开销。"""
+                ckpt_file = Path(ckpt_path_str)
+                if not ckpt_file.exists():
+                    raise FileNotFoundError(f"预训练复用检查点不存在（{stage_label}）：{ckpt_file}")
+                loaded = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+                loaded_cfg = loaded.get("config") or {}
+                for field_name in ("arch", "hidden_dim", "ablate_share", "ablate_port"):
+                    if field_name in loaded_cfg and loaded_cfg[field_name] != getattr(config, field_name):
+                        raise ValueError(
+                            f"复用 {stage_label} 检查点 {ckpt_file} 与当前配置不匹配："
+                            f"{field_name} 期望 {getattr(config, field_name)}，实际为 {loaded_cfg[field_name]}"
+                        )
+                model.load_state_dict(loaded["model_state"])
+                print(f"[{stage_label}_reuse] loaded checkpoint={ckpt_file}", flush=True)
+
             bc_warmup_stats: dict | None = None
             bc_ref_model = None
-            if config.bc_warmup_steps > 0:
-                shared_spec = (
-                    pool._shared_table.spec if pool._shared_table is not None else None
-                )
-                bc_warmup_stats = _bc_warmup_actor_from_btrdr(
-                    model,
-                    actor_params,
-                    train_raw,
-                    config,
-                    device,
-                    shared_table_spec=shared_spec,
-                )
-                print(
-                    "[bc_warmup] "
-                    f"samples={bc_warmup_stats['n_samples']} "
-                    f"(keep={bc_warmup_stats['n_keep']}/{bc_warmup_stats['n_keep_raw']}, "
-                    f"route={bc_warmup_stats['n_route']}"
-                    f"[init={bc_warmup_stats['n_route_init']}, "
-                    f"recover={bc_warmup_stats['n_route_recover']}, "
-                    f"proactive={bc_warmup_stats['n_route_proactive']}], "
-                    f"w={bc_warmup_stats['route_weight']:.2f}) "
-                    f"loss={bc_warmup_stats['init_bc_loss']:.3f}->{bc_warmup_stats['final_bc_loss']:.3f} "
-                    f"acc=(keep={bc_warmup_stats['keep_acc']:.3f}, route={bc_warmup_stats['route_acc']:.3f} "
-                    f"[init={bc_warmup_stats['route_init_acc']:.3f}, "
-                    f"recover={bc_warmup_stats['route_recover_acc']:.3f}, "
-                    f"proactive={bc_warmup_stats['route_proactive_acc']:.3f}]) "
-                    f"time={bc_warmup_stats['bc_seconds']:.2f}s",
-                    flush=True,
-                )
+            cf_reused = bool(config.init_cf_checkpoint is not None and not is_resumed)
+            bc_reused = bool(config.init_bc_checkpoint is not None and not is_resumed and not cf_reused)
+            if cf_reused:
+                assert config.init_cf_checkpoint is not None
+                _load_reused_pretrain_ckpt(config.init_cf_checkpoint, "cf_pretrain")
+                if config.bc_kl_coef > 0.0 or config.cf_kl_coef > 0.0:
+                    bc_ref_model = deepcopy(model).to(device).eval()
+                    for p in bc_ref_model.parameters():
+                        p.requires_grad_(False)
+            elif bc_reused or config.bc_warmup_steps > 0:
+                if bc_reused:
+                    assert config.init_bc_checkpoint is not None
+                    _load_reused_pretrain_ckpt(config.init_bc_checkpoint, "bc_warmup")
+                else:
+                    shared_spec = (
+                        pool._shared_table.spec if pool._shared_table is not None else None
+                    )
+                    bc_warmup_stats = _bc_warmup_actor_from_btrdr(
+                        model,
+                        actor_params,
+                        train_raw,
+                        config,
+                        device,
+                        shared_table_spec=shared_spec,
+                    )
+                    print(
+                        "[bc_warmup] "
+                        f"samples={bc_warmup_stats['n_samples']} "
+                        f"(keep={bc_warmup_stats['n_keep']}/{bc_warmup_stats['n_keep_raw']}, "
+                        f"route={bc_warmup_stats['n_route']}"
+                        f"[init={bc_warmup_stats['n_route_init']}, "
+                        f"recover={bc_warmup_stats['n_route_recover']}, "
+                        f"proactive={bc_warmup_stats['n_route_proactive']}], "
+                        f"w={bc_warmup_stats['route_weight']:.2f}) "
+                        f"loss={bc_warmup_stats['init_bc_loss']:.3f}->{bc_warmup_stats['final_bc_loss']:.3f} "
+                        f"acc=(keep={bc_warmup_stats['keep_acc']:.3f}, route={bc_warmup_stats['route_acc']:.3f} "
+                        f"[init={bc_warmup_stats['route_init_acc']:.3f}, "
+                        f"recover={bc_warmup_stats['route_recover_acc']:.3f}, "
+                        f"proactive={bc_warmup_stats['route_proactive_acc']:.3f}]) "
+                        f"time={bc_warmup_stats['bc_seconds']:.2f}s",
+                        flush=True,
+                    )
                 if config.bc_kl_coef > 0.0:
                     # 冻结 BC 锚定参考网络，防止 Actor 解冻初期因高方差策略梯度冲毁前瞻预切先验
                     bc_ref_model = deepcopy(model).to(device).eval()
                     for p in bc_ref_model.parameters():
                         p.requires_grad_(False)
-                if 0 in stages:
+                if 0 in stages and not bc_reused:
                     save_checkpoint(output_dir / "after_bc.pt", {"algorithm": algo_name, "update": 0})
             cf_pretrain_stats: dict | None = None
-            if config.cf_dataset_path is not None:
+            if not cf_reused and config.cf_dataset_path is not None:
                 cf_pretrain_stats = _pretrain_actor_from_counterfactual(
                     model, actor_params, config, device
                 )
@@ -2570,7 +2628,9 @@ def train_parallel_mappo(
                             raise ValueError("训练总事件预算必须至少等于 worker 数")
                         break
                     limit = min(limit, remaining // num_workers)
-                rollouts, worker_stats = pool.collect(model, limit)
+                update_actor = update_index >= config.critic_warmup_updates
+                # Critic 独立预热期不打包与传输 Actor 分块，显著节省 worker 侧 pack 与主进程 Pipe 反序列化
+                rollouts, worker_stats = pool.collect(model, limit, include_actor_chunks=update_actor)
                 t_collect = perf_counter() - t0
                 if update_index == 0 and config.critic_steady_state_init and not is_resumed:
                     critic_init_stats = calibrate_critic_steady_state_bias(
@@ -2588,7 +2648,6 @@ def train_parallel_mappo(
                 if observer:
                     observer.phase("rollout_completed", update_index + 1)
                     observer.phase("ppo_started", update_index + 1)
-                update_actor = update_index >= config.critic_warmup_updates
                 cur_bc_kl_coef = 0.0
                 if update_actor:
                     actor_step = update_index - config.critic_warmup_updates + 1

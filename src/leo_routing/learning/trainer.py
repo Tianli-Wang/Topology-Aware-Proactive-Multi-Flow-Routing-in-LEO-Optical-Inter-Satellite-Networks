@@ -122,6 +122,9 @@ class TrainConfig:
     cf_temperature: float = 10.0
     cf_residual_l2: float = 1e-3
     cf_kl_coef: float = 0.0
+    # 可选直接复用同架构/同配置预训练产物（after_bc.pt / after_cf.pt），超参扫描时免除重复预热开销
+    init_bc_checkpoint: str | None = None
+    init_cf_checkpoint: str | None = None
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
