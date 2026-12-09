@@ -297,7 +297,13 @@ def verify_one_minibatch(args, output):
             chunk_size=256*factor, max_demands_per_chunk=32768*factor,
             skip_forced=cfg.skip_forced_actor_samples) for rollout in raw]
     write_json(output / "members.json", [paths[i].name for i in first_group])
-    v_orders = ((1, 2, 4, 8), (2, 4, 8, 1), (4, 8, 1, 2), (8, 1, 2, 4), (1, 2, 4, 8))
+    v_orders = (
+        (1, 2, 4, 8, 16, 32),
+        (2, 4, 8, 16, 32, 1),
+        (4, 8, 16, 32, 1, 2),
+        (8, 16, 32, 1, 2, 4),
+        (16, 32, 1, 2, 4, 8),
+    )
     v_total = sum(len(o) for o in v_orders)
     v_idx = 0
     with (output / "runs.csv").open("w", encoding="utf-8", newline="") as out, make_progress(total=v_total, desc="首次梯度核对", unit="回放") as bar:
@@ -332,7 +338,8 @@ def ppo_suite(args, output):
     d_verify = output / "verify"
     for folder in (d_ab, d_verify):
         folder.mkdir(parents=True, exist_ok=True)
-    ab(args, d_ab)
+    if not (d_ab / "summary.json").exists():
+        ab(args, d_ab)
     verify_one_minibatch(args, d_verify)
 
     job_dir = getattr(args, "studio_job_dir", None)
