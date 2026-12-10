@@ -963,14 +963,7 @@ def _forward_actor_chunk_masked_logits(
             path_src_idx,
         ) = chunk
         ref_slots_t = None
-    h_flow, h_path, _ = model.actor_encoder.encode(bg)
-    h_flow_norm = model.actor_flow_norm(h_flow)
-    keep_all = model.actor_keep_head(h_flow_norm).squeeze(-1)
-    cancel_all = model.actor_cancel_head(h_flow_norm).squeeze(-1)
-    if h_path.shape[0] > 0:
-        path_scores_all, _ = model.score_paths(h_flow[bg.path_owner_flow], h_path)
-    else:
-        path_scores_all = h_flow.new_zeros((0,))
+    keep_all, cancel_all, path_scores_all, _ = model.score_all_actions(bg)
 
     # 向量化组装 (n_sub, max_actions) logits，彻底消除分块内逐样本 Python 循环与 GPU->CPU 隐式同步
     logits = keep_all.new_full((n_sub, max_actions), -torch.inf)

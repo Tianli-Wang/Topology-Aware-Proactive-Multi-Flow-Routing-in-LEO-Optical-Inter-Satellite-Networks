@@ -77,6 +77,10 @@ class TrainConfig:
     arch: str = "r3_hetero"
     ablate_share: bool = False
     ablate_port: bool = False
+    # P0-2 异构图池化与竞争感知统一动作头开关（默认全开；设 False 可用于逐模块消融）
+    enable_alt_pool: bool = True
+    enable_bottleneck_pool: bool = True
+    enable_unified_head: bool = True
     use_lookahead: bool = True
     normalize_advantage: bool = True
     clip_mode: str = "per_flow"
@@ -244,6 +248,9 @@ class TrainConfig:
             raise ValueError("skip_forced_actor_samples 必须是布尔值")
         if not isinstance(self.use_local_actor_graph, bool):
             raise ValueError("use_local_actor_graph 必须是布尔值")
+        for name in ("enable_alt_pool", "enable_bottleneck_pool", "enable_unified_head"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} 必须是布尔值")
         if not isinstance(self.dynamic_worker_steps, bool):
             raise ValueError("dynamic_worker_steps 必须是布尔值")
         for name in ("dynamic_worker_min_ratio", "dynamic_worker_max_ratio", "dynamic_worker_ema_alpha"):
@@ -921,6 +928,9 @@ def train(
             hidden_dim=config.hidden_dim,
             ablate_share=config.ablate_share,
             ablate_port=config.ablate_port,
+            enable_alt_pool=config.enable_alt_pool,
+            enable_bottleneck_pool=config.enable_bottleneck_pool,
+            enable_unified_head=config.enable_unified_head,
         ).to(device)
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (
@@ -995,6 +1005,7 @@ def train(
                 # 旧检查点无此字段；严格复现旧特征可使用提交 2714165。
                 "pat_feature_version": 2,
                 "graph_feature_version": 2,
+                "model_structure_version": 2,
                 "optimizer_state": {
                     "actor": actor_optimizer.state_dict(),
                     "critic": critic_optimizer.state_dict(),
@@ -1225,6 +1236,55 @@ def _migrate_legacy_hetero_state(
                 padded[:, :LEGACY_HETERO_EDGE_DIM] = w_r[:, :LEGACY_HETERO_EDGE_DIM]
                 padded[:, HETERO_EDGE_DIM:] = w_r[:, LEGACY_HETERO_EDGE_DIM:]
                 migrated[k_r] = padded
+
+        # 9) P0-2 编码器极值+注意力残差池化（仅 r3_hetero）：旧检查点缺失时严格置零以退化为精确均值
+        if arch == "r3_hetero":
+            ref_tensor = next(iter(migrated.values()))
+            for pool_name in ("flow_pool_ext", "demand_pool_ext", "hop_pool_ext"):
+                p_prefix = f"{prefix}.{pool_name}"
+                if f"{p_prefix}.attn_score.weight" not in migrated:
+                    migrated[f"{p_prefix}.attn_score.weight"] = ref_tensor.new_zeros((1, hidden_dim))
+                if f"{p_prefix}.res_proj.0.weight" not in migrated:
+                    migrated[f"{p_prefix}.res_proj.0.weight"] = ref_tensor.new_zeros(
+                        (hidden_dim, 2 * hidden_dim)
+                    )
+                if f"{p_prefix}.res_proj.2.weight" not in migrated:
+                    migrated[f"{p_prefix}.res_proj.2.weight"] = ref_tensor.new_zeros(
+                        (hidden_dim, hidden_dim)
+                    )
+
+    # 10) P0-2 竞争感知统一动作头：旧检查点缺失时残差与协同门控权重严格置零，保证与旧策略分布逐位等价
+    ref_tensor = next(iter(migrated.values()))
+    if "actor_post_cand_pool.attn_score.weight" not in migrated:
+        migrated["actor_post_cand_pool.attn_score.weight"] = ref_tensor.new_zeros((1, hidden_dim))
+    if "actor_post_cand_pool.res_proj.0.weight" not in migrated:
+        migrated["actor_post_cand_pool.res_proj.0.weight"] = ref_tensor.new_zeros(
+            (hidden_dim, 2 * hidden_dim)
+        )
+    if "actor_post_cand_pool.res_proj.2.weight" not in migrated:
+        migrated["actor_post_cand_pool.res_proj.2.weight"] = ref_tensor.new_zeros(
+            (hidden_dim, hidden_dim)
+        )
+    for act_name in ("keep", "cancel"):
+        proj_p = f"actor_{act_name}_act_proj"
+        norm_p = f"actor_{act_name}_act_norm"
+        ctx_p = f"actor_{act_name}_ctx_head"
+        scale_k = f"actor_{act_name}_uni_scale"
+        if f"{proj_p}.0.weight" not in migrated:
+            migrated[f"{proj_p}.0.weight"] = ref_tensor.new_zeros((hidden_dim, 4 * hidden_dim))
+            migrated[f"{proj_p}.0.bias"] = ref_tensor.new_zeros((hidden_dim,))
+            migrated[f"{proj_p}.2.weight"] = ref_tensor.new_zeros((hidden_dim, hidden_dim))
+            migrated[f"{proj_p}.2.bias"] = ref_tensor.new_zeros((hidden_dim,))
+        if f"{norm_p}.weight" not in migrated:
+            migrated[f"{norm_p}.weight"] = ref_tensor.new_ones((hidden_dim,))
+            migrated[f"{norm_p}.bias"] = ref_tensor.new_zeros((hidden_dim,))
+        if f"{ctx_p}.0.weight" not in migrated:
+            migrated[f"{ctx_p}.0.weight"] = ref_tensor.new_zeros((hidden_dim, 3 * hidden_dim))
+            migrated[f"{ctx_p}.0.bias"] = ref_tensor.new_zeros((hidden_dim,))
+            migrated[f"{ctx_p}.2.weight"] = ref_tensor.new_zeros((1, hidden_dim))
+            migrated[f"{ctx_p}.2.bias"] = ref_tensor.new_zeros((1,))
+        if scale_k not in migrated:
+            migrated[scale_k] = ref_tensor.new_zeros(())
     return migrated
 
 
@@ -1249,6 +1309,9 @@ def load_policy(
         hidden_dim=config.hidden_dim,
         ablate_share=config.ablate_share,
         ablate_port=config.ablate_port,
+        enable_alt_pool=config.enable_alt_pool,
+        enable_bottleneck_pool=config.enable_bottleneck_pool,
+        enable_unified_head=config.enable_unified_head,
     ).to(target_device)
     model.load_state_dict(state_dict)
     if allow_rejection is None:

@@ -111,16 +111,8 @@ def _sample_parallel_arb_round(
         compact_edges=compact,
         endpoint_avail_ratios=ep_ratios,
     )
-    h_flow, h_path, _ = model.actor_encoder.encode(graph)
+    keep_all, cancel_all, path_scores_all, _ = model.score_all_actions(graph)
     owner = graph.path_owner_flow
-    h_flow_norm = model.actor_flow_norm(h_flow)
-    keep_all = model.actor_keep_head(h_flow_norm).squeeze(-1)
-    cancel_all = model.actor_cancel_head(h_flow_norm).squeeze(-1)
-    path_scores_all = (
-        model.score_paths(h_flow[owner], h_path)[0]
-        if h_path.shape[0] > 0
-        else h_flow.new_zeros((0,))
-    )
 
     can_preview = getattr(env, "can_preview_action", None)
     actions = {}

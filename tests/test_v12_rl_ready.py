@@ -834,16 +834,45 @@ def test_legacy_10dim_hetero_checkpoint_migration(tmp_path, arch):
                 enc.phi_c[0].weight[:, 16 + LEGACY_HETERO_EDGE_DIM : 16 + HETERO_EDGE_DIM].zero_()
                 enc.phi_c[0].weight[:, 16 + HETERO_EDGE_DIM + LEGACY_HETERO_TERMINAL_DIM :].zero_()
                 enc.phi_r[0].weight[:, LEGACY_HETERO_EDGE_DIM:HETERO_EDGE_DIM].zero_()
+                for pool_m in (enc.flow_pool_ext, enc.demand_pool_ext, enc.hop_pool_ext):
+                    for p in pool_m.parameters():
+                        p.zero_()
             else:
                 enc.q_proj.weight[:, 16 + LEGACY_HETERO_EDGE_DIM :].zero_()
                 enc.k_proj.weight[:, 16 + LEGACY_HETERO_EDGE_DIM :].zero_()
                 enc.v_proj[0].weight[:, 16 + LEGACY_HETERO_EDGE_DIM :].zero_()
                 enc.phi_r[0].weight[:, LEGACY_HETERO_EDGE_DIM:HETERO_EDGE_DIM].zero_()
+        for mod in (
+            ref_model.actor_post_cand_pool,
+            ref_model.actor_keep_act_proj,
+            ref_model.actor_cancel_act_proj,
+            ref_model.actor_keep_ctx_head,
+            ref_model.actor_cancel_ctx_head,
+        ):
+            for p in mod.parameters():
+                p.zero_()
+        for norm_m in (ref_model.actor_keep_act_norm, ref_model.actor_cancel_act_norm):
+            norm_m.weight.fill_(1.0)
+            norm_m.bias.zero_()
+        ref_model.actor_keep_uni_scale.zero_()
+        ref_model.actor_cancel_uni_scale.zero_()
 
-    # 构造旧版 10 维流特征 + 14 维路径/边 + 5 维终端且不含 phi_d 的检查点
+    # 构造旧版 10 维流特征 + 14 维路径/边 + 5 维终端且不含 phi_d 与 P0-2 模块的检查点
+    p02_skip_tokens = (
+        ".flow_pool_ext.",
+        ".demand_pool_ext.",
+        ".hop_pool_ext.",
+        "actor_post_cand_pool.",
+        "actor_keep_act_",
+        "actor_cancel_act_",
+        "actor_keep_ctx_head.",
+        "actor_cancel_ctx_head.",
+        "actor_keep_uni_scale",
+        "actor_cancel_uni_scale",
+    )
     legacy_state = {}
     for k, v in ref_model.state_dict().items():
-        if ".phi_d." in k:
+        if ".phi_d." in k or any(tok in k for tok in p02_skip_tokens):
             continue
         if k.endswith("phi_f.0.weight"):
             legacy_state[k] = torch.cat([v[:, :10], v[:, HETERO_FLOW_DIM:]], dim=1)
@@ -1865,6 +1894,181 @@ def test_p0_1_observability_held_demands_infeasible_filter_and_lookahead_gate():
     gb_off = build_hetero_graph(snap_b, use_lookahead=False)
     torch.testing.assert_close(ga_off.flow_features, gb_off.flow_features)
     torch.testing.assert_close(ga_off.demand_features, gb_off.demand_features)
+
+
+def test_p0_2_pooling_unified_head_local_and_batch_equivalence(tmp_path):
+    """验证 P0-2 极值注意力池化、竞争感知 KEEP/CANCEL 统一头、局部子图/合批等价及 P0-1 检查点迁移。"""
+    from dataclasses import asdict
+    from leo_routing.learning.batching import _batched_actor_logprobs_and_entropy
+    from leo_routing.learning.hetero_model import (
+        _ExtremumAttnResidualPool,
+        _scatter_mean,
+        build_actor_critic,
+        extract_local_actor_subgraph,
+    )
+    from leo_routing.learning.trainer import FlowSample, split_actor_critic_params
+    from leo_routing.scenario.traffic import ScriptedTraffic
+
+    # 1. 验证 _ExtremumAttnResidualPool：单元素精确退化为均值，多元素区分同均值不同极值，且置换不变
+    torch.manual_seed(5)
+    pool = _ExtremumAttnResidualPool(8).eval()
+    v_single = torch.randn((3, 8))
+    idx_single = torch.tensor([0, 1, 2], dtype=torch.long)
+    torch.testing.assert_close(
+        pool(v_single, idx_single, 3), _scatter_mean(v_single, idx_single, 3), atol=1e-6, rtol=1e-6
+    )
+
+    grp_easy = torch.tensor([[1.0] * 8, [9.0] * 8, [9.0] * 8, [9.0] * 8])  # 均值 7.0，含极值 1.0/9.0
+    grp_hard = torch.tensor([[7.0] * 8, [7.0] * 8, [7.0] * 8, [7.0] * 8])  # 同均值 7.0，无低代价成员
+    idx_4 = torch.zeros((4,), dtype=torch.long)
+    out_easy = pool(grp_easy, idx_4, 1)
+    out_hard = pool(grp_hard, idx_4, 1)
+    assert float((out_easy - out_hard).abs().max()) > 1e-2
+
+    perm = [2, 0, 3, 1]
+    torch.testing.assert_close(pool(grp_easy[perm], idx_4, 1), out_easy, atol=1e-6, rtol=1e-6)
+
+    # 2. 验证纯 [KEEP, CANCEL]（无 ROUTE 候选）时竞争消息仍驱动 CANCEL 概率，且开启前/后对比鲜明
+    e_shared = Edge(0, 0, 1, 0)
+    e_other = Edge(2, 0, 3, 0)
+
+    class _CancelGeom:
+        nodes = (0, 1, 2, 3)
+        edges = (e_shared, e_other)
+        ground_nodes = frozenset()
+
+        def available(self, edge, time):
+            return True
+
+        def lifetime(self, edge, time, horizon):
+            return float(horizon)
+
+        def distance(self, edge, time):
+            return 300_000.0
+
+        def next_event(self, time):
+            return time + 100.0
+
+        def phase(self, time):
+            return 0.0
+
+        def pat_duration(self, edge, default):
+            return 2.0
+
+    cfg = EnvConfig(event_driven=True, delta_t=1.0, channel_slots=4, lookahead=30.0, allow_rejection=False)
+    env_kc = RoutingEnv(
+        cfg,
+        _CancelGeom(),
+        ScriptedTraffic([Flow(0, 0, 1, 0.0, 10.0, 10.0, 1.0), Flow(1, 0, 1, 0.0, 5.0, 5.0, 1.0)]),
+    )
+    # 仅提交一次以进入在建 PAT 状态：流 0 拥有 target_path=(e_shared,)，允许 CANCEL
+    env_kc.step({0: Action.route((e_shared,)), 1: Action.keep()}, order=(0, 1), until=0.5)
+    snap_kc = env_kc.observe()
+    snap_kc.candidates = {0: [], 1: [(e_shared,)]}
+    g_kc = build_hetero_graph(snap_kc, allow_cancel=True, use_lookahead=True)
+    idx_0 = g_kc.flow_ids.index(0)
+    assert g_kc.actions[idx_0] == (Action.keep(), Action.cancel())
+    mask_kc = torch.tensor([True, True], dtype=torch.bool)
+
+    g_kc_pert = deepcopy(g_kc)
+    idx_1 = g_kc_pert.flow_ids.index(1)
+    g_kc_pert.flow_features[idx_1, 2] += 4.0
+
+    torch.manual_seed(13)
+    m_uni = build_actor_critic("r3_hetero", 16, enable_unified_head=True).eval()
+    torch.manual_seed(13)
+    m_nouni = build_actor_critic("r3_hetero", 16, enable_unified_head=False).eval()
+    with torch.no_grad():
+        p_uni_b = m_uni.masked_distribution(g_kc, idx_0, mask_kc, _is_local=True).probs[1]
+        p_uni_p = m_uni.masked_distribution(g_kc_pert, idx_0, mask_kc, _is_local=True).probs[1]
+        assert abs(float(p_uni_p - p_uni_b)) > 1e-4
+
+        p_nouni_b = m_nouni.masked_distribution(g_kc, idx_0, mask_kc, _is_local=True).probs[1]
+        p_nouni_p = m_nouni.masked_distribution(g_kc_pert, idx_0, mask_kc, _is_local=True).probs[1]
+        assert abs(float(p_nouni_p - p_nouni_b)) < 1e-6
+
+        loc_kc, loc_i_kc = extract_local_actor_subgraph(g_kc, idx_0)
+        torch.testing.assert_close(
+            m_uni.masked_distribution(g_kc, idx_0, mask_kc, _is_local=True).logits,
+            m_uni.masked_distribution(loc_kc, loc_i_kc, mask_kc, _is_local=True).logits,
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    # 3. 验证全开 P0-2 在多流竞争图上的参数拆分、局部子图等价、合批等价，以及旧 P0-1 检查点无损迁移
+    actor_params, critic_params = split_actor_critic_params(m_uni)
+    assert actor_params and critic_params
+
+    _, geom_c, traf_c, _ = make_two_flow_contention_scenario(
+        parameters={"mode": "contention", "delta_s": 2.0, "hold_q_s": 6.0, "backup_d_s": 5.0}
+    )
+    env_c = RoutingEnv(EnvConfig(event_driven=True, delta_t=1.0, channel_slots=4, allow_rejection=False), geom_c, traf_c)
+    snap_c = btrdr_candidate_snapshot(env_c.observe())
+    g_c = build_hetero_graph(snap_c, allow_cancel=True, use_lookahead=True)
+    mask_c = torch.tensor([env_c.can_preview_action(snap_c, 0, o) for o in g_c.actions[0]])
+
+    with torch.no_grad():
+        loc_c, loc_ci = extract_local_actor_subgraph(g_c, 0)
+        torch.testing.assert_close(
+            m_uni.masked_distribution(g_c, 0, mask_c, _is_local=True).logits,
+            m_uni.masked_distribution(loc_c, loc_ci, mask_c, _is_local=True).logits,
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        samples = [
+            FlowSample(flow_id=0, graph=g_kc, flow_index=idx_0, mask=mask_kc, action_index=1, old_log_prob=0.0),
+            FlowSample(flow_id=0, graph=g_c, flow_index=0, mask=mask_c, action_index=1, old_log_prob=0.0),
+        ]
+        lp_b, ent_b = _batched_actor_logprobs_and_entropy(m_uni, samples, chunk_size=2)
+        lp_s = torch.stack(
+            [
+                m_uni.masked_distribution(s.graph, s.flow_index, s.mask, _is_local=True).log_prob(
+                    torch.tensor(s.action_index)
+                )
+                for s in samples
+            ]
+        )
+        ent_s = torch.stack(
+            [m_uni.masked_distribution(s.graph, s.flow_index, s.mask, _is_local=True).entropy() for s in samples]
+        )
+        torch.testing.assert_close(lp_b, lp_s, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(ent_b, ent_s, atol=1e-5, rtol=1e-5)
+
+    # 4. 剥离全部 P0-2 键构造 P0-1 检查点并加载，核验与关闭 P0-2 的基准完全等价
+    torch.manual_seed(23)
+    ref_p01 = build_actor_critic(
+        "r3_hetero", 16, enable_alt_pool=False, enable_bottleneck_pool=False, enable_unified_head=False
+    ).eval()
+    p02_only_tokens = (
+        ".flow_pool_ext.",
+        ".demand_pool_ext.",
+        ".hop_pool_ext.",
+        "actor_post_cand_pool.",
+        "actor_keep_act_",
+        "actor_cancel_act_",
+        "actor_keep_ctx_head.",
+        "actor_cancel_ctx_head.",
+        "actor_keep_uni_scale",
+        "actor_cancel_uni_scale",
+    )
+    p01_state = {
+        k: v.clone()
+        for k, v in ref_p01.state_dict().items()
+        if not any(tok in k for tok in p02_only_tokens)
+    }
+    p01_ckpt = tmp_path / "p01_compat.pt"
+    p01_cfg = TrainConfig(rollout_steps=2, updates=1, epochs=1, hidden_dim=16, arch="r3_hetero")
+    torch.save({"model_state": p01_state, "config": asdict(p01_cfg), "allow_rejection": False}, p01_ckpt)
+    loaded_p02 = load_policy(p01_ckpt)
+    with torch.no_grad():
+        torch.testing.assert_close(loaded_p02.model.value(g_c), ref_p01.value(g_c), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(
+            loaded_p02.model.masked_distribution(g_c, 0, mask_c).probs,
+            ref_p01.masked_distribution(g_c, 0, mask_c).probs,
+            atol=1e-6,
+            rtol=1e-6,
+        )
+
 
 
 

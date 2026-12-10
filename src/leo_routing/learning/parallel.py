@@ -1227,6 +1227,9 @@ def _rollout_worker_loop(
             hidden_dim=cfg.hidden_dim,
             ablate_share=cfg.ablate_share,
             ablate_port=cfg.ablate_port,
+            enable_alt_pool=cfg.enable_alt_pool,
+            enable_bottleneck_pool=cfg.enable_bottleneck_pool,
+            enable_unified_head=cfg.enable_unified_head,
         ).to("cpu")
         model.eval()
         order_rng = random.Random(worker_order_seed)
@@ -1617,6 +1620,9 @@ class ParallelRolloutPool:
                         hidden_dim=self.config.hidden_dim,
                         ablate_share=self.config.ablate_share,
                         ablate_port=self.config.ablate_port,
+                        enable_alt_pool=self.config.enable_alt_pool,
+                        enable_bottleneck_pool=self.config.enable_bottleneck_pool,
+                        enable_unified_head=self.config.enable_unified_head,
                     ).to("cpu")
                     self._single_model.eval()
                 self._single_model.load_state_dict(req.single_state_cpu)
@@ -2695,6 +2701,9 @@ def train_parallel_mappo(
             hidden_dim=config.hidden_dim,
             ablate_share=config.ablate_share,
             ablate_port=config.ablate_port,
+            enable_alt_pool=config.enable_alt_pool,
+            enable_bottleneck_pool=config.enable_bottleneck_pool,
+            enable_unified_head=config.enable_unified_head,
         ).to(device)
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (
@@ -2724,6 +2733,7 @@ def train_parallel_mappo(
                     # 旧检查点无此字段；严格复现旧特征可使用提交 2714165。
                     "pat_feature_version": 2,
                     "graph_feature_version": 2,
+                    "model_structure_version": 2,
                     "optimizer_state": {"actor": actor_optimizer.state_dict(), "critic": critic_optimizer.state_dict()},
                     "config": asdict(config),
                     "environment_config": env_config_dict,
@@ -2746,7 +2756,7 @@ def train_parallel_mappo(
         if config.btrdr_residual_prior > 0.0 and not is_resumed and not has_pretrain_reuse:
             # 启用基线引导残差先验时缩小 Actor 末层输出权重，使初始策略平稳等价于 BTRDR-Rand
             with torch.no_grad():
-                for layer in (model.actor_score, model.actor_keep_head[-1], model.actor_cancel_head[-1]):
+                for layer in model.actor_output_layers():
                     layer.weight.mul_(0.05)
                     if layer.bias is not None:
                         layer.bias.mul_(0.05)

@@ -65,6 +65,93 @@ def _scatter_sum(values: torch.Tensor, index: torch.Tensor, size: int) -> torch.
     return out
 
 
+def _scatter_max(
+    values: torch.Tensor, index: torch.Tensor, size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """按 index 对 values 做置换不变逐通道极大值归约；空组严格归零，兼容 FP32 与 BF16。"""
+    is_1d = values.ndim == 1
+    vals = values.unsqueeze(-1) if is_1d else values
+    feat_dim = vals.shape[-1]
+    counts = vals.new_zeros((size, 1))
+    if vals.numel() == 0 or size == 0:
+        empty = vals.new_zeros((size, feat_dim))
+        return (empty.squeeze(-1) if is_1d else empty), counts
+    counts.index_add_(0, index, vals.new_ones((index.shape[0], 1)))
+    # 全部最大值比较与 Softmax 归一化在 FP32 中执行，避免 BF16 下界或梯度截断失真
+    v32 = vals.float()
+    fill_val = v32.detach().amin() - v32.detach().abs().amax() - 1.0
+    out = v32.new_full((size, feat_dim), fill_val)
+    out.scatter_reduce_(
+        0,
+        index.unsqueeze(-1).expand(-1, feat_dim),
+        v32,
+        reduce="amax",
+        include_self=True,
+    )
+    out = torch.where(counts > 0.5, out, v32.new_zeros(())).to(vals.dtype)
+    return (out.squeeze(-1) if is_1d else out), counts
+
+
+def _scatter_softmax_pool(
+    values: torch.Tensor, logits: torch.Tensor, index: torch.Tensor, size: int
+) -> torch.Tensor:
+    """按 index 对特征执行分组局部 Softmax 加权池化，空组严格返回全零。"""
+    out = values.new_zeros((size, values.shape[-1]))
+    if values.numel() == 0 or size == 0:
+        return out
+    v32 = values.float()
+    s32 = logits.float()
+    max_s, _ = _scatter_max(s32, index, size)
+    weights = torch.exp((s32 - max_s[index]).clamp(min=-60.0, max=0.0)).unsqueeze(-1)
+    num = v32.new_zeros((size, v32.shape[-1]))
+    denom = v32.new_zeros((size, 1))
+    num.index_add_(0, index, v32 * weights)
+    denom.index_add_(0, index, weights)
+    return (num / denom.clamp_min(1e-12)).to(values.dtype)
+
+
+class _ExtremumAttnResidualPool(nn.Module):
+    """均值 + 逐通道极值残差 + 可学习注意力残差池化（P0-2）。
+
+    在严格保持置换不变与局部/全图代数等价性的前提下：
+    1. 单元素组自动退化为精确均值，兼容历史单跳解析特性与旧检查点零残差迁移；
+    2. 多元素组同时保留“最优通道极值（如最短备路/瓶颈跳）”与“可学习重点成员注意力权重”，
+       防止大量平庸元素在简单均值池化下稀释关键结构信号。
+    """
+
+    def __init__(self, hidden_dim: int):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.attn_score = nn.Linear(hidden_dim, 1, bias=False)
+        l1 = nn.Linear(2 * hidden_dim, hidden_dim, bias=False)
+        l2 = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        nn.init.kaiming_normal_(self.attn_score.weight, a=0.1, nonlinearity="leaky_relu")
+        nn.init.kaiming_normal_(l1.weight, a=0.1, nonlinearity="leaky_relu")
+        nn.init.kaiming_normal_(l2.weight, a=0.1, nonlinearity="leaky_relu")
+        with torch.no_grad():
+            l2.weight.mul_(0.2)
+        self.res_proj = nn.Sequential(l1, nn.LeakyReLU(0.1), l2)
+
+    def forward(
+        self, values: torch.Tensor, index: torch.Tensor, size: int
+    ) -> torch.Tensor:
+        if values.numel() == 0 or size == 0:
+            return values.new_zeros((size, self.hidden_dim))
+        mean_out = _scatter_mean(values, index, size)
+        max_out, counts = _scatter_max(values, index, size)
+        if not bool((counts > 1.5).any()):
+            return mean_out
+        multi_mask = (counts > 1.5).to(values.dtype)
+        attn_out = _scatter_softmax_pool(
+            values, self.attn_score(values).squeeze(-1), index, size
+        )
+        delta = torch.cat(
+            [(max_out - mean_out) * multi_mask, (attn_out - mean_out) * multi_mask],
+            dim=-1,
+        )
+        return mean_out + self.res_proj(delta) * multi_mask
+
+
 def _distinct_port_competitor_counts(
     d_flow: torch.Tensor,
     d_edge: torch.Tensor,
@@ -137,7 +224,7 @@ def _distinct_port_competitor_counts(
 
 
 class HeteroDualPathEncoder(nn.Module):
-    """R3 解耦双通路异构图消息传递编码器（对应大纲式(29)–(30)）。"""
+    """R3 解耦双通路异构图消息传递编码器（对应大纲式(29)–(30)及 P0-2 池化升级）。"""
 
     def __init__(
         self,
@@ -145,11 +232,15 @@ class HeteroDualPathEncoder(nn.Module):
         *,
         ablate_share: bool = False,
         ablate_port: bool = False,
+        enable_alt_pool: bool = True,
+        enable_bottleneck_pool: bool = True,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.ablate_share = ablate_share
         self.ablate_port = ablate_port
+        self.enable_alt_pool = enable_alt_pool
+        self.enable_bottleneck_pool = enable_bottleneck_pool
 
         self.path_init = _mlp(HETERO_PATH_DIM, hidden_dim, hidden_dim)
         self.edge_init = _mlp(HETERO_EDGE_DIM, hidden_dim, hidden_dim)
@@ -178,6 +269,11 @@ class HeteroDualPathEncoder(nn.Module):
         self.phi_r = _mlp(HETERO_EDGE_DIM + 2 * hidden_dim + 2, hidden_dim, hidden_dim)
         self.phi_p = _mlp(3 * hidden_dim, hidden_dim, hidden_dim)
 
+        # P0-2 极值 + 注意力残差池化模块（分管候选替代池与路径瓶颈跳聚合）
+        self.flow_pool_ext = _ExtremumAttnResidualPool(hidden_dim)
+        self.demand_pool_ext = _ExtremumAttnResidualPool(hidden_dim)
+        self.hop_pool_ext = _ExtremumAttnResidualPool(hidden_dim)
+
         # 各级特征层归一化（LayerNorm），防止深层异构聚合导致激活尺度膨胀与打分头饱和
         self.norm_path_init = nn.LayerNorm(hidden_dim)
         self.norm_edge_init = nn.LayerNorm(hidden_dim)
@@ -186,10 +282,10 @@ class HeteroDualPathEncoder(nn.Module):
         self.norm_edge_ctx = nn.LayerNorm(hidden_dim)
         self.norm_path = nn.LayerNorm(hidden_dim)
 
-    def encode(
+    def encode_with_demand_ctx(
         self, graph: HeteroGraphInput
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """执行式(30)→式(29)→式(30)前向传递，返回 (h_flow, h_path, h_edge)。"""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """执行式(30)→式(29)→式(30)前向传递，返回 (h_flow, h_path, h_edge, demand_edge_ctx, x_demand)。"""
         device = self.path_init[0].weight.device
         x_flow = graph.flow_features.to(device)
         x_path = graph.path_features.to(device)
@@ -210,6 +306,8 @@ class HeteroDualPathEncoder(nn.Module):
                 x_flow.new_zeros((0, self.hidden_dim)),
                 x_path.new_zeros((0, self.hidden_dim)),
                 h_edge,
+                x_flow.new_zeros((0, self.hidden_dim)),
+                x_flow.new_zeros((0, HETERO_DEMAND_DIM)),
             )
 
         h0_path = (
@@ -219,27 +317,35 @@ class HeteroDualPathEncoder(nn.Module):
         )
         owner_flow = graph.path_owner_flow.to(device)
 
-        # 1) 式(30)第 1 行：流汇聚自身可行候选池，生成备路上下文向量 h_f（过滤非法死路防污染）
+        # 1) 式(30)第 1 行：流汇聚自身可行候选池，生成备路上下文向量 h_f（过滤非法死路并启用极值/注意力聚合）
         legacy_obs = bool(getattr(graph, "legacy_observability", False))
+        flow_pool_fn = self.flow_pool_ext if self.enable_alt_pool else _scatter_mean
         if num_paths > 0 and not legacy_obs and x_path.shape[1] >= HETERO_PATH_DIM:
             feas_mask = x_path[:, 14] > 0.5
             if bool(feas_mask.any()):
-                pooled_init_paths = _scatter_mean(
+                pooled_init_paths = flow_pool_fn(
                     h0_path[feas_mask], owner_flow[feas_mask], num_flows
                 )
             else:
                 pooled_init_paths = x_flow.new_zeros((num_flows, self.hidden_dim))
         else:
-            pooled_init_paths = _scatter_mean(h0_path, owner_flow, num_flows)
+            pooled_init_paths = flow_pool_fn(h0_path, owner_flow, num_flows)
         h_flow = self.norm_flow(self.phi_f(torch.cat([x_flow, pooled_init_paths], dim=-1)))
-
-        if num_paths == 0:
-            return h_flow, x_path.new_zeros((0, self.hidden_dim)), h_edge
 
         d_flow = graph.demand_flow_idx.to(device)
         d_edge = graph.demand_edge_idx.to(device)
         num_demands = d_flow.shape[0]
-        if num_demands == 0 or graph.pe_path_idx.numel() == 0:
+        if num_demands == 0:
+            empty_ctx = x_flow.new_zeros((0, self.hidden_dim))
+            empty_dem = x_flow.new_zeros((0, HETERO_DEMAND_DIM))
+            if num_paths == 0:
+                return (
+                    h_flow,
+                    x_path.new_zeros((0, self.hidden_dim)),
+                    h_edge,
+                    empty_ctx,
+                    empty_dem,
+                )
             pooled_path_ctx = x_path.new_zeros((num_paths, self.hidden_dim))
             h_path = self.norm_path(
                 h0_path
@@ -247,21 +353,29 @@ class HeteroDualPathEncoder(nn.Module):
                     torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
                 )
             )
-            return h_flow, h_path, h_edge
+            return h_flow, h_path, h_edge, empty_ctx, empty_dem
 
-        pe_path = graph.pe_path_idx.to(device)
-        pe_edge = graph.pe_edge_idx.to(device)
-        pe_demand = graph.pe_demand_idx.to(device)
-        pe_feat = graph.pe_features.to(device)
         edge_terms = graph.edge_terminal_idx.to(device)
+        has_pe = num_paths > 0 and graph.pe_path_idx.numel() > 0
 
-        # 2) 式(30)第 2 行：候选沿途贡献 z_cand + 流—边持有/机会成本关系特征 z_rel，生成需求向量 z_{g,e}
-        pe_flow = owner_flow[pe_path]
-        z_inputs = torch.cat(
-            [h0_path[pe_path], h_flow[pe_flow], x_edge[pe_edge], pe_feat],
-            dim=-1,
-        )
-        z_cand = _scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands)
+        # 2) 式(30)第 2 行：只要存在 (flow, edge) 需求，即使 num_paths == 0（纯 KEEP/CANCEL）也完整执行双通路消息传递
+        if has_pe:
+            pe_path = graph.pe_path_idx.to(device)
+            pe_edge = graph.pe_edge_idx.to(device)
+            pe_demand = graph.pe_demand_idx.to(device)
+            pe_feat = graph.pe_features.to(device)
+            pe_flow = owner_flow[pe_path]
+            z_inputs = torch.cat(
+                [h0_path[pe_path], h_flow[pe_flow], x_edge[pe_edge], pe_feat],
+                dim=-1,
+            )
+            demand_pool_fn = self.demand_pool_ext if self.enable_alt_pool else _scatter_mean
+            z_cand = demand_pool_fn(self.phi_z(z_inputs), pe_demand, num_demands)
+        else:
+            pe_path = None
+            pe_demand = None
+            z_cand = x_flow.new_zeros((num_demands, self.hidden_dim))
+
         raw_demand_feat = getattr(graph, "demand_features", None)
         x_demand = (
             raw_demand_feat.to(device)
@@ -353,28 +467,49 @@ class HeteroDualPathEncoder(nn.Module):
                 )
             log_n_port = torch.log1p(n_port)
 
-        # 4) 式(30)第 3 行：回融至每条候选路径表征 h_{fP}，采用残差连接与 LayerNorm 稳定输出尺度
-        edge_ctx = self.norm_edge_ctx(
+        # 4) 在需求表上一次性计算带竞争消息的边上下文（同时供路径回融与在服/在建持有动作上下文复用）
+        demand_edge_ctx = self.norm_edge_ctx(
             self.phi_r(
                 torch.cat(
                     [
-                        x_edge[pe_edge],
-                        m_share[pe_demand],
-                        m_port[pe_demand],
-                        log_n_share[pe_demand],
-                        log_n_port[pe_demand],
+                        x_edge[d_edge],
+                        m_share,
+                        m_port,
+                        log_n_share,
+                        log_n_port,
                     ],
                     dim=-1,
                 )
             )
         )
-        pooled_path_ctx = _scatter_mean(edge_ctx, pe_path, num_paths)
-        h_path = self.norm_path(
-            h0_path
-            + self.phi_p(
-                torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+        if num_paths == 0:
+            h_path = x_path.new_zeros((0, self.hidden_dim))
+        elif not has_pe:
+            pooled_path_ctx = x_path.new_zeros((num_paths, self.hidden_dim))
+            h_path = self.norm_path(
+                h0_path
+                + self.phi_p(
+                    torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+                )
             )
-        )
+        else:
+            assert pe_path is not None and pe_demand is not None
+            edge_ctx = demand_edge_ctx[pe_demand]
+            hop_pool_fn = self.hop_pool_ext if self.enable_bottleneck_pool else _scatter_mean
+            pooled_path_ctx = hop_pool_fn(edge_ctx, pe_path, num_paths)
+            h_path = self.norm_path(
+                h0_path
+                + self.phi_p(
+                    torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+                )
+            )
+        return h_flow, h_path, h_edge, demand_edge_ctx, x_demand
+
+    def encode(
+        self, graph: HeteroGraphInput
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """执行式(30)→式(29)→式(30)前向传递，返回 (h_flow, h_path, h_edge)。"""
+        h_flow, h_path, h_edge, _, _ = self.encode_with_demand_ctx(graph)
         return h_flow, h_path, h_edge
 
 
@@ -409,9 +544,10 @@ class AttentionHeteroEncoder(nn.Module):
         self.norm_edge_ctx = nn.LayerNorm(hidden_dim)
         self.norm_path = nn.LayerNorm(hidden_dim)
 
-    def encode(
+    def encode_with_demand_ctx(
         self, graph: HeteroGraphInput
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """执行 R2 注意力消息传递，同时返回需求表边上下文与需求关系特征供统一动作头复用。"""
         device = self.path_init[0].weight.device
         x_flow = graph.flow_features.to(device)
         x_path = graph.path_features.to(device)
@@ -430,6 +566,8 @@ class AttentionHeteroEncoder(nn.Module):
                 x_flow.new_zeros((0, self.hidden_dim)),
                 x_path.new_zeros((0, self.hidden_dim)),
                 h_edge,
+                x_flow.new_zeros((0, self.hidden_dim)),
+                x_flow.new_zeros((0, HETERO_DEMAND_DIM)),
             )
 
         h0_path = (
@@ -451,13 +589,20 @@ class AttentionHeteroEncoder(nn.Module):
             pooled_init = _scatter_mean(h0_path, owner_flow, num_flows)
         h_flow = self.norm_flow(self.phi_f(torch.cat([x_flow, pooled_init], dim=-1)))
 
-        if num_paths == 0:
-            return h_flow, x_path.new_zeros((0, self.hidden_dim)), h_edge
-
         d_flow = graph.demand_flow_idx.to(device)
         d_edge = graph.demand_edge_idx.to(device)
         num_demands = d_flow.shape[0]
-        if num_demands == 0 or graph.pe_path_idx.numel() == 0:
+        if num_demands == 0:
+            empty_ctx = x_flow.new_zeros((0, self.hidden_dim))
+            empty_dem = x_flow.new_zeros((0, HETERO_DEMAND_DIM))
+            if num_paths == 0:
+                return (
+                    h_flow,
+                    x_path.new_zeros((0, self.hidden_dim)),
+                    h_edge,
+                    empty_ctx,
+                    empty_dem,
+                )
             pooled_path_ctx = x_path.new_zeros((num_paths, self.hidden_dim))
             h_path = self.norm_path(
                 h0_path
@@ -465,19 +610,25 @@ class AttentionHeteroEncoder(nn.Module):
                     torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
                 )
             )
-            return h_flow, h_path, h_edge
+            return h_flow, h_path, h_edge, empty_ctx, empty_dem
 
-        pe_path = graph.pe_path_idx.to(device)
-        pe_edge = graph.pe_edge_idx.to(device)
-        pe_demand = graph.pe_demand_idx.to(device)
-        pe_feat = graph.pe_features.to(device)
         edge_terms = graph.edge_terminal_idx.to(device)
+        has_pe = num_paths > 0 and graph.pe_path_idx.numel() > 0
+        if has_pe:
+            pe_path = graph.pe_path_idx.to(device)
+            pe_edge = graph.pe_edge_idx.to(device)
+            pe_demand = graph.pe_demand_idx.to(device)
+            pe_feat = graph.pe_features.to(device)
+            z_inputs = torch.cat(
+                [h0_path[pe_path], h_flow[owner_flow[pe_path]], x_edge[pe_edge], pe_feat],
+                dim=-1,
+            )
+            z_cand = _scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands)
+        else:
+            pe_path = None
+            pe_demand = None
+            z_cand = x_flow.new_zeros((num_demands, self.hidden_dim))
 
-        z_inputs = torch.cat(
-            [h0_path[pe_path], h_flow[owner_flow[pe_path]], x_edge[pe_edge], pe_feat],
-            dim=-1,
-        )
-        z_cand = _scatter_mean(self.phi_z(z_inputs), pe_demand, num_demands)
         raw_demand_feat = getattr(graph, "demand_features", None)
         x_demand = (
             raw_demand_feat.to(device)
@@ -510,17 +661,54 @@ class AttentionHeteroEncoder(nn.Module):
         attn = torch.softmax(masked_scores, dim=-1) * has_nbr.to(scores.dtype)
         m_attn = attn @ values
 
-        edge_ctx = self.norm_edge_ctx(
-            self.phi_r(torch.cat([x_edge[pe_edge], m_attn[pe_demand]], dim=-1))
+        demand_edge_ctx = self.norm_edge_ctx(
+            self.phi_r(torch.cat([x_edge[d_edge], m_attn], dim=-1))
         )
-        pooled_path_ctx = _scatter_mean(edge_ctx, pe_path, num_paths)
-        h_path = self.norm_path(
-            h0_path
-            + self.phi_p(
-                torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+        if num_paths == 0:
+            h_path = x_path.new_zeros((0, self.hidden_dim))
+        elif not has_pe:
+            pooled_path_ctx = x_path.new_zeros((num_paths, self.hidden_dim))
+            h_path = self.norm_path(
+                h0_path
+                + self.phi_p(
+                    torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+                )
             )
-        )
+        else:
+            assert pe_path is not None and pe_demand is not None
+            edge_ctx = demand_edge_ctx[pe_demand]
+            pooled_path_ctx = _scatter_mean(edge_ctx, pe_path, num_paths)
+            h_path = self.norm_path(
+                h0_path
+                + self.phi_p(
+                    torch.cat([h0_path, h_flow[owner_flow], pooled_path_ctx], dim=-1)
+                )
+            )
+        return h_flow, h_path, h_edge, demand_edge_ctx, x_demand
+
+    def encode(
+        self, graph: HeteroGraphInput
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        h_flow, h_path, h_edge, _, _ = self.encode_with_demand_ctx(graph)
         return h_flow, h_path, h_edge
+
+
+def _pool_held_demand_ctx(
+    demand_edge_ctx: torch.Tensor,
+    d_flow: torch.Tensor,
+    mask: torch.Tensor,
+    num_flows: int,
+    hidden_dim: int,
+) -> torch.Tensor:
+    """汇总各流正在持有物理边（service_path 或 target_path）上的跨流竞争上下文，空组严格返回全零。"""
+    if demand_edge_ctx.numel() == 0 or not bool(mask.any()) or num_flows == 0:
+        return demand_edge_ctx.new_zeros((num_flows, hidden_dim))
+    sel_ctx = demand_edge_ctx[mask]
+    sel_flow = d_flow[mask]
+    mean_ctx = _scatter_mean(sel_ctx, sel_flow, num_flows)
+    max_ctx, counts = _scatter_max(sel_ctx, sel_flow, num_flows)
+    has_any = (counts > 0.5).to(demand_edge_ctx.dtype)
+    return 0.5 * (mean_ctx + max_ctx) * has_any
 
 
 class HeteroFlowActorCritic(nn.Module):
@@ -533,6 +721,9 @@ class HeteroFlowActorCritic(nn.Module):
         arch: str = "r3_hetero",
         ablate_share: bool = False,
         ablate_port: bool = False,
+        enable_alt_pool: bool = True,
+        enable_bottleneck_pool: bool = True,
+        enable_unified_head: bool = True,
     ):
         super().__init__()
         if arch not in ("r3_hetero", "r2_attention"):
@@ -543,13 +734,24 @@ class HeteroFlowActorCritic(nn.Module):
         self.hidden_dim = hidden_dim
         self.ablate_share = ablate_share
         self.ablate_port = ablate_port
+        self.enable_alt_pool = enable_alt_pool
+        self.enable_bottleneck_pool = enable_bottleneck_pool
+        self.enable_unified_head = enable_unified_head
 
         if arch == "r3_hetero":
             self.actor_encoder = HeteroDualPathEncoder(
-                hidden_dim, ablate_share=ablate_share, ablate_port=ablate_port
+                hidden_dim,
+                ablate_share=ablate_share,
+                ablate_port=ablate_port,
+                enable_alt_pool=enable_alt_pool,
+                enable_bottleneck_pool=enable_bottleneck_pool,
             )
             self.critic_encoder = HeteroDualPathEncoder(
-                hidden_dim, ablate_share=ablate_share, ablate_port=ablate_port
+                hidden_dim,
+                ablate_share=ablate_share,
+                ablate_port=ablate_port,
+                enable_alt_pool=enable_alt_pool,
+                enable_bottleneck_pool=enable_bottleneck_pool,
             )
         else:
             self.actor_encoder = AttentionHeteroEncoder(hidden_dim)
@@ -562,19 +764,38 @@ class HeteroFlowActorCritic(nn.Module):
         self.actor_w_flow = nn.Linear(hidden_dim, hidden_dim)
         self.actor_w_path = nn.Linear(hidden_dim, hidden_dim, bias=False)
         self.actor_score = nn.Linear(hidden_dim, 1, bias=False)
-        # 保持现状 (KEEP) 与取消在建目标 (CANCEL) 的独立输出头
+        # 保持现状 (KEEP) 与取消在建目标 (CANCEL) 的基础头，以及 P0-2 竞争感知统一协同分支
         self.actor_keep_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim), nn.LeakyReLU(0.1), nn.Linear(hidden_dim, 1)
         )
         self.actor_cancel_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim), nn.LeakyReLU(0.1), nn.Linear(hidden_dim, 1)
         )
+        self.actor_post_cand_pool = _ExtremumAttnResidualPool(hidden_dim)
+        self.actor_keep_act_proj = _mlp(4 * hidden_dim, hidden_dim, hidden_dim)
+        self.actor_keep_act_norm = nn.LayerNorm(hidden_dim)
+        self.actor_keep_ctx_head = _mlp(3 * hidden_dim, hidden_dim, 1)
+        self.actor_keep_uni_scale = nn.Parameter(torch.ones(()))
+        self.actor_cancel_act_proj = _mlp(4 * hidden_dim, hidden_dim, hidden_dim)
+        self.actor_cancel_act_norm = nn.LayerNorm(hidden_dim)
+        self.actor_cancel_ctx_head = _mlp(3 * hidden_dim, hidden_dim, 1)
+        self.actor_cancel_uni_scale = nn.Parameter(torch.ones(()))
 
         # 第 IV-F 节集中式 Critic：流均值池化 + 物理边均值池化 + 全局相位与对数负载统计量
         self.critic_head = nn.Sequential(
             nn.Linear(2 * hidden_dim + HETERO_GLOBAL_DIM, hidden_dim),
             nn.LeakyReLU(0.1),
             nn.Linear(hidden_dim, 1),
+        )
+
+    def actor_output_layers(self) -> tuple[nn.Linear, ...]:
+        """返回需要配合残差先验做初始幅值缩放的所有 Actor 末层线性投影。"""
+        return (
+            self.actor_score,
+            self.actor_keep_head[-1],
+            self.actor_cancel_head[-1],
+            self.actor_keep_ctx_head[-1],
+            self.actor_cancel_ctx_head[-1],
         )
 
     def score_paths(
@@ -591,6 +812,79 @@ class HeteroFlowActorCritic(nn.Module):
         )
         scores = self.actor_score(torch.tanh(u)).squeeze(-1)
         return scores, u
+
+    def score_all_actions(
+        self, graph: HeteroGraphInput
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """统一计算全图所有流的 KEEP、CANCEL 与候选 ROUTE logits，供单图推理与合批超图前向共享。"""
+        h_flow, h_path, _, demand_edge_ctx, x_demand = (
+            self.actor_encoder.encode_with_demand_ctx(graph)
+        )
+        num_flows = h_flow.shape[0]
+        device = h_flow.device
+        if num_flows == 0:
+            empty = h_flow.new_zeros((0,))
+            empty_u = h_flow.new_zeros((0, self.hidden_dim))
+            return empty, empty, empty, empty_u
+
+        h_flow_norm = self.actor_flow_norm(h_flow)
+        keep_base = self.actor_keep_head(h_flow_norm).squeeze(-1)
+        cancel_base = self.actor_cancel_head(h_flow_norm).squeeze(-1)
+        owner = graph.path_owner_flow.to(device)
+        if h_path.shape[0] > 0:
+            path_scores_all, path_u = self.score_paths(h_flow[owner], h_path)
+        else:
+            path_scores_all = h_flow.new_zeros((0,))
+            path_u = h_flow.new_zeros((0, self.hidden_dim))
+
+        if not self.enable_unified_head:
+            return keep_base, cancel_base, path_scores_all, path_u
+
+        d_flow = graph.demand_flow_idx.to(device)
+        if demand_edge_ctx.shape[0] > 0 and x_demand.shape[0] == demand_edge_ctx.shape[0]:
+            srv_ctx = _pool_held_demand_ctx(
+                demand_edge_ctx, d_flow, x_demand[:, 0] > 0.5, num_flows, self.hidden_dim
+            )
+            tar_ctx = _pool_held_demand_ctx(
+                demand_edge_ctx, d_flow, x_demand[:, 1] > 0.5, num_flows, self.hidden_dim
+            )
+        else:
+            srv_ctx = h_flow.new_zeros((num_flows, self.hidden_dim))
+            tar_ctx = h_flow.new_zeros((num_flows, self.hidden_dim))
+
+        if h_path.shape[0] > 0:
+            x_path = graph.path_features.to(device)
+            legacy_obs = bool(getattr(graph, "legacy_observability", False))
+            if not legacy_obs and x_path.shape[1] >= HETERO_PATH_DIM:
+                feas_mask = x_path[:, 14] > 0.5
+                if bool(feas_mask.any()):
+                    cand_ctx = self.actor_post_cand_pool(
+                        h_path[feas_mask], owner[feas_mask], num_flows
+                    )
+                else:
+                    cand_ctx = h_flow.new_zeros((num_flows, self.hidden_dim))
+            else:
+                cand_ctx = self.actor_post_cand_pool(h_path, owner, num_flows)
+        else:
+            cand_ctx = h_flow.new_zeros((num_flows, self.hidden_dim))
+
+        comp_tri = torch.cat([srv_ctx, tar_ctx, cand_ctx], dim=-1)
+        act_in = torch.cat([h_flow, comp_tri], dim=-1)
+        h_keep = self.actor_keep_act_norm(self.actor_keep_act_proj(act_in))
+        h_cancel = self.actor_cancel_act_norm(self.actor_cancel_act_proj(act_in))
+        keep_uni, _ = self.score_paths(h_flow, h_keep)
+        cancel_uni, _ = self.score_paths(h_flow, h_cancel)
+        keep_all = (
+            keep_base
+            + self.actor_keep_uni_scale * keep_uni
+            + self.actor_keep_ctx_head(comp_tri).squeeze(-1)
+        )
+        cancel_all = (
+            cancel_base
+            + self.actor_cancel_uni_scale * cancel_uni
+            + self.actor_cancel_ctx_head(comp_tri).squeeze(-1)
+        )
+        return keep_all, cancel_all, path_scores_all, path_u
 
     def value(self, graph: HeteroGraphInput) -> torch.Tensor:
         """在随机排列抽取前评价轮首全网状态价值 V_varphi^beta(S_n)。"""
@@ -628,21 +922,16 @@ class HeteroFlowActorCritic(nn.Module):
             and graph.flow_features.shape[0] > 4
         ):
             graph, flow_index = extract_local_actor_subgraph(graph, flow_index)
-        h_flow, h_path, _ = self.actor_encoder.encode(graph)
-        device = h_flow.device
-        hf = h_flow[flow_index]
-        hf_norm = self.actor_flow_norm(hf)
-        logit_parts = [self.actor_keep_head(hf_norm)]
+        keep_all, cancel_all, path_scores_all, _ = self.score_all_actions(graph)
+        device = keep_all.device
+        logit_parts = [keep_all[flow_index : flow_index + 1]]
         if graph.has_cancel[flow_index]:
-            logit_parts.append(self.actor_cancel_head(hf_norm))
+            logit_parts.append(cancel_all[flow_index : flow_index + 1])
 
         owner = graph.path_owner_flow.to(device)
         path_mask = owner == flow_index
         if path_mask.any():
-            h_path_f = h_path[path_mask]
-            hf_rep = hf.unsqueeze(0).expand(h_path_f.shape[0], -1)
-            path_scores, _ = self.score_paths(hf_rep, h_path_f)
-            logit_parts.append(path_scores)
+            logit_parts.append(path_scores_all[path_mask])
 
         logits = torch.cat(logit_parts, dim=0)
         if prior_bonus != 0.0 and 0 <= prior_slot < logits.shape[0]:
@@ -770,6 +1059,9 @@ def build_actor_critic(
     *,
     ablate_share: bool = False,
     ablate_port: bool = False,
+    enable_alt_pool: bool = True,
+    enable_bottleneck_pool: bool = True,
+    enable_unified_head: bool = True,
 ) -> HeteroFlowActorCritic:
     """统一模型工厂：按架构名创建 R3 双通路异构图或 R2 无关系注意力图模型。"""
     if arch not in ("r3_hetero", "r2_attention"):
@@ -779,4 +1071,7 @@ def build_actor_critic(
         arch=arch,
         ablate_share=ablate_share,
         ablate_port=ablate_port,
+        enable_alt_pool=enable_alt_pool,
+        enable_bottleneck_pool=enable_bottleneck_pool,
+        enable_unified_head=enable_unified_head,
     )
