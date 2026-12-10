@@ -1574,7 +1574,7 @@ class RoundGraphCache:
             and os.environ.get("LEO_DISABLE_CPP_GRAPH") != "1"
             and self.cur_flow_features.device.type == "cpu"
         ):
-            # 若上游经由切片或非常规构建产生非连续张量，仅在必要时转为 C 连续
+            # 将只读特征与索引张量转为零拷贝连续 numpy 视图供 C++17 PEP 3118 缓冲接口直接读取
             xf = self.cur_flow_features.contiguous()
             xp = self.cur_path_features.contiguous()
             xe = self.cur_edge_features.contiguous()
@@ -1595,9 +1595,9 @@ class RoundGraphCache:
 
             cpp_out = _graph_fast.slice_local_substep_cpp(
                 int(flow_index),
-                xf, xp, xe, xt, xd,
-                po, ps, pep, pee, ped, pef,
-                df, de, et, pm, ad, ape,
+                xf.numpy(), xp.numpy(), xe.numpy(), xt.numpy(), xd.numpy(),
+                po.numpy(), ps.numpy(), pep.numpy(), pee.numpy(), ped.numpy(), pef.numpy(),
+                df.numpy(), de.numpy(), et.numpy(), pm.numpy(), ad.numpy(), ape.numpy(),
             )
             if len(cpp_out) == 1:
                 only_idx = cpp_out[0]

@@ -1314,7 +1314,7 @@ PyObject* py_build_round_graph(PyObject* /*self*/, PyObject* args) {
     const int32_t* f_src = b_fsrc.i32();
     const int32_t* f_dst = b_fdst.i32();
     const uint8_t* f_ever = b_fever.u8();
-    const uint8_t* f_acted = b_facted.u8();
+    (void)b_facted;
     const double* f_rem = b_frem.f64();
     const double* f_tot = b_ftot.f64();
     const double* f_rate = b_frate.f64();
