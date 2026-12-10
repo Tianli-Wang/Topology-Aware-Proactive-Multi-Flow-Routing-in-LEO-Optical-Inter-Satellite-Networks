@@ -2279,6 +2279,171 @@ def test_p1_physical_time_gae_invariance_and_event_warmup_diagnostics(tmp_path):
         assert "mean_active_flows_per_active_event" in row
 
 
+def test_cpp_r3_actor_infer_equivalence_and_cache_invalidation():
+    """校验 C++17 R3 Actor 推理在全开关组合、空图边界与权重热更新下的数值精确等价性（< 1e-5）。"""
+    import itertools
+    import os
+    from leo_routing.learning.graph import (
+        HETERO_DEMAND_DIM,
+        HETERO_EDGE_DIM,
+        HETERO_FLOW_DIM,
+        HETERO_GLOBAL_DIM,
+        HETERO_PATH_DIM,
+        HETERO_PATH_EDGE_DIM,
+        HETERO_TERMINAL_DIM,
+        HeteroGraphInput,
+    )
+    from leo_routing.learning.hetero_model import HeteroFlowActorCritic, has_cpp_r3_actor
+
+    if not has_cpp_r3_actor():
+        pytest.skip("r3_actor_infer C++17 extension not built in this environment")
+
+    def _build_synth_graph(seed: int, *, empty_demands: bool = False, empty_paths: bool = False) -> HeteroGraphInput:
+        gen = torch.Generator().manual_seed(seed)
+        num_flows = 6
+        num_edges = 9
+        num_terms = 8
+        num_paths = 0 if empty_paths else 14
+        num_demands = 0 if empty_demands else 12
+        edge_terms = torch.tensor(
+            [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [0, 3], [2, 5]],
+            dtype=torch.long,
+        )
+        x_flow = torch.randn((num_flows, HETERO_FLOW_DIM), generator=gen, dtype=torch.float32)
+        x_path = torch.randn((num_paths, HETERO_PATH_DIM), generator=gen, dtype=torch.float32)
+        if num_paths > 0:
+            x_path[:, 14] = torch.where(
+                torch.rand((num_paths,), generator=gen) > 0.25,
+                torch.ones((num_paths,)),
+                torch.zeros((num_paths,)),
+            )
+            # 保证每个流至少有多个路径及部分单路径，覆盖单/多组极值池化分支
+            owner_flow = torch.tensor([0, 0, 0, 1, 1, 2, 3, 3, 3, 3, 4, 4, 5, 5][:num_paths], dtype=torch.long)
+            path_slot = torch.arange(2, 2 + num_paths, dtype=torch.long)
+        else:
+            owner_flow = torch.zeros((0,), dtype=torch.long)
+            path_slot = torch.zeros((0,), dtype=torch.long)
+        x_edge = torch.randn((num_edges, HETERO_EDGE_DIM), generator=gen, dtype=torch.float32)
+        x_term = torch.randn((num_terms, HETERO_TERMINAL_DIM), generator=gen, dtype=torch.float32)
+        if num_demands > 0:
+            d_flow = torch.tensor([0, 0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5], dtype=torch.long)
+            d_edge = torch.tensor([0, 1, 7, 1, 2, 3, 0, 8, 2, 5, 4, 6], dtype=torch.long)
+            x_dem = torch.zeros((num_demands, HETERO_DEMAND_DIM), dtype=torch.float32)
+            x_dem[:6, 0] = 1.0
+            x_dem[3:9, 1] = 1.0
+            x_dem[:, 2:] = torch.randn((num_demands, HETERO_DEMAND_DIM - 2), generator=gen, dtype=torch.float32)
+        else:
+            d_flow = torch.zeros((0,), dtype=torch.long)
+            d_edge = torch.zeros((0,), dtype=torch.long)
+            x_dem = torch.zeros((0, HETERO_DEMAND_DIM), dtype=torch.float32)
+
+        if num_paths > 0 and num_demands > 0:
+            pe_path = torch.tensor([0, 0, 1, 2, 3, 4, 6, 7, 8, 10, 12, 13], dtype=torch.long)
+            pe_demand = torch.tensor([0, 1, 2, 0, 3, 4, 6, 7, 6, 8, 10, 11], dtype=torch.long)
+            pe_edge = d_edge[pe_demand]
+            pe_feat = torch.randn((pe_path.shape[0], HETERO_PATH_EDGE_DIM), generator=gen, dtype=torch.float32)
+        else:
+            pe_path = torch.zeros((0,), dtype=torch.long)
+            pe_edge = torch.zeros((0,), dtype=torch.long)
+            pe_demand = torch.zeros((0,), dtype=torch.long)
+            pe_feat = torch.zeros((0, HETERO_PATH_EDGE_DIM), dtype=torch.float32)
+
+        return HeteroGraphInput(
+            flow_features=x_flow,
+            path_features=x_path,
+            edge_features=x_edge,
+            terminal_features=x_term,
+            global_features=torch.zeros((HETERO_GLOBAL_DIM,), dtype=torch.float32),
+            flow_ids=tuple(range(1, num_flows + 1)),
+            actions=tuple((Action(ActionKind.KEEP),) * (2 + int((owner_flow == f).sum())) for f in range(num_flows)),
+            path_owner_flow=owner_flow,
+            path_action_slot=path_slot,
+            pe_path_idx=pe_path,
+            pe_edge_idx=pe_edge,
+            pe_demand_idx=pe_demand,
+            pe_features=pe_feat,
+            demand_flow_idx=d_flow,
+            demand_edge_idx=d_edge,
+            edge_terminal_idx=edge_terms,
+            flow_counts=torch.zeros((3,), dtype=torch.float32),
+            has_cancel=(True, False, True, False, True, False),
+            demand_features=x_dem,
+        )
+
+    def _torch_logits(model: HeteroFlowActorCritic, g: HeteroGraphInput, fid: int, mask: torch.Tensor, **kw) -> torch.Tensor:
+        prev = os.environ.get("LEO_DISABLE_CPP_ACTOR")
+        os.environ["LEO_DISABLE_CPP_ACTOR"] = "1"
+        try:
+            with torch.no_grad():
+                return model.masked_distribution(g, fid, mask, **kw).logits
+        finally:
+            if prev is None:
+                os.environ.pop("LEO_DISABLE_CPP_ACTOR", None)
+            else:
+                os.environ["LEO_DISABLE_CPP_ACTOR"] = prev
+
+    g_std = _build_synth_graph(101)
+    g_no_dem = _build_synth_graph(102, empty_demands=True)
+    g_no_path = _build_synth_graph(103, empty_paths=True)
+
+    # 1. 遍历全部 32 组 R3 结构开关组合及两档 hidden_dim，同时核验局部子图与全图直入路径
+    max_diff = 0.0
+    for h_dim in (16, 64):
+        combos = (
+            list(itertools.product((False, True), repeat=5))
+            if h_dim == 16
+            else [(False, False, True, True, True), (True, True, False, False, False)]
+        )
+        for ab_s, ab_p, alt_p, bot_p, uni_h in combos:
+            torch.manual_seed(77 + h_dim)
+            model = HeteroFlowActorCritic(
+                h_dim,
+                arch="r3_hetero",
+                ablate_share=ab_s,
+                ablate_port=ab_p,
+                enable_alt_pool=alt_p,
+                enable_bottleneck_pool=bot_p,
+                enable_unified_head=uni_h,
+            )
+            model.eval()
+            for g in (g_std, g_no_dem, g_no_path):
+                for fid in (0, 1, 2):  # 覆盖 has_cancel=True/False 及单路径流
+                    n_acts = 1 + (1 if g.has_cancel[fid] else 0) + int((g.path_owner_flow == fid).sum())
+                    mask = torch.ones((n_acts,), dtype=torch.bool)
+                    for is_loc in (False, True):
+                        with torch.no_grad():
+                            l_cpp = model.masked_distribution(g, fid, mask, _is_local=is_loc).logits
+                        l_pt = _torch_logits(model, g, fid, mask, _is_local=is_loc)
+                        diff = float((l_cpp - l_pt).abs().max().item())
+                        max_diff = max(max_diff, diff)
+                        assert diff < 1e-5, f"mismatch diff={diff} for h={h_dim}, flags={(ab_s, ab_p, alt_p, bot_p, uni_h)}"
+
+    # 2. 校验 load_state_dict 与原位张量修改（mul_）立即使 C++ 权重缓存失效
+    torch.manual_seed(99)
+    m_cache = HeteroFlowActorCritic(32, arch="r3_hetero")
+    m_cache.eval()
+    mask0 = torch.ones((1 + 1 + 3,), dtype=torch.bool)
+    with torch.no_grad():
+        _ = m_cache.masked_distribution(g_std, 0, mask0, _is_local=True)
+
+    # load_state_dict 切换权重后重测
+    new_sd = {k: (v * 0.63 + 0.05 if v.ndim >= 1 else v * 0.5) for k, v in m_cache.state_dict().items()}
+    m_cache.load_state_dict(new_sd)
+    with torch.no_grad():
+        l_cpp_sd = m_cache.masked_distribution(g_std, 0, mask0, _is_local=True).logits
+    l_pt_sd = _torch_logits(m_cache, g_std, 0, mask0, _is_local=True)
+    assert float((l_cpp_sd - l_pt_sd).abs().max().item()) < 1e-5
+
+    # 原位缩放 Actor 权重后无需调用 load_state_dict 也必须自动感知版本号变更
+    with torch.no_grad():
+        m_cache.actor_score.weight.mul_(0.37)
+        l_cpp_inp = m_cache.masked_distribution(g_std, 0, mask0, _is_local=True).logits
+    l_pt_inp = _torch_logits(m_cache, g_std, 0, mask0, _is_local=True)
+    assert float((l_cpp_inp - l_pt_inp).abs().max().item()) < 1e-5
+    assert max_diff < 1e-5
+
+
+
 
 
 

@@ -11,9 +11,20 @@
 from __future__ import annotations
 
 import math
+import os
 import torch
 from torch import nn
 from torch.distributions import Categorical
+
+try:
+    from . import r3_actor_infer as _r3_actor_infer
+except ImportError:  # pragma: no cover - 未编译 C++ 扩展时自动回退 PyTorch 前向
+    _r3_actor_infer = None
+
+
+def has_cpp_r3_actor() -> bool:
+    """返回当前环境是否已成功加载 C++17 R3 Actor 推理加速扩展。"""
+    return _r3_actor_infer is not None
 
 from .graph import (
     HETERO_DEMAND_DIM,
@@ -886,6 +897,164 @@ class HeteroFlowActorCritic(nn.Module):
             self.critic_flow_comp_head[-1].weight.mul_(0.05)
             self.critic_flow_comp_head[-1].bias.zero_()
 
+        # C++17 单流焦点推理权重句柄与版本缓存（权重任何变动自动重建，不影响 PyTorch 训练语义）
+        self._cpp_actor_capsule = None
+        self._cpp_actor_ver: tuple[int, ...] | None = None
+        self._cpp_actor_empty_dem = None
+
+    def _invalidate_cpp_actor_cache(self) -> None:
+        """清除已缓存的 C++17 R3 Actor 权重句柄，强制下次推理前重建。"""
+        self._cpp_actor_capsule = None
+        self._cpp_actor_ver = None
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """加载权重后立即失效 C++17 Actor 权重缓存，保证热更新与多轮采样绝对一致。"""
+        res = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        self._invalidate_cpp_actor_cache()
+        return res
+
+    def train(self, mode: bool = True):
+        """切换训练/评估模式时清理或按需重同步 C++17 推理权重缓存。"""
+        if mode:
+            self._invalidate_cpp_actor_cache()
+        return super().train(mode)
+
+    def _collect_cpp_actor_spec(self) -> tuple[dict[str, object], tuple[int, ...]]:
+        """提取 C++17 R3 Actor 所需的连续 FP32 权重视图字典与全部底层张量版本号。"""
+        assert isinstance(self.actor_encoder, HeteroDualPathEncoder)
+        enc = self.actor_encoder
+        weights: dict[str, object] = {}
+        versions: list[int] = []
+
+        def _add_tensor(key: str, tensor: torch.Tensor) -> None:
+            versions.append(int(tensor._version))
+            weights[key] = tensor.detach().contiguous().numpy()
+
+        def _add_mlp(prefix: str, seq: nn.Sequential) -> None:
+            _add_tensor(f"{prefix}.0.weight", seq[0].weight)
+            if seq[0].bias is not None:
+                _add_tensor(f"{prefix}.0.bias", seq[0].bias)
+            _add_tensor(f"{prefix}.2.weight", seq[2].weight)
+            if seq[2].bias is not None:
+                _add_tensor(f"{prefix}.2.bias", seq[2].bias)
+
+        def _add_ln(prefix: str, ln: nn.LayerNorm) -> None:
+            _add_tensor(f"{prefix}.weight", ln.weight)
+            _add_tensor(f"{prefix}.bias", ln.bias)
+
+        def _add_pool(prefix: str, pool: _ExtremumAttnResidualPool) -> None:
+            _add_tensor(f"{prefix}.attn_score.weight", pool.attn_score.weight)
+            _add_mlp(f"{prefix}.res_proj", pool.res_proj)
+
+        _add_mlp("actor_encoder.path_init", enc.path_init)
+        _add_ln("actor_encoder.norm_path_init", enc.norm_path_init)
+        _add_pool("actor_encoder.flow_pool_ext", enc.flow_pool_ext)
+        _add_mlp("actor_encoder.phi_f", enc.phi_f)
+        _add_ln("actor_encoder.norm_flow", enc.norm_flow)
+        _add_mlp("actor_encoder.phi_z", enc.phi_z)
+        _add_pool("actor_encoder.demand_pool_ext", enc.demand_pool_ext)
+        _add_mlp("actor_encoder.phi_d", enc.phi_d)
+        _add_ln("actor_encoder.norm_demand", enc.norm_demand)
+        _add_mlp("actor_encoder.phi_s", enc.phi_s)
+        _add_mlp("actor_encoder.phi_c", enc.phi_c)
+        _add_mlp("actor_encoder.phi_r", enc.phi_r)
+        _add_ln("actor_encoder.norm_edge_ctx", enc.norm_edge_ctx)
+        _add_pool("actor_encoder.hop_pool_ext", enc.hop_pool_ext)
+        _add_mlp("actor_encoder.phi_p", enc.phi_p)
+        _add_ln("actor_encoder.norm_path", enc.norm_path)
+
+        _add_ln("actor_flow_norm", self.actor_flow_norm)
+        _add_ln("actor_path_norm", self.actor_path_norm)
+        _add_tensor("actor_w_flow.weight", self.actor_w_flow.weight)
+        _add_tensor("actor_w_flow.bias", self.actor_w_flow.bias)
+        _add_tensor("actor_w_path.weight", self.actor_w_path.weight)
+        _add_tensor("actor_score.weight", self.actor_score.weight)
+        _add_mlp("actor_keep_head", self.actor_keep_head)
+        _add_mlp("actor_cancel_head", self.actor_cancel_head)
+
+        if self.enable_unified_head:
+            _add_pool("actor_post_cand_pool", self.actor_post_cand_pool)
+            _add_mlp("actor_keep_act_proj", self.actor_keep_act_proj)
+            _add_ln("actor_keep_act_norm", self.actor_keep_act_norm)
+            _add_mlp("actor_keep_ctx_head", self.actor_keep_ctx_head)
+            versions.append(int(self.actor_keep_uni_scale._version))
+            weights["actor_keep_uni_scale"] = float(self.actor_keep_uni_scale.detach().item())
+            _add_mlp("actor_cancel_act_proj", self.actor_cancel_act_proj)
+            _add_ln("actor_cancel_act_norm", self.actor_cancel_act_norm)
+            _add_mlp("actor_cancel_ctx_head", self.actor_cancel_ctx_head)
+            versions.append(int(self.actor_cancel_uni_scale._version))
+            weights["actor_cancel_uni_scale"] = float(self.actor_cancel_uni_scale.detach().item())
+
+        return weights, tuple(versions)
+
+    def _try_cpp_actor_logits(
+        self, graph: HeteroGraphInput, flow_index: int
+    ) -> torch.Tensor | None:
+        """在满足无梯度 CPU FP32 R3 条件时调用 C++17 单流焦点前向，否则平滑回退 PyTorch。"""
+        if (
+            _r3_actor_infer is None
+            or os.environ.get("LEO_DISABLE_CPP_ACTOR") == "1"
+            or torch.is_grad_enabled()
+            or self.training
+            or self.arch != "r3_hetero"
+            or getattr(graph, "legacy_observability", False)
+        ):
+            return None
+        w_ref = self.actor_score.weight
+        if (
+            w_ref.device.type != "cpu"
+            or w_ref.dtype != torch.float32
+            or graph.flow_features.device.type != "cpu"
+            or graph.flow_features.dtype != torch.float32
+            or graph.flow_features.shape[1] != HETERO_FLOW_DIM
+            or (graph.path_features.shape[0] > 0 and graph.path_features.shape[1] != HETERO_PATH_DIM)
+            or (graph.edge_features.shape[0] > 0 and graph.edge_features.shape[1] != HETERO_EDGE_DIM)
+            or (graph.terminal_features.shape[0] > 0 and graph.terminal_features.shape[1] != HETERO_TERMINAL_DIM)
+        ):
+            return None
+
+        # 核验权重版本号，发生任意参数加载/原位修改后即刻刷新 C++ 权重副本
+        weights_dict, cur_ver = self._collect_cpp_actor_spec()
+        if self._cpp_actor_capsule is None or self._cpp_actor_ver != cur_ver:
+            self._cpp_actor_capsule = _r3_actor_infer.create_actor_weights(
+                weights_dict,
+                self.hidden_dim,
+                self.ablate_share,
+                self.ablate_port,
+                self.enable_alt_pool,
+                self.enable_bottleneck_pool,
+                self.enable_unified_head,
+            )
+            self._cpp_actor_ver = cur_ver
+
+        x_demand = getattr(graph, "demand_features", None)
+        if x_demand is None:
+            if self._cpp_actor_empty_dem is None:
+                self._cpp_actor_empty_dem = torch.zeros((0, HETERO_DEMAND_DIM), dtype=torch.float32)
+            x_demand = self._cpp_actor_empty_dem
+        elif x_demand.device.type != "cpu" or x_demand.dtype != torch.float32:
+            return None
+
+        logits_list = _r3_actor_infer.infer_flow_logits(
+            self._cpp_actor_capsule,
+            int(flow_index),
+            bool(graph.has_cancel[flow_index]),
+            graph.flow_features.contiguous().numpy(),
+            graph.path_features.contiguous().numpy(),
+            graph.edge_features.contiguous().numpy(),
+            graph.terminal_features.contiguous().numpy(),
+            graph.path_owner_flow.contiguous().numpy(),
+            graph.pe_path_idx.contiguous().numpy(),
+            graph.pe_edge_idx.contiguous().numpy(),
+            graph.pe_demand_idx.contiguous().numpy(),
+            graph.pe_features.contiguous().numpy(),
+            graph.demand_flow_idx.contiguous().numpy(),
+            graph.demand_edge_idx.contiguous().numpy(),
+            graph.edge_terminal_idx.contiguous().numpy(),
+            x_demand.contiguous().numpy(),
+        )
+        return torch.tensor(logits_list, dtype=torch.float32)
+
     def actor_output_layers(self) -> tuple[nn.Linear, ...]:
         """返回需要配合残差先验做初始幅值缩放的所有 Actor 末层线性投影。"""
         return (
@@ -1022,18 +1191,21 @@ class HeteroFlowActorCritic(nn.Module):
             and graph.flow_features.shape[0] > 4
         ):
             graph, flow_index = extract_local_actor_subgraph(graph, flow_index)
-        keep_all, cancel_all, path_scores_all, _ = self.score_all_actions(graph)
-        device = keep_all.device
-        logit_parts = [keep_all[flow_index : flow_index + 1]]
-        if graph.has_cancel[flow_index]:
-            logit_parts.append(cancel_all[flow_index : flow_index + 1])
+        logits = self._try_cpp_actor_logits(graph, flow_index)
+        if logits is None:
+            keep_all, cancel_all, path_scores_all, _ = self.score_all_actions(graph)
+            device = keep_all.device
+            logit_parts = [keep_all[flow_index : flow_index + 1]]
+            if graph.has_cancel[flow_index]:
+                logit_parts.append(cancel_all[flow_index : flow_index + 1])
 
-        owner = graph.path_owner_flow.to(device)
-        path_mask = owner == flow_index
-        if path_mask.any():
-            logit_parts.append(path_scores_all[path_mask])
+            owner = graph.path_owner_flow.to(device)
+            path_mask = owner == flow_index
+            if path_mask.any():
+                logit_parts.append(path_scores_all[path_mask])
 
-        logits = torch.cat(logit_parts, dim=0)
+            logits = torch.cat(logit_parts, dim=0)
+        device = logits.device
         if prior_bonus != 0.0 and 0 <= prior_slot < logits.shape[0]:
             # 在基线参考动作槽注入先验偏置 β0，实现基线引导的残差策略分布
             logits = logits.clone()

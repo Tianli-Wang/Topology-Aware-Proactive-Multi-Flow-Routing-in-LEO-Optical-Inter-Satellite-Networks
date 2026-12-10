@@ -41,6 +41,11 @@ extra_compile_args = (
     if sys.platform == "win32"
     else ["-O3", "-std=c++17", "-fvisibility=hidden"]
 )
+actor_compile_args = (
+    ["/O2", "/std:c++17", "/utf-8"]
+    if sys.platform == "win32"
+    else ["-O3", "-std=c++17", "-fvisibility=hidden", "-march=native"]
+)
 
 ext_modules = [
     Extension(
@@ -48,7 +53,13 @@ ext_modules = [
         sources=["src/leo_routing/core/btrdr_search.cpp"],
         language="c++",
         extra_compile_args=extra_compile_args,
-    )
+    ),
+    Extension(
+        name="leo_routing.learning.r3_actor_infer",
+        sources=["src/leo_routing/learning/r3_actor_infer.cpp"],
+        language="c++",
+        extra_compile_args=actor_compile_args,
+    ),
 ]
 
 setup(
