@@ -77,7 +77,10 @@ struct LinearParam {
     int out_dim = 0;
     int in_dim = 0;
     bool has_bias = false;
+    // out_dim == 1 时保留 [in_dim] 行向量；out_dim > 1 时预转置为 [in_dim, out_dim]，
+    // 使 x @ W^T 按输出通道并置累加，在严格 IEEE-754 下触发 AVX-512/AVX2 FMA 向量化。
     std::vector<float> weight;
+    std::vector<float> weight_t;
     std::vector<float> bias;
 };
 
@@ -190,6 +193,17 @@ bool load_linear(PyObject* dict, const char* prefix, int in_dim, int out_dim, bo
     if (!read_f32_array(dict, w_key.c_str(), p.weight, static_cast<int64_t>(in_dim) * out_dim)) {
         return false;
     }
+    if (out_dim > 1) {
+        p.weight_t.resize(static_cast<size_t>(in_dim) * out_dim);
+        for (int o = 0; o < out_dim; ++o) {
+            const float* src_row = p.weight.data() + static_cast<size_t>(o) * in_dim;
+            for (int i = 0; i < in_dim; ++i) {
+                p.weight_t[static_cast<size_t>(i) * out_dim + o] = src_row[i];
+            }
+        }
+    } else {
+        p.weight_t.clear();
+    }
     if (has_bias) {
         std::string b_key = std::string(prefix) + ".bias";
         if (!read_f32_array(dict, b_key.c_str(), p.bias, out_dim)) {
@@ -224,48 +238,77 @@ bool load_ext_pool(PyObject* dict, const char* prefix, int hid_dim, ExtremumPool
            load_mlp(dict, r_prefix.c_str(), 2 * hid_dim, hid_dim, hid_dim, false, ep.res_proj);
 }
 
-// ---------------------------------------------------------------------------
-// 核心连续内存向量计算原语（针对 hidden_dim=64 等小矩阵自动向量化）
-// ---------------------------------------------------------------------------
+// 4 路展开点积：打断单累加器标量 FMA 延迟链，用于 out_dim == 1 等标量归约
 inline float dot_f32(const float* __restrict a, const float* __restrict b, int n) noexcept {
-    float acc = 0.0f;
-    for (int i = 0; i < n; ++i) {
-        acc += a[i] * b[i];
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
     }
-    return acc;
+    float tail = 0.0f;
+    for (; i < n; ++i) {
+        tail += a[i] * b[i];
+    }
+    return (s0 + s1) + (s2 + s3) + tail;
+}
+
+// 预转置向量化累加核：y[o] += x[i] * W^T[i, o]（各输出通道彼此无关，可直接 AVX-512 向量化）
+inline void accum_segment_wt(
+    const float* __restrict x, int len,
+    const float* __restrict wt, int out_d,
+    float* __restrict y
+) noexcept {
+    for (int i = 0; i < len; ++i) {
+        const float xi = x[i];
+        const float* __restrict row = wt + static_cast<size_t>(i) * out_d;
+        for (int o = 0; o < out_d; ++o) {
+            y[o] += xi * row[o];
+        }
+    }
 }
 
 // 单行线性层：y = x * W^T (+ b)
 inline void linear_row(const LinearParam& p, const float* __restrict x, float* __restrict y) noexcept {
     const int in_d = p.in_dim;
     const int out_d = p.out_dim;
-    const float* __restrict w = p.weight.data();
-    const float* __restrict b = p.has_bias ? p.bias.data() : nullptr;
-    for (int o = 0; o < out_d; ++o) {
-        float s = b ? b[o] : 0.0f;
-        s += dot_f32(x, w + static_cast<size_t>(o) * in_d, in_d);
-        y[o] = s;
+    if (out_d == 1) {
+        float s = p.has_bias ? p.bias[0] : 0.0f;
+        y[0] = s + dot_f32(x, p.weight.data(), in_d);
+        return;
     }
+    if (p.has_bias) {
+        std::copy(p.bias.data(), p.bias.data() + out_d, y);
+    } else {
+        std::fill(y, y + out_d, 0.0f);
+    }
+    accum_segment_wt(x, in_d, p.weight_t.data(), out_d, y);
 }
 
-// 两段拼接线性输入求和等价形式：y = x1 * W1^T + x2 * W2^T (+ b)（避免多余拷贝）
+// 两段拼接线性输入求和等价形式（避免多余拷贝且全程走预转置 SIMD 通道）
 inline void linear_row_cat2(
     const LinearParam& p,
     const float* __restrict x1, int d1,
     const float* __restrict x2, int d2,
     float* __restrict y
 ) noexcept {
-    const int in_d = p.in_dim;
     const int out_d = p.out_dim;
-    const float* __restrict w = p.weight.data();
-    const float* __restrict b = p.has_bias ? p.bias.data() : nullptr;
-    for (int o = 0; o < out_d; ++o) {
-        const float* __restrict row = w + static_cast<size_t>(o) * in_d;
-        float s = b ? b[o] : 0.0f;
-        s += dot_f32(x1, row, d1);
-        s += dot_f32(x2, row + d1, d2);
-        y[o] = s;
+    if (out_d == 1) {
+        const float* __restrict w = p.weight.data();
+        float s = p.has_bias ? p.bias[0] : 0.0f;
+        y[0] = s + dot_f32(x1, w, d1) + dot_f32(x2, w + d1, d2);
+        return;
     }
+    if (p.has_bias) {
+        std::copy(p.bias.data(), p.bias.data() + out_d, y);
+    } else {
+        std::fill(y, y + out_d, 0.0f);
+    }
+    const float* wt = p.weight_t.data();
+    accum_segment_wt(x1, d1, wt, out_d, y);
+    accum_segment_wt(x2, d2, wt + static_cast<size_t>(d1) * out_d, out_d, y);
 }
 
 inline void linear_row_cat3(
@@ -275,18 +318,22 @@ inline void linear_row_cat3(
     const float* __restrict x3, int d3,
     float* __restrict y
 ) noexcept {
-    const int in_d = p.in_dim;
     const int out_d = p.out_dim;
-    const float* __restrict w = p.weight.data();
-    const float* __restrict b = p.has_bias ? p.bias.data() : nullptr;
-    for (int o = 0; o < out_d; ++o) {
-        const float* __restrict row = w + static_cast<size_t>(o) * in_d;
-        float s = b ? b[o] : 0.0f;
-        s += dot_f32(x1, row, d1);
-        s += dot_f32(x2, row + d1, d2);
-        s += dot_f32(x3, row + d1 + d2, d3);
-        y[o] = s;
+    if (out_d == 1) {
+        const float* __restrict w = p.weight.data();
+        float s = p.has_bias ? p.bias[0] : 0.0f;
+        y[0] = s + dot_f32(x1, w, d1) + dot_f32(x2, w + d1, d2) + dot_f32(x3, w + d1 + d2, d3);
+        return;
     }
+    if (p.has_bias) {
+        std::copy(p.bias.data(), p.bias.data() + out_d, y);
+    } else {
+        std::fill(y, y + out_d, 0.0f);
+    }
+    const float* wt = p.weight_t.data();
+    accum_segment_wt(x1, d1, wt, out_d, y);
+    accum_segment_wt(x2, d2, wt + static_cast<size_t>(d1) * out_d, out_d, y);
+    accum_segment_wt(x3, d3, wt + static_cast<size_t>(d1 + d2) * out_d, out_d, y);
 }
 
 inline void linear_row_cat4(
@@ -297,19 +344,24 @@ inline void linear_row_cat4(
     const float* __restrict x4, int d4,
     float* __restrict y
 ) noexcept {
-    const int in_d = p.in_dim;
     const int out_d = p.out_dim;
-    const float* __restrict w = p.weight.data();
-    const float* __restrict b = p.has_bias ? p.bias.data() : nullptr;
-    for (int o = 0; o < out_d; ++o) {
-        const float* __restrict row = w + static_cast<size_t>(o) * in_d;
-        float s = b ? b[o] : 0.0f;
-        s += dot_f32(x1, row, d1);
-        s += dot_f32(x2, row + d1, d2);
-        s += dot_f32(x3, row + d1 + d2, d3);
-        s += dot_f32(x4, row + d1 + d2 + d3, d4);
-        y[o] = s;
+    if (out_d == 1) {
+        const float* __restrict w = p.weight.data();
+        float s = p.has_bias ? p.bias[0] : 0.0f;
+        y[0] = s + dot_f32(x1, w, d1) + dot_f32(x2, w + d1, d2)
+                 + dot_f32(x3, w + d1 + d2, d3) + dot_f32(x4, w + d1 + d2 + d3, d4);
+        return;
     }
+    if (p.has_bias) {
+        std::copy(p.bias.data(), p.bias.data() + out_d, y);
+    } else {
+        std::fill(y, y + out_d, 0.0f);
+    }
+    const float* wt = p.weight_t.data();
+    accum_segment_wt(x1, d1, wt, out_d, y);
+    accum_segment_wt(x2, d2, wt + static_cast<size_t>(d1) * out_d, out_d, y);
+    accum_segment_wt(x3, d3, wt + static_cast<size_t>(d1 + d2) * out_d, out_d, y);
+    accum_segment_wt(x4, d4, wt + static_cast<size_t>(d1 + d2 + d3) * out_d, out_d, y);
 }
 
 // 两层 LeakyReLU(0.1) MLP
@@ -487,6 +539,27 @@ struct InferScratch {
     std::vector<int> flow_seen_stamp;
     int stamp = 1;
 
+    // 原先在 py_infer_flow_logits 栈内反复创建的变长缓冲统一收归 InferScratch，实现零 malloc 热路径
+    std::vector<int> feas_indices;
+    std::vector<float> path_scores;
+    std::vector<float> own_hp;
+    std::vector<const float*> feas_ptrs;
+    std::vector<float> h_act;
+    std::vector<int> sel_m;
+    std::vector<float> z_inputs_buf;
+    std::vector<int> dem_to_need_slot;
+    std::vector<float> term_sum_vec;
+    std::vector<float> es_sum_vec;
+    std::vector<float> ft_sum_vec;
+    std::vector<int> path_to_own_slot;
+    std::vector<int> own_p_deg;
+    std::vector<int> own_p_off;
+    std::vector<int> own_p_cur;
+    std::vector<int> own_p_dems;
+    std::vector<const float*> hop_ptrs;
+    std::vector<float> srv_max;
+    std::vector<float> tar_max;
+
     // 单行临时向量
     std::vector<float> tmp_h1;
     std::vector<float> tmp_h2;
@@ -518,6 +591,12 @@ struct InferScratch {
         tar_ctx.resize(H);
         cand_ctx.resize(H);
         comp_tri.resize(3 * H);
+        h_act.resize(H);
+        term_sum_vec.resize(H);
+        es_sum_vec.resize(H);
+        ft_sum_vec.resize(H);
+        srv_max.resize(H);
+        tar_max.resize(H);
     }
 };
 
@@ -876,15 +955,14 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
     sc.own_paths.clear();
     if (P > 0) {
         sc.h0_path.resize(static_cast<size_t>(P) * H);
-        std::vector<int> feas_indices;
-        feas_indices.reserve(P);
+        sc.feas_indices.clear();
         for (int p = 0; p < P; ++p) {
             const float* xp = x_path + static_cast<size_t>(p) * kPathDim;
             float* dst = sc.h0_path.data() + static_cast<size_t>(p) * H;
             mlp_row(w->path_init, xp, sc.tmp_h1.data(), dst);
             layer_norm_inplace(w->norm_path_init, dst);
             if (xp[14] > 0.5f) {
-                feas_indices.push_back(p);
+                sc.feas_indices.push_back(p);
             }
             if (owner_flow[p] == flow_index) {
                 sc.own_paths.push_back(p);
@@ -895,9 +973,9 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
         pool_grouped_rows(
             sc,
             sc.h0_path.data(),
-            feas_indices.data(),
+            sc.feas_indices.data(),
             owner_flow,
-            static_cast<int>(feas_indices.size()),
+            static_cast<int>(sc.feas_indices.size()),
             F,
             H,
             w->enable_alt_pool,
@@ -929,26 +1007,25 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
     linear_row(w->actor_w_flow, sc.tmp_fn.data(), sc.tmp_wf.data());
 
     const int n_own_p = static_cast<int>(sc.own_paths.size());
-    std::vector<float> path_scores(n_own_p, 0.0f);
+    sc.path_scores.assign(n_own_p, 0.0f);
     float keep_logit = 0.0f;
     float cancel_logit = 0.0f;
 
     // 3) 空需求快路径（U == 0）：直接计算焦点流 KEEP/CANCEL 与 h_path
     if (U == 0) {
         std::fill(sc.tmp_h3.data(), sc.tmp_h3.data() + H, 0.0f);
-        std::vector<float> own_hp(static_cast<size_t>(n_own_p) * H);
-        std::vector<const float*> feas_ptrs;
-        feas_ptrs.reserve(n_own_p);
+        sc.own_hp.resize(static_cast<size_t>(n_own_p) * H);
+        sc.feas_ptrs.clear();
         for (int idx = 0; idx < n_own_p; ++idx) {
             int p = sc.own_paths[idx];
             const float* h0p = sc.h0_path.data() + static_cast<size_t>(p) * H;
-            float* hp_out = own_hp.data() + static_cast<size_t>(idx) * H;
+            float* hp_out = sc.own_hp.data() + static_cast<size_t>(idx) * H;
             mlp_row_cat3(w->phi_p, h0p, H, h_f_self, H, sc.tmp_h3.data(), H, sc.tmp_h1.data(), hp_out);
             for (int j = 0; j < H; ++j) hp_out[j] += h0p[j];
             layer_norm_inplace(w->norm_path, hp_out);
-            path_scores[idx] = score_single_path_with_wflow(*w, sc.tmp_wf.data(), hp_out, sc.tmp_h1.data(), sc.tmp_h2.data());
+            sc.path_scores[idx] = score_single_path_with_wflow(*w, sc.tmp_wf.data(), hp_out, sc.tmp_h1.data(), sc.tmp_h2.data());
             if (x_path[static_cast<size_t>(p) * kPathDim + 14] > 0.5f) {
-                feas_ptrs.push_back(hp_out);
+                sc.feas_ptrs.push_back(hp_out);
             }
         }
         mlp_row(w->actor_keep_head, sc.tmp_fn.data(), sc.tmp_h1.data(), &keep_logit);
@@ -958,23 +1035,22 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
         if (w->enable_unified_head) {
             std::fill(sc.srv_ctx.begin(), sc.srv_ctx.end(), 0.0f);
             std::fill(sc.tar_ctx.begin(), sc.tar_ctx.end(), 0.0f);
-            pool_single_group(sc, feas_ptrs.data(), static_cast<int>(feas_ptrs.size()), H, w->actor_post_cand_pool, sc.cand_ctx.data());
+            pool_single_group(sc, sc.feas_ptrs.data(), static_cast<int>(sc.feas_ptrs.size()), H, w->actor_post_cand_pool, sc.cand_ctx.data());
             std::copy(sc.srv_ctx.begin(), sc.srv_ctx.end(), sc.comp_tri.data());
             std::copy(sc.tar_ctx.begin(), sc.tar_ctx.end(), sc.comp_tri.data() + H);
             std::copy(sc.cand_ctx.begin(), sc.cand_ctx.end(), sc.comp_tri.data() + 2 * H);
 
-            std::vector<float> h_act(H);
-            mlp_row_cat2(w->actor_keep_act_proj, h_f_self, H, sc.comp_tri.data(), 3 * H, sc.tmp_h1.data(), h_act.data());
-            layer_norm_inplace(w->actor_keep_act_norm, h_act.data());
-            float uni_k = score_single_path_with_wflow(*w, sc.tmp_wf.data(), h_act.data(), sc.tmp_h1.data(), sc.tmp_h2.data());
+            mlp_row_cat2(w->actor_keep_act_proj, h_f_self, H, sc.comp_tri.data(), 3 * H, sc.tmp_h1.data(), sc.h_act.data());
+            layer_norm_inplace(w->actor_keep_act_norm, sc.h_act.data());
+            float uni_k = score_single_path_with_wflow(*w, sc.tmp_wf.data(), sc.h_act.data(), sc.tmp_h1.data(), sc.tmp_h2.data());
             float ctx_k = 0.0f;
             mlp_row(w->actor_keep_ctx_head, sc.comp_tri.data(), sc.tmp_h1.data(), &ctx_k);
             keep_logit += w->actor_keep_uni_scale * uni_k + ctx_k;
 
             if (has_cancel) {
-                mlp_row_cat2(w->actor_cancel_act_proj, h_f_self, H, sc.comp_tri.data(), 3 * H, sc.tmp_h1.data(), h_act.data());
-                layer_norm_inplace(w->actor_cancel_act_norm, h_act.data());
-                float uni_c = score_single_path_with_wflow(*w, sc.tmp_wf.data(), h_act.data(), sc.tmp_h1.data(), sc.tmp_h2.data());
+                mlp_row_cat2(w->actor_cancel_act_proj, h_f_self, H, sc.comp_tri.data(), 3 * H, sc.tmp_h1.data(), sc.h_act.data());
+                layer_norm_inplace(w->actor_cancel_act_norm, sc.h_act.data());
+                float uni_c = score_single_path_with_wflow(*w, sc.tmp_wf.data(), sc.h_act.data(), sc.tmp_h1.data(), sc.tmp_h2.data());
                 float ctx_c = 0.0f;
                 mlp_row(w->actor_cancel_ctx_head, sc.comp_tri.data(), sc.tmp_h1.data(), &ctx_c);
                 cancel_logit += w->actor_cancel_uni_scale * uni_c + ctx_c;
@@ -1035,16 +1111,15 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
         if (!w->ablate_share || !w->ablate_port) {
             sc.z_demand.assign(static_cast<size_t>(U) * H, 0.0f);
             if (has_pe && n_act > 0) {
-                std::vector<int> sel_m;
-                sel_m.reserve(M);
-                std::vector<float> z_inputs_buf(static_cast<size_t>(M) * H);
+                sc.sel_m.clear();
+                sc.z_inputs_buf.resize(static_cast<size_t>(M) * H);
                 for (int m = 0; m < M; ++m) {
                     int u = static_cast<int>(pe_demand[m]);
                     if (!sc.active_dem[u]) continue;
                     int p = static_cast<int>(pe_path[m]);
                     int e = static_cast<int>(pe_edge[m]);
                     int pf = static_cast<int>(owner_flow[p]);
-                    float* dst = z_inputs_buf.data() + static_cast<size_t>(m) * H;
+                    float* dst = sc.z_inputs_buf.data() + static_cast<size_t>(m) * H;
                     mlp_row_cat4(
                         w->phi_z,
                         sc.h0_path.data() + static_cast<size_t>(p) * H, H,
@@ -1054,14 +1129,14 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
                         sc.tmp_h1.data(),
                         dst
                     );
-                    sel_m.push_back(m);
+                    sc.sel_m.push_back(m);
                 }
                 pool_grouped_rows(
                     sc,
-                    z_inputs_buf.data(),
-                    sel_m.data(),
+                    sc.z_inputs_buf.data(),
+                    sc.sel_m.data(),
                     pe_demand,
-                    static_cast<int>(sel_m.size()),
+                    static_cast<int>(sc.sel_m.size()),
                     U,
                     H,
                     w->enable_alt_pool,
@@ -1176,12 +1251,11 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
         const int n_need = static_cast<int>(sc.needed_dem_list.size());
         sc.dem_ctx.resize(static_cast<size_t>(n_need) * H);
         sc.phi_r_in.resize(kEdgeDim + 2 * H + 2);
-        std::vector<int> dem_to_need_slot(U, -1);
-        std::vector<float> term_sum_vec(H), es_sum_vec(H), ft_sum_vec(H);
+        sc.dem_to_need_slot.assign(U, -1);
 
         for (int n_idx = 0; n_idx < n_need; ++n_idx) {
             int u = sc.needed_dem_list[n_idx];
-            dem_to_need_slot[u] = n_idx;
+            sc.dem_to_need_slot[u] = n_idx;
             int e_u = static_cast<int>(d_edge[u]);
             int f_u = static_cast<int>(d_flow[u]);
             int r_u = sc.dem_active_rank[u];
@@ -1239,9 +1313,9 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
                     int t_cnt = end - beg;
                     int es_cnt = 0;
                     int ft_cnt = 0;
-                    std::fill(term_sum_vec.begin(), term_sum_vec.end(), 0.0f);
-                    std::fill(es_sum_vec.begin(), es_sum_vec.end(), 0.0f);
-                    std::fill(ft_sum_vec.begin(), ft_sum_vec.end(), 0.0f);
+                    std::fill(sc.term_sum_vec.begin(), sc.term_sum_vec.end(), 0.0f);
+                    std::fill(sc.es_sum_vec.begin(), sc.es_sum_vec.end(), 0.0f);
+                    std::fill(sc.ft_sum_vec.begin(), sc.ft_sum_vec.end(), 0.0f);
 
                     for (int pos = beg; pos < end; ++pos) {
                         int r_v = sc.term_dems[pos];
@@ -1250,14 +1324,14 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
                         int e_v = static_cast<int>(d_edge[v]);
                         int f_v = static_cast<int>(d_flow[v]);
                         const float* cv = sc.active_c_both.data() + static_cast<size_t>(2 * r_v + s_v) * H;
-                        for (int j = 0; j < H; ++j) term_sum_vec[j] += cv[j];
+                        for (int j = 0; j < H; ++j) sc.term_sum_vec[j] += cv[j];
                         if (e_v == e_u && s_v == side_u) {
                             es_cnt += 1;
-                            for (int j = 0; j < H; ++j) es_sum_vec[j] += cv[j];
+                            for (int j = 0; j < H; ++j) sc.es_sum_vec[j] += cv[j];
                         }
                         if (f_v == f_u) {
                             ft_cnt += 1;
-                            for (int j = 0; j < H; ++j) ft_sum_vec[j] += cv[j];
+                            for (int j = 0; j < H; ++j) sc.ft_sum_vec[j] += cv[j];
                         }
                         if (e_v != e_u && f_v != f_u) {
                             if (sc.flow_seen_stamp[f_v] != stamp) {
@@ -1270,7 +1344,7 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
                     if (inc_cnt > 0) {
                         const float* c_self = sc.active_c_both.data() + static_cast<size_t>(2 * r_u + side_u) * H;
                         for (int j = 0; j < H; ++j) {
-                            m_port_ptr[j] += term_sum_vec[j] - es_sum_vec[j] - ft_sum_vec[j] + c_self[j];
+                            m_port_ptr[j] += sc.term_sum_vec[j] - sc.es_sum_vec[j] - sc.ft_sum_vec[j] + c_self[j];
                         }
                         total_port_cnt += inc_cnt;
                     }
@@ -1292,46 +1366,53 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
             layer_norm_inplace(w->norm_edge_ctx, ctx_out);
         }
 
-        // 只为焦点流的候选路径 own_paths 计算 h_path 与打分
-        std::vector<float> own_hp(static_cast<size_t>(n_own_p) * H);
+        // 只为焦点流的候选路径 own_paths 计算 h_path 与打分（CSR 展开避免二次 vector 分配）
+        sc.own_hp.resize(static_cast<size_t>(n_own_p) * H);
         if (n_own_p > 0) {
-            std::vector<int> path_to_own_slot(P, -1);
+            sc.path_to_own_slot.assign(P, -1);
             for (int idx = 0; idx < n_own_p; ++idx) {
-                path_to_own_slot[sc.own_paths[idx]] = idx;
+                sc.path_to_own_slot[sc.own_paths[idx]] = idx;
             }
             if (has_pe) {
-                // 只收集属于 own_paths 的 pe 边
-                std::vector<std::vector<int>> own_p_dem_slots(n_own_p);
+                sc.own_p_deg.assign(n_own_p, 0);
                 for (int m = 0; m < M; ++m) {
-                    int slot = path_to_own_slot[pe_path[m]];
+                    int slot = sc.path_to_own_slot[pe_path[m]];
+                    if (slot >= 0) sc.own_p_deg[slot] += 1;
+                }
+                sc.own_p_off.assign(n_own_p + 1, 0);
+                for (int idx = 0; idx < n_own_p; ++idx) sc.own_p_off[idx + 1] = sc.own_p_off[idx] + sc.own_p_deg[idx];
+                sc.own_p_dems.resize(sc.own_p_off[n_own_p]);
+                sc.own_p_cur.assign(sc.own_p_off.begin(), sc.own_p_off.begin() + n_own_p);
+                for (int m = 0; m < M; ++m) {
+                    int slot = sc.path_to_own_slot[pe_path[m]];
                     if (slot >= 0) {
-                        own_p_dem_slots[slot].push_back(dem_to_need_slot[pe_demand[m]]);
+                        sc.own_p_dems[sc.own_p_cur[slot]++] = sc.dem_to_need_slot[pe_demand[m]];
                     }
                 }
-                std::vector<const float*> hop_ptrs;
                 for (int idx = 0; idx < n_own_p; ++idx) {
                     int p = sc.own_paths[idx];
-                    const auto& dslots = own_p_dem_slots[idx];
-                    int cnt = static_cast<int>(dslots.size());
+                    int beg = sc.own_p_off[idx];
+                    int end = sc.own_p_off[idx + 1];
+                    int cnt = end - beg;
                     if (cnt == 0) {
                         std::fill(sc.tmp_h3.data(), sc.tmp_h3.data() + H, 0.0f);
                     } else if (!w->enable_bottleneck_pool) {
                         std::fill(sc.tmp_h3.data(), sc.tmp_h3.data() + H, 0.0f);
-                        for (int s : dslots) {
-                            const float* v = sc.dem_ctx.data() + static_cast<size_t>(s) * H;
+                        for (int pos = beg; pos < end; ++pos) {
+                            const float* v = sc.dem_ctx.data() + static_cast<size_t>(sc.own_p_dems[pos]) * H;
                             for (int j = 0; j < H; ++j) sc.tmp_h3[j] += v[j];
                         }
                         float inv_c = 1.0f / static_cast<float>(cnt);
                         for (int j = 0; j < H; ++j) sc.tmp_h3[j] *= inv_c;
                     } else {
-                        hop_ptrs.resize(cnt);
+                        sc.hop_ptrs.resize(cnt);
                         for (int k = 0; k < cnt; ++k) {
-                            hop_ptrs[k] = sc.dem_ctx.data() + static_cast<size_t>(dslots[k]) * H;
+                            sc.hop_ptrs[k] = sc.dem_ctx.data() + static_cast<size_t>(sc.own_p_dems[beg + k]) * H;
                         }
-                        pool_single_group(sc, hop_ptrs.data(), cnt, H, w->hop_pool_ext, sc.tmp_h3.data());
+                        pool_single_group(sc, sc.hop_ptrs.data(), cnt, H, w->hop_pool_ext, sc.tmp_h3.data());
                     }
                     const float* h0p = sc.h0_path.data() + static_cast<size_t>(p) * H;
-                    float* hp_out = own_hp.data() + static_cast<size_t>(idx) * H;
+                    float* hp_out = sc.own_hp.data() + static_cast<size_t>(idx) * H;
                     mlp_row_cat3(w->phi_p, h0p, H, h_f_self, H, sc.tmp_h3.data(), H, sc.tmp_h1.data(), hp_out);
                     for (int j = 0; j < H; ++j) hp_out[j] += h0p[j];
                     layer_norm_inplace(w->norm_path, hp_out);
@@ -1341,7 +1422,7 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
                 for (int idx = 0; idx < n_own_p; ++idx) {
                     int p = sc.own_paths[idx];
                     const float* h0p = sc.h0_path.data() + static_cast<size_t>(p) * H;
-                    float* hp_out = own_hp.data() + static_cast<size_t>(idx) * H;
+                    float* hp_out = sc.own_hp.data() + static_cast<size_t>(idx) * H;
                     mlp_row_cat3(w->phi_p, h0p, H, h_f_self, H, sc.tmp_h3.data(), H, sc.tmp_h1.data(), hp_out);
                     for (int j = 0; j < H; ++j) hp_out[j] += h0p[j];
                     layer_norm_inplace(w->norm_path, hp_out);
@@ -1349,8 +1430,8 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
             }
 
             for (int idx = 0; idx < n_own_p; ++idx) {
-                const float* hp = own_hp.data() + static_cast<size_t>(idx) * H;
-                path_scores[idx] = score_single_path_with_wflow(*w, sc.tmp_wf.data(), hp, sc.tmp_h1.data(), sc.tmp_h2.data());
+                const float* hp = sc.own_hp.data() + static_cast<size_t>(idx) * H;
+                sc.path_scores[idx] = score_single_path_with_wflow(*w, sc.tmp_wf.data(), hp, sc.tmp_h1.data(), sc.tmp_h2.data());
             }
         }
 
@@ -1367,8 +1448,8 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
             if (x_demand != nullptr) {
                 int srv_cnt = 0;
                 int tar_cnt = 0;
-                std::vector<float> srv_max(H, -std::numeric_limits<float>::infinity());
-                std::vector<float> tar_max(H, -std::numeric_limits<float>::infinity());
+                std::fill(sc.srv_max.begin(), sc.srv_max.end(), -std::numeric_limits<float>::infinity());
+                std::fill(sc.tar_max.begin(), sc.tar_max.end(), -std::numeric_limits<float>::infinity());
                 for (int n_idx = 0; n_idx < n_need; ++n_idx) {
                     int u = sc.needed_dem_list[n_idx];
                     if (d_flow[u] != flow_index) continue;
@@ -1377,54 +1458,52 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
                     if (xd[0] > 0.5f) {
                         for (int j = 0; j < H; ++j) {
                             sc.srv_ctx[j] += ctx[j];
-                            if (ctx[j] > srv_max[j]) srv_max[j] = ctx[j];
+                            if (ctx[j] > sc.srv_max[j]) sc.srv_max[j] = ctx[j];
                         }
                         srv_cnt += 1;
                     }
                     if (xd[1] > 0.5f) {
                         for (int j = 0; j < H; ++j) {
                             sc.tar_ctx[j] += ctx[j];
-                            if (ctx[j] > tar_max[j]) tar_max[j] = ctx[j];
+                            if (ctx[j] > sc.tar_max[j]) sc.tar_max[j] = ctx[j];
                         }
                         tar_cnt += 1;
                     }
                 }
                 if (srv_cnt > 0) {
                     float inv_s = 1.0f / static_cast<float>(srv_cnt);
-                    for (int j = 0; j < H; ++j) sc.srv_ctx[j] = 0.5f * (sc.srv_ctx[j] * inv_s + srv_max[j]);
+                    for (int j = 0; j < H; ++j) sc.srv_ctx[j] = 0.5f * (sc.srv_ctx[j] * inv_s + sc.srv_max[j]);
                 }
                 if (tar_cnt > 0) {
                     float inv_t = 1.0f / static_cast<float>(tar_cnt);
-                    for (int j = 0; j < H; ++j) sc.tar_ctx[j] = 0.5f * (sc.tar_ctx[j] * inv_t + tar_max[j]);
+                    for (int j = 0; j < H; ++j) sc.tar_ctx[j] = 0.5f * (sc.tar_ctx[j] * inv_t + sc.tar_max[j]);
                 }
             }
 
-            std::vector<const float*> feas_ptrs;
-            feas_ptrs.reserve(n_own_p);
+            sc.feas_ptrs.clear();
             for (int idx = 0; idx < n_own_p; ++idx) {
                 int p = sc.own_paths[idx];
                 if (x_path[static_cast<size_t>(p) * kPathDim + 14] > 0.5f) {
-                    feas_ptrs.push_back(own_hp.data() + static_cast<size_t>(idx) * H);
+                    sc.feas_ptrs.push_back(sc.own_hp.data() + static_cast<size_t>(idx) * H);
                 }
             }
-            pool_single_group(sc, feas_ptrs.data(), static_cast<int>(feas_ptrs.size()), H, w->actor_post_cand_pool, sc.cand_ctx.data());
+            pool_single_group(sc, sc.feas_ptrs.data(), static_cast<int>(sc.feas_ptrs.size()), H, w->actor_post_cand_pool, sc.cand_ctx.data());
 
             std::copy(sc.srv_ctx.begin(), sc.srv_ctx.end(), sc.comp_tri.data());
             std::copy(sc.tar_ctx.begin(), sc.tar_ctx.end(), sc.comp_tri.data() + H);
             std::copy(sc.cand_ctx.begin(), sc.cand_ctx.end(), sc.comp_tri.data() + 2 * H);
 
-            std::vector<float> h_act(H);
-            mlp_row_cat2(w->actor_keep_act_proj, h_f_self, H, sc.comp_tri.data(), 3 * H, sc.tmp_h1.data(), h_act.data());
-            layer_norm_inplace(w->actor_keep_act_norm, h_act.data());
-            float uni_k = score_single_path_with_wflow(*w, sc.tmp_wf.data(), h_act.data(), sc.tmp_h1.data(), sc.tmp_h2.data());
+            mlp_row_cat2(w->actor_keep_act_proj, h_f_self, H, sc.comp_tri.data(), 3 * H, sc.tmp_h1.data(), sc.h_act.data());
+            layer_norm_inplace(w->actor_keep_act_norm, sc.h_act.data());
+            float uni_k = score_single_path_with_wflow(*w, sc.tmp_wf.data(), sc.h_act.data(), sc.tmp_h1.data(), sc.tmp_h2.data());
             float ctx_k = 0.0f;
             mlp_row(w->actor_keep_ctx_head, sc.comp_tri.data(), sc.tmp_h1.data(), &ctx_k);
             keep_logit += w->actor_keep_uni_scale * uni_k + ctx_k;
 
             if (has_cancel) {
-                mlp_row_cat2(w->actor_cancel_act_proj, h_f_self, H, sc.comp_tri.data(), 3 * H, sc.tmp_h1.data(), h_act.data());
-                layer_norm_inplace(w->actor_cancel_act_norm, h_act.data());
-                float uni_c = score_single_path_with_wflow(*w, sc.tmp_wf.data(), h_act.data(), sc.tmp_h1.data(), sc.tmp_h2.data());
+                mlp_row_cat2(w->actor_cancel_act_proj, h_f_self, H, sc.comp_tri.data(), 3 * H, sc.tmp_h1.data(), sc.h_act.data());
+                layer_norm_inplace(w->actor_cancel_act_norm, sc.h_act.data());
+                float uni_c = score_single_path_with_wflow(*w, sc.tmp_wf.data(), sc.h_act.data(), sc.tmp_h1.data(), sc.tmp_h2.data());
                 float ctx_c = 0.0f;
                 mlp_row(w->actor_cancel_ctx_head, sc.comp_tri.data(), sc.tmp_h1.data(), &ctx_c);
                 cancel_logit += w->actor_cancel_uni_scale * uni_c + ctx_c;
@@ -1449,7 +1528,7 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
         PyList_SET_ITEM(out_list, cursor++, v_cancel);
     }
     for (int idx = 0; idx < n_own_p; ++idx) {
-        PyObject* vp = PyFloat_FromDouble(static_cast<double>(path_scores[idx]));
+        PyObject* vp = PyFloat_FromDouble(static_cast<double>(sc.path_scores[idx]));
         if (!vp) { Py_DECREF(out_list); return nullptr; }
         PyList_SET_ITEM(out_list, cursor++, vp);
     }

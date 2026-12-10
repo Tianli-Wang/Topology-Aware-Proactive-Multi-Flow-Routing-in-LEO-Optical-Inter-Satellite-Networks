@@ -900,6 +900,7 @@ class HeteroFlowActorCritic(nn.Module):
         # C++17 单流焦点推理权重句柄与版本缓存（权重任何变动自动重建，不影响 PyTorch 训练语义）
         self._cpp_actor_capsule = None
         self._cpp_actor_ver: tuple[int, ...] | None = None
+        self._cpp_actor_params: tuple[torch.Tensor, ...] | None = None
         self._cpp_actor_empty_dem = None
 
     def _invalidate_cpp_actor_cache(self) -> None:
@@ -919,31 +920,26 @@ class HeteroFlowActorCritic(nn.Module):
             self._invalidate_cpp_actor_cache()
         return super().train(mode)
 
-    def _collect_cpp_actor_spec(self) -> tuple[dict[str, object], tuple[int, ...]]:
-        """提取 C++17 R3 Actor 所需的连续 FP32 权重视图字典与全部底层张量版本号。"""
+    def _cpp_actor_param_entries(self) -> tuple[tuple[str, torch.Tensor], ...]:
+        """枚举 C++17 R3 Actor 依赖的全部权重键与底层张量引用。"""
         assert isinstance(self.actor_encoder, HeteroDualPathEncoder)
         enc = self.actor_encoder
-        weights: dict[str, object] = {}
-        versions: list[int] = []
-
-        def _add_tensor(key: str, tensor: torch.Tensor) -> None:
-            versions.append(int(tensor._version))
-            weights[key] = tensor.detach().contiguous().numpy()
+        entries: list[tuple[str, torch.Tensor]] = []
 
         def _add_mlp(prefix: str, seq: nn.Sequential) -> None:
-            _add_tensor(f"{prefix}.0.weight", seq[0].weight)
+            entries.append((f"{prefix}.0.weight", seq[0].weight))
             if seq[0].bias is not None:
-                _add_tensor(f"{prefix}.0.bias", seq[0].bias)
-            _add_tensor(f"{prefix}.2.weight", seq[2].weight)
+                entries.append((f"{prefix}.0.bias", seq[0].bias))
+            entries.append((f"{prefix}.2.weight", seq[2].weight))
             if seq[2].bias is not None:
-                _add_tensor(f"{prefix}.2.bias", seq[2].bias)
+                entries.append((f"{prefix}.2.bias", seq[2].bias))
 
         def _add_ln(prefix: str, ln: nn.LayerNorm) -> None:
-            _add_tensor(f"{prefix}.weight", ln.weight)
-            _add_tensor(f"{prefix}.bias", ln.bias)
+            entries.append((f"{prefix}.weight", ln.weight))
+            entries.append((f"{prefix}.bias", ln.bias))
 
         def _add_pool(prefix: str, pool: _ExtremumAttnResidualPool) -> None:
-            _add_tensor(f"{prefix}.attn_score.weight", pool.attn_score.weight)
+            entries.append((f"{prefix}.attn_score.weight", pool.attn_score.weight))
             _add_mlp(f"{prefix}.res_proj", pool.res_proj)
 
         _add_mlp("actor_encoder.path_init", enc.path_init)
@@ -965,10 +961,10 @@ class HeteroFlowActorCritic(nn.Module):
 
         _add_ln("actor_flow_norm", self.actor_flow_norm)
         _add_ln("actor_path_norm", self.actor_path_norm)
-        _add_tensor("actor_w_flow.weight", self.actor_w_flow.weight)
-        _add_tensor("actor_w_flow.bias", self.actor_w_flow.bias)
-        _add_tensor("actor_w_path.weight", self.actor_w_path.weight)
-        _add_tensor("actor_score.weight", self.actor_score.weight)
+        entries.append(("actor_w_flow.weight", self.actor_w_flow.weight))
+        entries.append(("actor_w_flow.bias", self.actor_w_flow.bias))
+        entries.append(("actor_w_path.weight", self.actor_w_path.weight))
+        entries.append(("actor_score.weight", self.actor_score.weight))
         _add_mlp("actor_keep_head", self.actor_keep_head)
         _add_mlp("actor_cancel_head", self.actor_cancel_head)
 
@@ -977,14 +973,30 @@ class HeteroFlowActorCritic(nn.Module):
             _add_mlp("actor_keep_act_proj", self.actor_keep_act_proj)
             _add_ln("actor_keep_act_norm", self.actor_keep_act_norm)
             _add_mlp("actor_keep_ctx_head", self.actor_keep_ctx_head)
-            versions.append(int(self.actor_keep_uni_scale._version))
-            weights["actor_keep_uni_scale"] = float(self.actor_keep_uni_scale.detach().item())
+            entries.append(("actor_keep_uni_scale", self.actor_keep_uni_scale))
             _add_mlp("actor_cancel_act_proj", self.actor_cancel_act_proj)
             _add_ln("actor_cancel_act_norm", self.actor_cancel_act_norm)
             _add_mlp("actor_cancel_ctx_head", self.actor_cancel_ctx_head)
-            versions.append(int(self.actor_cancel_uni_scale._version))
-            weights["actor_cancel_uni_scale"] = float(self.actor_cancel_uni_scale.detach().item())
+            entries.append(("actor_cancel_uni_scale", self.actor_cancel_uni_scale))
 
+        return tuple(entries)
+
+    def _get_cpp_actor_params(self) -> tuple[torch.Tensor, ...]:
+        """缓存并返回 C++17 R3 Actor 关联参数的只读张量元组，供低开销版本比对。"""
+        if self._cpp_actor_params is None:
+            self._cpp_actor_params = tuple(param for _, param in self._cpp_actor_param_entries())
+        return self._cpp_actor_params
+
+    def _collect_cpp_actor_spec(self) -> tuple[dict[str, object], tuple[int, ...]]:
+        """提取 C++17 R3 Actor 所需的连续 FP32 权重视图字典与全部底层张量版本号。"""
+        weights: dict[str, object] = {}
+        versions: list[int] = []
+        for key, tensor in self._cpp_actor_param_entries():
+            versions.append(int(tensor._version))
+            if tensor.ndim == 0:
+                weights[key] = float(tensor.detach().item())
+            else:
+                weights[key] = tensor.detach().contiguous().numpy()
         return weights, tuple(versions)
 
     def _try_cpp_actor_logits(
@@ -1013,9 +1025,10 @@ class HeteroFlowActorCritic(nn.Module):
         ):
             return None
 
-        # 核验权重版本号，发生任意参数加载/原位修改后即刻刷新 C++ 权重副本
-        weights_dict, cur_ver = self._collect_cpp_actor_spec()
+        # 仅在缓存未建立或任一参数张量版本号变化时重建 C++ 权重句柄，命中时零字典分配
+        cur_ver = tuple(int(p._version) for p in self._get_cpp_actor_params())
         if self._cpp_actor_capsule is None or self._cpp_actor_ver != cur_ver:
+            weights_dict, cur_ver = self._collect_cpp_actor_spec()
             self._cpp_actor_capsule = _r3_actor_infer.create_actor_weights(
                 weights_dict,
                 self.hidden_dim,
