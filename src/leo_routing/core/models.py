@@ -12,23 +12,34 @@ import math
 from typing import Any
 
 
-@dataclass(frozen=True, order=True)
+@dataclass(frozen=True, order=True, slots=True)
 class Edge:
-    """无向终端对链路，包含 ISL/GSL；较小节点编号在前以便去重。"""
+    """无向终端对链路，包含 ISL/GSL；较小节点编号在前以便去重。
+
+    预计算并缓存不可变哈希值与两端点元组，消除千星异构图构建期间数百万次
+    dataclass 重复字段哈希与临时端点元组构造开销。
+    """
 
     i: int
     k: int
     j: int
     m: int
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+    _endpoints: tuple[tuple[int, int], tuple[int, int]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.i < 0 or self.k < 0 or self.m < 0 or self.i >= self.j:
             raise ValueError("物理边必须满足 0 <= i < j，且终端编号非负")
+        object.__setattr__(self, "_cached_hash", hash((self.i, self.k, self.j, self.m)))
+        object.__setattr__(self, "_endpoints", ((self.i, self.k), (self.j, self.m)))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
 
     @property
     def endpoints(self) -> tuple[tuple[int, int], tuple[int, int]]:
         """返回两个实际占用的终端，供资源仲裁统一检查。"""
-        return ((self.i, self.k), (self.j, self.m))
+        return self._endpoints
 
 
 # 元组顺序保留从源到宿的经过次序；每个 Edge 自身仍保持无向规范编号。

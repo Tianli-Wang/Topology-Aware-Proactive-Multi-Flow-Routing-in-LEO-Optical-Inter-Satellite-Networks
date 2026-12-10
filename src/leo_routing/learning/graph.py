@@ -235,6 +235,7 @@ def compute_endpoint_avail_ratios(snapshot: Snapshot) -> dict[int, float]:
 
 # 路径特征和单跳 CDF 共用调用方传入的轮内缓存。独立键避免与路径签名冲突。
 _CDF_EVALUATORS = object()
+_EDGE_CDF_CACHE = object()
 
 
 def _cached_path_readiness(
@@ -268,6 +269,7 @@ def _cached_path_readiness(
             path,
             use_lookahead=use_lookahead,
             cdf_evaluators=readiness_cache.setdefault(_CDF_EVALUATORS, {}),
+            edge_cdf_cache=readiness_cache.setdefault(_EDGE_CDF_CACHE, {}),
         )
         readiness_cache[key] = cached
     return cached
@@ -969,6 +971,11 @@ class RoundGraphCache:
         self.dirty_terminals: set[tuple[int, int]] = set()
         self.topology_overflow: bool = False
 
+        # 增量流持有释放时间缓存、写时复制（COW）标记及主边整型列表，减少轮内冗余重算与全张量 clone
+        self.flow_holds: dict[int, tuple[float, float]] = {}
+        self._cow_cloned: set[str] = set()
+        self._master_demand_edge_idx_list: list[int] = []
+
         for fid, flow in snapshot.flows.items():
             for edge in set(flow.service_path or ()).union(flow.target_path or ()):
                 self.holders_by_edge[edge].add(fid)
@@ -1062,6 +1069,15 @@ class RoundGraphCache:
             demand_features=self.cur_demand_features[active_d],
         )
 
+    def _ensure_writable(self, kind: str, attr: str) -> torch.Tensor:
+        """按写时复制策略在首次修改前克隆张量，并在本轮后续子步中就地复用，避免反复 clone。"""
+        tensor = getattr(self, attr)
+        if kind not in self._cow_cloned:
+            tensor = tensor.clone()
+            setattr(self, attr, tensor)
+            self._cow_cloned.add(kind)
+        return tensor
+
     def _sync_dirty(
         self,
         snapshot: Snapshot,
@@ -1072,7 +1088,7 @@ class RoundGraphCache:
         endpoint_avail_ratios: dict[int, float] | None,
         readiness_cache: dict | None,
     ) -> None:
-        """同步并仅克隆重算本步前产生变化的终端、物理边、业务流、候选路径与需求特征行。"""
+        """同步并仅重算本步前产生变化的终端、物理边、业务流、候选路径与需求特征行。"""
         if not (
             self.dirty_terminals
             or self.dirty_edges
@@ -1092,6 +1108,15 @@ class RoundGraphCache:
         assert self.master_pe_path_idx is not None
         assert self.master_demand_edge_idx is not None
 
+        def _row_np(t: torch.Tensor):
+            return t.numpy() if (t.device.type == "cpu" and t.dtype == torch.float32) else None
+
+        def _assign_row(t: torch.Tensor, np_view, idx: int, row: list[float]) -> None:
+            if np_view is not None:
+                np_view[idx] = row
+            else:
+                t[idx] = torch.tensor(row, dtype=t.dtype, device=t.device)
+
         base = self.base
         legacy_obs = self.base_legacy_observability
         horizon = max(float(snapshot.horizon), 1e-6)
@@ -1099,15 +1124,15 @@ class RoundGraphCache:
         slot_denom = max(channel_slots if channel_slots is not None else 4, 1)
         occ_slots, term_index = _resolve_occupancy(snapshot)
 
-        # 若有脏边或脏流（且非纯 legacy 模式），局部计算相关流与边的持有释放时间
+        # 若有脏边或脏流（且非纯 legacy 模式），仅重算 dirty_flows / 缺失流的持有释放时间并原地复用未变流
         affected_flows = self.dirty_flows | self.dirty_cand_flows
         for e in self.dirty_edges:
             affected_flows.update(self.holders_by_edge.get(e, ()))
 
-        flow_holds_cache: dict[int, tuple[float, float]] = {}
+        flow_holds_cache = self.flow_holds
         edge_holds_cache: dict[Edge, list[float]] = {}
         if not legacy_obs:
-            # 1) 为所有脏流及其持有边、受阻候选涉及的满槽/占端边计算最新 (srv_hold_s, tar_hold_s)
+            # 1) 定位所有脏边及受阻候选涉及的满槽/占端边，增量刷新其持有流释放时间
             need_edge_holds: set[Edge] = set(self.dirty_edges)
             for t in self.dirty_terminals:
                 occ_e = term_index.get(t)
@@ -1131,13 +1156,13 @@ class RoundGraphCache:
             for e in need_edge_holds:
                 flows_to_eval.update(self.holders_by_edge.get(e, ()))
             for f_id in flows_to_eval:
-                fl = snapshot.flows.get(f_id)
-                if fl is None:
-                    continue
-                sh, th = _flow_held_releases(
-                    snapshot, fl, use_lookahead=use_lookahead, readiness_cache=readiness_cache
-                )
-                flow_holds_cache[f_id] = (sh, th)
+                if f_id in self.dirty_flows or f_id not in flow_holds_cache:
+                    fl = snapshot.flows.get(f_id)
+                    if fl is None:
+                        continue
+                    flow_holds_cache[f_id] = _flow_held_releases(
+                        snapshot, fl, use_lookahead=use_lookahead, readiness_cache=readiness_cache
+                    )
             for e in need_edge_holds:
                 rels: list[float] = []
                 for h_fid in self.holders_by_edge.get(e, ()):
@@ -1150,9 +1175,10 @@ class RoundGraphCache:
                     rels.append(max(sh if in_s else 0.0, th if in_t else 0.0))
                 edge_holds_cache[e] = rels
 
-        # 2) 更新脏终端行（列 0、5、6）
+        # 2) 更新脏终端行（COW 后原地写入 numpy 缓冲，消除反复 clone 与 torch.tensor 开销）
         if self.dirty_terminals:
-            new_term = self.cur_terminal_features.clone()
+            new_term = self._ensure_writable("term", "cur_terminal_features")
+            new_term_np = _row_np(new_term)
             if legacy_obs:
                 if len(snapshot.links) > 500 and (compact_edges or self.base_compact_edges):
                     occ_terms = set(term_index)
@@ -1183,13 +1209,13 @@ class RoundGraphCache:
                         legacy_observability=False,
                         edge_holds=edge_holds_cache,
                     )
-                    new_term[t_idx] = torch.tensor(row, dtype=torch.float32)
-            self.cur_terminal_features = new_term
+                    _assign_row(new_term, new_term_np, t_idx, row)
             self.dirty_terminals.clear()
 
         # 3) 更新脏物理边行
         if self.dirty_edges:
-            new_edge = self.cur_edge_features.clone()
+            new_edge = self._ensure_writable("edge", "cur_edge_features")
+            new_edge_np = _row_np(new_edge)
             for e in self.dirty_edges:
                 e_idx = self.base_edge_to_idx.get(e)
                 if e_idx is None:
@@ -1206,18 +1232,20 @@ class RoundGraphCache:
                     edge_holds=edge_holds_cache,
                 )
                 self.edge_rows[e] = row
-                new_edge[e_idx] = torch.tensor(row, dtype=torch.float32)
-            self.cur_edge_features = new_edge
+                _assign_row(new_edge, new_edge_np, e_idx, row)
             self.dirty_edges.clear()
 
         # 4) 更新脏流、候选路径行、可行性掩码与需求边特征/掩码
         flows_to_update = self.dirty_flows | self.dirty_cand_flows
         if flows_to_update:
-            new_flow = self.cur_flow_features.clone()
-            new_path = self.cur_path_features.clone()
-            new_demand_feat = self.cur_demand_features.clone()
-            new_path_feas = self._path_feasible_mask.clone()
-            new_active_d = self._active_demand_mask.clone()
+            new_flow = self._ensure_writable("flow", "cur_flow_features")
+            new_demand_feat = self._ensure_writable("demand", "cur_demand_features")
+            new_active_d = self._ensure_writable("active_d", "_active_demand_mask")
+            new_flow_np = _row_np(new_flow)
+            new_dem_np = _row_np(new_demand_feat)
+            new_path = None
+            new_path_np = None
+            new_path_feas = None
             path_dirty_touched = False
 
             for fid in flows_to_update:
@@ -1232,8 +1260,14 @@ class RoundGraphCache:
                     sh, th = _flow_held_releases(
                         snapshot, flow, use_lookahead=use_lookahead, readiness_cache=readiness_cache
                     )
+                    flow_holds_cache[fid] = (sh, th)
 
                 if valid_paths:
+                    if new_path is None:
+                        new_path = self._ensure_writable("path", "cur_path_features")
+                        new_path_np = _row_np(new_path)
+                        new_path_feas = self._ensure_writable("path_feas", "_path_feasible_mask")
+                    assert new_path_feas is not None
                     (
                         p_rows,
                         feas_flags,
@@ -1260,7 +1294,7 @@ class RoundGraphCache:
                         p_idx = p_start + local_k
                         key = (fid, valid_paths[local_k])
                         self.path_rows[key] = p_row
-                        new_path[p_idx] = torch.tensor(p_row, dtype=torch.float32)
+                        _assign_row(new_path, new_path_np, p_idx, p_row)
                         new_path_feas[p_idx] = bool(is_f)
                     path_dirty_touched = True
                 else:
@@ -1277,8 +1311,8 @@ class RoundGraphCache:
                     src_ratio = self.base_ep_ratios.get(flow.source, 0.0)
                     dst_ratio = self.base_ep_ratios.get(flow.destination, 0.0)
                 else:
-                    src_ratio = float(self.cur_flow_features[f_idx, 8])
-                    dst_ratio = float(self.cur_flow_features[f_idx, 9])
+                    src_ratio = float(new_flow[f_idx, 8])
+                    dst_ratio = float(new_flow[f_idx, 9])
 
                 f_row = _build_flow_feature_row(
                     snapshot,
@@ -1296,7 +1330,7 @@ class RoundGraphCache:
                     readiness_cache=readiness_cache,
                 )
                 self.flow_rows[fid] = f_row
-                new_flow[f_idx] = torch.tensor(f_row, dtype=torch.float32)
+                _assign_row(new_flow, new_flow_np, f_idx, f_row)
 
                 can_cancel = bool(allow_cancel and flow.target_path is not None)
                 self.cur_has_cancel[f_idx] = can_cancel
@@ -1313,7 +1347,7 @@ class RoundGraphCache:
                     else set(flow.service_path or ()).union(flow.target_path or ())
                 )
                 for d_idx in self.master_flow_demand_indices[f_idx]:
-                    e_idx = int(self.master_demand_edge_idx[d_idx])
+                    e_idx = self._master_demand_edge_idx_list[d_idx]
                     e = self.base_edges[e_idx]
                     is_active = (
                         (e in held_edges)
@@ -1330,18 +1364,13 @@ class RoundGraphCache:
                             cand_edge_regrets=cand_regrets,
                             legacy_observability=legacy_obs,
                         )
-                        new_demand_feat[d_idx] = torch.tensor(d_row, dtype=torch.float32)
+                        _assign_row(new_demand_feat, new_dem_np, d_idx, d_row)
 
-            self.cur_flow_features = new_flow
-            if path_dirty_touched:
-                self.cur_path_features = new_path
-                self._path_feasible_mask = new_path_feas
-            self.cur_demand_features = new_demand_feat
-            self._active_demand_mask = new_active_d
             pending = self._pending_mask
-            assert pending is not None
+            cur_feas = new_path_feas if path_dirty_touched else self._path_feasible_mask
+            assert pending is not None and cur_feas is not None
             path_active = pending[base.path_owner_flow] & (
-                torch.ones_like(new_path_feas) if legacy_obs else new_path_feas
+                torch.ones_like(cur_feas) if legacy_obs else cur_feas
             )
             self._active_pe_mask = path_active[self.master_pe_path_idx]
             self.dirty_flows.clear()
@@ -1407,6 +1436,8 @@ class RoundGraphCache:
         active_pe = self._active_pe_mask
         p_remap = paths_mask.long().cumsum(0) - 1
         d_remap = active_d.long().cumsum(0) - 1
+        # 以下三个张量以零拷贝引用形式返回给调用方，下一次 _sync_dirty 修改前必须重新触发 COW
+        self._cow_cloned.difference_update({"flow", "edge", "term"})
         return HeteroGraphInput(
             flow_features=self.cur_flow_features,
             path_features=self.cur_path_features[paths_mask],
@@ -2030,6 +2061,7 @@ def build_hetero_graph(
 
         round_cache.master_demand_flow_idx = torch.tensor(master_demand_flow_idx, dtype=torch.long)
         round_cache.master_demand_edge_idx = torch.tensor(master_demand_edge_idx, dtype=torch.long)
+        round_cache._master_demand_edge_idx_list = list(master_demand_edge_idx)
         round_cache.master_demand_key_to_idx = master_demand_key_to_idx
         round_cache.master_flow_demand_indices = master_flow_demand_indices
         round_cache.master_pe_path_idx = torch.tensor(master_pe_path_idx, dtype=torch.long)
@@ -2052,6 +2084,8 @@ def build_hetero_graph(
         )
         round_cache.cur_has_cancel = list(graph.has_cancel)
         round_cache.cur_actions = list(graph.actions)
+        round_cache.flow_holds = dict(flow_holds_all)
+        round_cache._cow_cloned.clear()
         round_cache._pending_mask = torch.tensor(
             [fid not in round_cache.acted for fid in flow_ids], dtype=torch.bool
         )

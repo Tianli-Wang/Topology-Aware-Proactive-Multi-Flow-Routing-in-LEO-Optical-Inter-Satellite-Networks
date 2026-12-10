@@ -15,7 +15,18 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 import math
+import os
 import random
+
+try:
+    from . import pat_fast as _pat_fast
+except ImportError:  # pragma: no cover - 未编译 C++ 扩展时自动回退至纯 Python 数值求积
+    _pat_fast = None
+
+
+def has_cpp_pat() -> bool:
+    """返回当前环境是否已成功加载 C++17 FOU-PAT 加速扩展。"""
+    return _pat_fast is not None
 
 # 5 点高斯–勒让德求积节点与权重（在 [-1, 1] 上对最高 9 次多项式代数精确）。
 _GL5_INNER = math.sqrt(5.0 - 2.0 * math.sqrt(10.0 / 7.0)) / 3.0
@@ -152,6 +163,13 @@ def joint_max_mean_and_quantile(
         # 确定性多跳快路径：各跳均无随机弥散，直接取最大剩余时长。
         max_rem = max(c.point_rem for c in cdfs)
         return max_rem, max_rem
+
+    if _pat_fast is not None and os.environ.get("LEO_DISABLE_CPP_PAT") != "1":
+        specs = [
+            (c.segments, c.point_prob, c.point_rem, c.max_rem, c.breakpoints)
+            for c in cdfs
+        ]
+        return _pat_fast.joint_max_mean_and_quantile_cpp(specs, float(quantile))
 
     t_max = max(c.max_rem for c in cdfs)
     if t_max <= 0.0:

@@ -12,9 +12,15 @@ from dataclasses import replace
 from heapq import heappop, heappush
 from itertools import count
 import math
+import os
 
 from leo_routing.core.models import Edge, LinkStatus, Path, Snapshot
-from leo_routing.core.pat import ConditionalRemCDF, joint_max_mean_and_quantile
+from leo_routing.core.pat import (
+    ConditionalRemCDF,
+    _pat_fast,
+    has_cpp_pat,
+    joint_max_mean_and_quantile,
+)
 
 try:
     import numpy as _np
@@ -589,6 +595,7 @@ def path_readiness_features(
     *,
     use_lookahead: bool = True,
     cdf_evaluators: dict[ConditionalRemCDF, Callable[[float], float]] | None = None,
+    edge_cdf_cache: dict | None = None,
 ) -> dict[str, float]:
     """按式(13)–(14)计算候选路径的可见寿命、窗口联合就绪概率与条件就绪时长分布特征。
 
@@ -604,6 +611,53 @@ def path_readiness_features(
         }
     min_lifetime = min(snapshot.future_lifetime.get(e, 0.0) for e in path)
     window_s = min_lifetime if use_lookahead else math.inf
+
+    def _get_raw_cdf(desc, age: float) -> ConditionalRemCDF:
+        """在同一轮次内按冻结 PAT 描述符与已耗时复用单跳原始条件分布。"""
+        if edge_cdf_cache is None:
+            return desc.conditional_rem_cdf(age)
+        key = (desc.scan_success_prob, desc.scan_fail_s, desc.max_scans, age)
+        cdf = edge_cdf_cache.get(key)
+        if cdf is None:
+            cdf = desc.conditional_rem_cdf(age)
+            edge_cdf_cache[key] = cdf
+        return cdf
+
+    if _pat_fast is not None and os.environ.get("LEO_DISABLE_CPP_PAT") != "1":
+        hops_specs: list[tuple[tuple, float, bool]] = []
+        for edge in path:
+            state = snapshot.links[edge]
+            if state.status == LinkStatus.ACTIVE:
+                continue
+            desc = snapshot.pat_descriptors.get(edge)
+            if desc is not None:
+                age = snapshot.pat_elapsed_s.get(edge, 0.0) if state.status == LinkStatus.PAT else 0.0
+                raw_cdf = _get_raw_cdf(desc, age)
+                hops_specs.append((raw_cdf.segments, 0.0, True))
+            else:
+                rem_e = (
+                    state.remaining_pat
+                    if state.status == LinkStatus.PAT
+                    else snapshot.pat_duration_s.get(edge, 0.0)
+                )
+                hops_specs.append(((), float(rem_e), False))
+        if not hops_specs:
+            return {
+                "min_lifetime_s": min_lifetime if use_lookahead else 0.0,
+                "ready_prob": 1.0 if use_lookahead else 0.0,
+                "expected_ready_s": 0.0,
+                "p90_ready_s": 0.0,
+            }
+        ready_prob, expected_ready, p90_ready = _pat_fast.path_readiness_from_hops_cpp(
+            hops_specs, float(window_s), bool(use_lookahead), 0.9
+        )
+        return {
+            "min_lifetime_s": min_lifetime if use_lookahead else 0.0,
+            "ready_prob": ready_prob,
+            "expected_ready_s": expected_ready,
+            "p90_ready_s": p90_ready,
+        }
+
     ready_prob = 1.0
     hop_cdfs: list[ConditionalRemCDF] = []
     for edge in path:
@@ -613,7 +667,7 @@ def path_readiness_features(
         desc = snapshot.pat_descriptors.get(edge)
         age = snapshot.pat_elapsed_s.get(edge, 0.0) if state.status == LinkStatus.PAT else 0.0
         if desc is not None:
-            hop_cdf = desc.conditional_rem_cdf(age)
+            hop_cdf = _get_raw_cdf(desc, age)
             prob_e, hop_cdf = hop_cdf.success_before(window_s)
         else:
             # 确定性或名义 PAT 模式下的等价就绪判断。

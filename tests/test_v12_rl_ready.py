@@ -2444,6 +2444,118 @@ def test_cpp_r3_actor_infer_equivalence_and_cache_invalidation():
     assert max_diff < 1e-5
 
 
+def test_option2_pat_fast_edge_hash_and_graph_equivalence():
+    """校验 Edge 缓存哈希/序列化、C++17 FOU-PAT 数值精度（<1e-11）以及增量构图写时复制不变性。"""
+    import json
+    import os
+    import pickle
+    from pathlib import Path
+    from leo_routing.core.candidates import btrdr_candidate_snapshot, path_readiness_features
+    from leo_routing.core.models import Edge
+    from leo_routing.core.pat import (
+        ConditionalRemCDF,
+        PATDescriptor,
+        has_cpp_pat,
+        joint_max_mean_and_quantile,
+    )
+    from leo_routing.learning.graph import RoundGraphCache, build_hetero_graph
+    from leo_routing.learning.parallel import build_env_from_raw
+
+    # 1. Edge slots + 缓存哈希 / endpoints / pickle 序列化验证
+    e1 = Edge(0, 1, 2, 3)
+    e2 = Edge(0, 1, 2, 3)
+    e3 = Edge(1, 0, 2, 1)
+    assert e1 == e2 and hash(e1) == hash(e2) and e1 < e3
+    assert e1.endpoints == ((0, 1), (2, 3))
+    e1_unp = pickle.loads(pickle.dumps(e1))
+    assert e1_unp == e1 and hash(e1_unp) == hash(e1) and e1_unp.endpoints == e1.endpoints
+
+    # 2. RoundGraphCache 增量流持有释放 + COW 与全量 build_hetero_graph 严格一致验证
+    raw_cfg = json.loads(Path("configs/v12_gate2_two_flow.json").read_text(encoding="utf-8"))
+    env = build_env_from_raw(7, raw_cfg)
+    snap = env.observe()
+    for _ in range(4):
+        snap = env.step({}).snapshot
+    snap = btrdr_candidate_snapshot(snap, max_paths=8, max_hops=8, use_lookahead=True)
+
+    rc = RoundGraphCache(snap)
+    rc_eval_cache: dict = {}
+    base_g = build_hetero_graph(snap, allow_cancel=True, use_lookahead=True, readiness_cache=rc_eval_cache, round_cache=rc)
+    base_flow_snapshot = base_g.flow_features.clone()
+    flow_ids = list(base_g.flow_ids)
+    assert len(flow_ids) >= 2
+
+    # 先执行一次 build_substep_graph 验证后续 COW 不会污染该返回张量，再依次执行动作推进并比对全量构图
+    sub0 = rc.build_substep_graph(snap, allow_cancel=True, use_lookahead=True, readiness_cache=rc_eval_cache)
+    sub0_flow_ref = sub0.flow_features.clone()
+    cur_snap = snap
+    from dataclasses import replace as dc_replace
+    for f_idx, fid in enumerate(flow_ids[:-1]):
+        opts = rc.cur_actions[f_idx]
+        flags = env.can_preview_actions(cur_snap, fid, opts)
+        legal = [o for o, ok in zip(opts, flags) if ok]
+        act = legal[-1] if len(legal) > 1 else legal[0]
+        next_snap = env.preview_action(cur_snap, fid, act)
+        rc.advance(cur_snap, next_snap, fid)
+        if fid in next_snap.candidates:
+            nc = dict(next_snap.candidates)
+            del nc[fid]
+            next_snap = dc_replace(next_snap, candidates=nc)
+        cur_snap = next_snap
+    # 检查既有引用张量未被 COW 污染
+    assert torch.equal(base_g.flow_features, base_flow_snapshot)
+    assert torch.equal(sub0.flow_features, sub0_flow_ref)
+
+    # 比对末流子步全图、局部子图与完全重新构建的全图在特征张量上严格一致
+    last_idx = len(flow_ids) - 1
+    loc_g, loc_i = rc.build_local_substep_graph(cur_snap, last_idx, allow_cancel=True, use_lookahead=True, readiness_cache=rc_eval_cache)
+    sub_g = rc.build_substep_graph(cur_snap, allow_cancel=True, use_lookahead=True, readiness_cache=rc_eval_cache)
+    fresh_g = build_hetero_graph(cur_snap, allow_cancel=True, use_lookahead=True)
+    assert float((loc_g.flow_features[loc_i] - sub_g.flow_features[last_idx]).abs().max().item()) < 1e-6
+    assert float((sub_g.flow_features[last_idx] - fresh_g.flow_features[last_idx]).abs().max().item()) < 1e-6
+    assert float((sub_g.edge_features - fresh_g.edge_features).abs().max().item()) < 1e-6
+    assert float((sub_g.terminal_features - fresh_g.terminal_features).abs().max().item()) < 1e-6
+
+    # 3. C++17 pat_fast 与纯 Python 数值严格等价（< 1e-11）
+    if not has_cpp_pat():
+        pytest.skip("pat_fast C++17 extension not built in this environment")
+
+    d_fast = PATDescriptor(scan_success_prob=0.65, scan_fail_s=0.45, max_scans=5, grid_points=10, fou_sigma_rad=1e-4)
+    d_slow = PATDescriptor(scan_success_prob=0.32, scan_fail_s=0.80, max_scans=8, grid_points=10, fou_sigma_rad=2e-4)
+    cdfs_le9 = [
+        d_fast.conditional_rem_cdf(0.1),
+        ConditionalRemCDF.deterministic(0.35),
+        d_slow.conditional_rem_cdf(0.95),
+        d_fast.conditional_rem_cdf(0.0),
+    ]
+    cdfs_gt9 = cdfs_le9 * 3  # 12 跳（触发 bisect_subinterval=True 分支）
+    for cdfs in (cdfs_le9, cdfs_gt9):
+        for q in (0.0, 0.5, 0.9, 1.0):
+            cpp_m, cpp_q = joint_max_mean_and_quantile(cdfs, q)
+            os.environ["LEO_DISABLE_CPP_PAT"] = "1"
+            try:
+                py_m, py_q = joint_max_mean_and_quantile(cdfs, q)
+            finally:
+                os.environ.pop("LEO_DISABLE_CPP_PAT", None)
+            assert abs(cpp_m - py_m) < 1e-11
+            assert abs(cpp_q - py_q) < 1e-11
+
+    # 校验 path_readiness_features（含 edge_cdf_cache 与 zero-prob 截断分支）
+    sample_paths = [p for paths in snap.candidates.values() for p in paths if p][:6]
+    edge_cache: dict = {}
+    for p in sample_paths:
+        for use_la in (True, False):
+            res_cpp = path_readiness_features(snap, p, use_lookahead=use_la, edge_cdf_cache=edge_cache)
+            os.environ["LEO_DISABLE_CPP_PAT"] = "1"
+            try:
+                res_py = path_readiness_features(snap, p, use_lookahead=use_la)
+            finally:
+                os.environ.pop("LEO_DISABLE_CPP_PAT", None)
+            for key in ("min_lifetime_s", "ready_prob", "expected_ready_s", "p90_ready_s"):
+                assert abs(res_cpp[key] - res_py[key]) < 1e-11
+
+
+
 
 
 
