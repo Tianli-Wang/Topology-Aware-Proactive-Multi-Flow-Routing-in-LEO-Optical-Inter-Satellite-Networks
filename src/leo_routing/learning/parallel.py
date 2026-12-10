@@ -1230,6 +1230,7 @@ def _rollout_worker_loop(
             enable_alt_pool=cfg.enable_alt_pool,
             enable_bottleneck_pool=cfg.enable_bottleneck_pool,
             enable_unified_head=cfg.enable_unified_head,
+            enable_critic_comp_readout=cfg.enable_critic_comp_readout,
         ).to("cpu")
         model.eval()
         order_rng = random.Random(worker_order_seed)
@@ -1623,6 +1624,7 @@ class ParallelRolloutPool:
                         enable_alt_pool=self.config.enable_alt_pool,
                         enable_bottleneck_pool=self.config.enable_bottleneck_pool,
                         enable_unified_head=self.config.enable_unified_head,
+                        enable_critic_comp_readout=self.config.enable_critic_comp_readout,
                     ).to("cpu")
                     self._single_model.eval()
                 self._single_model.load_state_dict(req.single_state_cpu)
@@ -2704,6 +2706,7 @@ def train_parallel_mappo(
             enable_alt_pool=config.enable_alt_pool,
             enable_bottleneck_pool=config.enable_bottleneck_pool,
             enable_unified_head=config.enable_unified_head,
+            enable_critic_comp_readout=config.enable_critic_comp_readout,
         ).to(device)
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (
@@ -2733,7 +2736,7 @@ def train_parallel_mappo(
                     # 旧检查点无此字段；严格复现旧特征可使用提交 2714165。
                     "pat_feature_version": 2,
                     "graph_feature_version": 2,
-                    "model_structure_version": 2,
+                    "model_structure_version": 3,
                     "optimizer_state": {"actor": actor_optimizer.state_dict(), "critic": critic_optimizer.state_dict()},
                     "config": asdict(config),
                     "environment_config": env_config_dict,

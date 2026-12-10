@@ -711,6 +711,82 @@ def _pool_held_demand_ctx(
     return 0.5 * (mean_ctx + max_ctx) * has_any
 
 
+def _eval_critic_values(
+    model: nn.Module,
+    bg: HeteroGraphInput,
+    fgid: torch.Tensor,
+    egid: torch.Tensor,
+    n_sub: int,
+) -> torch.Tensor:
+    """统一计算单图或合批超图的集中式 Critic 价值，可选叠加流级加性竞争感知读出（P0-3）。"""
+    c_flow, c_path, c_edge, demand_edge_ctx, _ = (
+        model.critic_encoder.encode_with_demand_ctx(bg)
+    )
+    device = model.critic_head[0].weight.device
+    fgid_dev = fgid.to(device)
+    egid_dev = egid.to(device)
+    flow_pool = _scatter_mean(c_flow, fgid_dev, n_sub)
+    edge_pool = _scatter_mean(c_edge, egid_dev, n_sub)
+    global_feat = bg.global_features.to(device)
+    if global_feat.ndim == 1:
+        global_feat = global_feat.unsqueeze(0)
+    v_base = model.critic_head(
+        torch.cat([flow_pool, edge_pool, global_feat], dim=-1)
+    ).squeeze(-1)
+    if not getattr(model, "enable_critic_comp_readout", False):
+        return v_base
+
+    num_flows = c_flow.shape[0]
+    if num_flows == 0:
+        return v_base
+
+    # 1) 单流自身状态估值：体现多流并发规模的广延可加性，避免全图均值池化抹平流数尺度
+    v_flow = model.critic_flow_self_head(c_flow)
+
+    # 2) 流内可行候选路径竞争表征：仅保留存在物理可行备路的流，其余置零防止背景流稀释
+    if c_path.shape[0] > 0:
+        owner = bg.path_owner_flow.to(device)
+        x_path = bg.path_features.to(device)
+        legacy_obs = bool(getattr(bg, "legacy_observability", False))
+        if not legacy_obs and x_path.shape[1] >= HETERO_PATH_DIM:
+            feas_mask = x_path[:, 14] > 0.5
+            c_path_sel = c_path[feas_mask]
+            owner_sel = owner[feas_mask]
+        else:
+            c_path_sel = c_path
+            owner_sel = owner
+        if owner_sel.numel() > 0:
+            has_path = c_flow.new_zeros((num_flows, 1))
+            has_path.index_fill_(0, owner_sel, 1.0)
+            c_flow_path = (
+                model.critic_path_norm(_scatter_mean(c_path_sel, owner_sel, num_flows))
+                * has_path
+            )
+        else:
+            c_flow_path = c_flow.new_zeros((num_flows, model.hidden_dim))
+    else:
+        c_flow_path = c_flow.new_zeros((num_flows, model.hidden_dim))
+
+    # 3) 流内边需求共享与端口争用表征：覆盖在服/在建资源占用与终端竞争强度
+    if demand_edge_ctx.shape[0] > 0:
+        d_flow = bg.demand_flow_idx.to(device)
+        has_dem = c_flow.new_zeros((num_flows, 1))
+        has_dem.index_fill_(0, d_flow, 1.0)
+        c_flow_dem = (
+            model.critic_dem_norm(_scatter_mean(demand_edge_ctx, d_flow, num_flows))
+            * has_dem
+        )
+    else:
+        c_flow_dem = c_flow.new_zeros((num_flows, model.hidden_dim))
+
+    # 4) 叠加流级竞争残差并按所属子图求和，构成广延可加的集中式价值估计
+    v_flow = v_flow + model.critic_flow_comp_head(
+        torch.cat([c_flow_path, c_flow_dem], dim=-1)
+    )
+    v_sum = _scatter_sum(v_flow, fgid_dev, n_sub).squeeze(-1)
+    return v_base + v_sum
+
+
 class HeteroFlowActorCritic(nn.Module):
     """基于异构图编码器的流级参数共享 Actor 与独立集中式 Critic。"""
 
@@ -724,6 +800,7 @@ class HeteroFlowActorCritic(nn.Module):
         enable_alt_pool: bool = True,
         enable_bottleneck_pool: bool = True,
         enable_unified_head: bool = True,
+        enable_critic_comp_readout: bool = True,
     ):
         super().__init__()
         if arch not in ("r3_hetero", "r2_attention"):
@@ -737,6 +814,7 @@ class HeteroFlowActorCritic(nn.Module):
         self.enable_alt_pool = enable_alt_pool
         self.enable_bottleneck_pool = enable_bottleneck_pool
         self.enable_unified_head = enable_unified_head
+        self.enable_critic_comp_readout = enable_critic_comp_readout
 
         if arch == "r3_hetero":
             self.actor_encoder = HeteroDualPathEncoder(
@@ -781,12 +859,32 @@ class HeteroFlowActorCritic(nn.Module):
         self.actor_cancel_ctx_head = _mlp(3 * hidden_dim, hidden_dim, 1)
         self.actor_cancel_uni_scale = nn.Parameter(torch.ones(()))
 
-        # 第 IV-F 节集中式 Critic：流均值池化 + 物理边均值池化 + 全局相位与对数负载统计量
+        # 第 IV-F 节集中式 Critic：流均值池化 + 物理边均值池化 + 全局相位与对数负载统计量，
+        # 以及 P0-3 流级加性竞争感知读出分支（兼顾流数广延性与局部竞争代价估计）
         self.critic_head = nn.Sequential(
             nn.Linear(2 * hidden_dim + HETERO_GLOBAL_DIM, hidden_dim),
             nn.LeakyReLU(0.1),
             nn.Linear(hidden_dim, 1),
         )
+        flow_hidden = max(16, hidden_dim // 2)
+        self.critic_flow_self_head = nn.Sequential(
+            nn.Linear(hidden_dim, flow_hidden),
+            nn.LeakyReLU(0.1),
+            nn.Linear(flow_hidden, 1),
+        )
+        self.critic_path_norm = nn.LayerNorm(hidden_dim)
+        self.critic_dem_norm = nn.LayerNorm(hidden_dim)
+        self.critic_flow_comp_head = nn.Sequential(
+            nn.Linear(2 * hidden_dim, flow_hidden),
+            nn.LeakyReLU(0.1),
+            nn.Linear(flow_hidden, 1),
+        )
+        # 采用温和残差末层幅值，避免流级加性分支在训练早期方差过大或过度拟合单条轨迹噪声
+        with torch.no_grad():
+            self.critic_flow_self_head[-1].weight.mul_(0.2)
+            self.critic_flow_self_head[-1].bias.zero_()
+            self.critic_flow_comp_head[-1].weight.mul_(0.05)
+            self.critic_flow_comp_head[-1].bias.zero_()
 
     def actor_output_layers(self) -> tuple[nn.Linear, ...]:
         """返回需要配合残差先验做初始幅值缩放的所有 Actor 末层线性投影。"""
@@ -886,22 +984,24 @@ class HeteroFlowActorCritic(nn.Module):
         )
         return keep_all, cancel_all, path_scores_all, path_u
 
+    def values_for_batched_graph(
+        self,
+        bg: HeteroGraphInput,
+        fgid: torch.Tensor,
+        egid: torch.Tensor,
+        n_sub: int,
+    ) -> torch.Tensor:
+        """对合批超图中的所有子图一次性计算集中式 Critic 状态价值（单图与合批共用的唯一前向入口）。"""
+        return _eval_critic_values(self, bg, fgid, egid, n_sub)
+
     def value(self, graph: HeteroGraphInput) -> torch.Tensor:
         """在随机排列抽取前评价轮首全网状态价值 V_varphi^beta(S_n)。"""
-        c_flow, _, c_edge = self.critic_encoder.encode(graph)
         device = self.critic_head[0].weight.device
-        flow_pool = (
-            c_flow.mean(dim=0)
-            if c_flow.numel() > 0
-            else c_flow.new_zeros((self.hidden_dim,))
-        )
-        edge_pool = (
-            c_edge.mean(dim=0)
-            if c_edge.numel() > 0
-            else c_edge.new_zeros((self.hidden_dim,))
-        )
-        global_feat = graph.global_features.to(device)
-        return self.critic_head(torch.cat([flow_pool, edge_pool, global_feat], dim=-1)).squeeze(-1)
+        num_flows = int(graph.flow_features.shape[0])
+        num_edges = int(graph.edge_features.shape[0])
+        fgid = torch.zeros((num_flows,), dtype=torch.long, device=device)
+        egid = torch.zeros((num_edges,), dtype=torch.long, device=device)
+        return self.values_for_batched_graph(graph, fgid, egid, 1).squeeze(0)
 
     def masked_distribution(
         self,
@@ -1062,6 +1162,7 @@ def build_actor_critic(
     enable_alt_pool: bool = True,
     enable_bottleneck_pool: bool = True,
     enable_unified_head: bool = True,
+    enable_critic_comp_readout: bool = True,
 ) -> HeteroFlowActorCritic:
     """统一模型工厂：按架构名创建 R3 双通路异构图或 R2 无关系注意力图模型。"""
     if arch not in ("r3_hetero", "r2_attention"):
@@ -1074,4 +1175,5 @@ def build_actor_critic(
         enable_alt_pool=enable_alt_pool,
         enable_bottleneck_pool=enable_bottleneck_pool,
         enable_unified_head=enable_unified_head,
+        enable_critic_comp_readout=enable_critic_comp_readout,
     )

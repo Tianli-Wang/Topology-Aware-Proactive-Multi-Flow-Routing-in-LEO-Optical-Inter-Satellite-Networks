@@ -921,11 +921,7 @@ def _forward_critic_chunk(
 ) -> torch.Tensor:
     """对单个预迁移 Critic 分块超图执行前向估值，返回形状为 (n_sub,) 的状态价值张量。"""
     bg, fgid, egid, n_sub = chunk
-    c_flow, _, c_edge = model.critic_encoder.encode(bg)
-    flow_pool = _scatter_mean(c_flow, fgid, n_sub)
-    edge_pool = _scatter_mean(c_edge, egid, n_sub)
-    v_in = torch.cat([flow_pool, edge_pool, bg.global_features], dim=-1)
-    return model.critic_head(v_in).squeeze(-1)
+    return model.values_for_batched_graph(bg, fgid, egid, n_sub)
 
 
 def _forward_actor_chunk_masked_logits(

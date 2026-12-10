@@ -31,7 +31,7 @@ from leo_routing.core.models import ActionKind
 from leo_routing.core.progress import make_progress
 from .batching import _merge_disjoint_graphs, _prepare_critic_chunks, _to_device_graph, _batched_critic_values
 from .graph import HeteroGraphInput, build_hetero_graph, compute_endpoint_avail_ratios
-from .hetero_model import HeteroFlowActorCritic, build_actor_critic
+from .hetero_model import HeteroFlowActorCritic, _eval_critic_values, build_actor_critic
 from .parallel import (
     _configure_worker_threads,
     _raise_nofile_limit,
@@ -559,6 +559,11 @@ class CentJointActorCritic(nn.Module):
         self.actor_keep_head = base.actor_keep_head
         self.actor_cancel_head = base.actor_cancel_head
         self.critic_head = base.critic_head
+        self.enable_critic_comp_readout = base.enable_critic_comp_readout
+        self.critic_flow_self_head = base.critic_flow_self_head
+        self.critic_path_norm = base.critic_path_norm
+        self.critic_dem_norm = base.critic_dem_norm
+        self.critic_flow_comp_head = base.critic_flow_comp_head
         # 新增集中式流优先权头：joint_logit(f, a) = prio(h_f) + action_logit(f, a)
         self.actor_cent_priority = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
@@ -566,12 +571,21 @@ class CentJointActorCritic(nn.Module):
             nn.Linear(hidden_dim, 1),
         )
 
+    def values_for_batched_graph(
+        self,
+        bg: HeteroGraphInput,
+        fgid: torch.Tensor,
+        egid: torch.Tensor,
+        n_sub: int,
+    ) -> torch.Tensor:
+        """对合批超图中的所有子图一次性计算集中式 Critic 状态价值（复用 P0-3 竞争感知读出）。"""
+        return _eval_critic_values(self, bg, fgid, egid, n_sub)
+
     def value(self, graph: HeteroGraphInput) -> torch.Tensor:
-        c_flow, _, c_edge = self.critic_encoder.encode(graph)
         device = self.critic_head[0].weight.device
-        flow_pool = c_flow.mean(dim=0) if c_flow.numel() > 0 else c_flow.new_zeros((self.hidden_dim,))
-        edge_pool = c_edge.mean(dim=0) if c_edge.numel() > 0 else c_edge.new_zeros((self.hidden_dim,))
-        return self.critic_head(torch.cat([flow_pool, edge_pool, graph.global_features.to(device)], dim=-1)).squeeze(-1)
+        fgid = torch.zeros((int(graph.flow_features.shape[0]),), dtype=torch.long, device=device)
+        egid = torch.zeros((int(graph.edge_features.shape[0]),), dtype=torch.long, device=device)
+        return self.values_for_batched_graph(graph, fgid, egid, 1).squeeze(0)
 
     def score_paths(self, h_flow_for_paths: torch.Tensor, h_path: torch.Tensor):
         if h_path.shape[0] == 0:

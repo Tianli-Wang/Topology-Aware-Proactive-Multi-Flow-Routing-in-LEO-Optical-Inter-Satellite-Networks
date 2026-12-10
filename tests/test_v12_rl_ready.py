@@ -848,17 +848,24 @@ def test_legacy_10dim_hetero_checkpoint_migration(tmp_path, arch):
             ref_model.actor_cancel_act_proj,
             ref_model.actor_keep_ctx_head,
             ref_model.actor_cancel_ctx_head,
+            ref_model.critic_flow_self_head,
+            ref_model.critic_flow_comp_head,
         ):
             for p in mod.parameters():
                 p.zero_()
-        for norm_m in (ref_model.actor_keep_act_norm, ref_model.actor_cancel_act_norm):
+        for norm_m in (
+            ref_model.actor_keep_act_norm,
+            ref_model.actor_cancel_act_norm,
+            ref_model.critic_path_norm,
+            ref_model.critic_dem_norm,
+        ):
             norm_m.weight.fill_(1.0)
             norm_m.bias.zero_()
         ref_model.actor_keep_uni_scale.zero_()
         ref_model.actor_cancel_uni_scale.zero_()
 
-    # 构造旧版 10 维流特征 + 14 维路径/边 + 5 维终端且不含 phi_d 与 P0-2 模块的检查点
-    p02_skip_tokens = (
+    # 构造旧版 10 维流特征 + 14 维路径/边 + 5 维终端且不含 phi_d 与 P0-2/P0-3 模块的检查点
+    p02_p03_skip_tokens = (
         ".flow_pool_ext.",
         ".demand_pool_ext.",
         ".hop_pool_ext.",
@@ -869,10 +876,14 @@ def test_legacy_10dim_hetero_checkpoint_migration(tmp_path, arch):
         "actor_cancel_ctx_head.",
         "actor_keep_uni_scale",
         "actor_cancel_uni_scale",
+        "critic_flow_self_head.",
+        "critic_path_norm.",
+        "critic_dem_norm.",
+        "critic_flow_comp_head.",
     )
     legacy_state = {}
     for k, v in ref_model.state_dict().items():
-        if ".phi_d." in k or any(tok in k for tok in p02_skip_tokens):
+        if ".phi_d." in k or any(tok in k for tok in p02_p03_skip_tokens):
             continue
         if k.endswith("phi_f.0.weight"):
             legacy_state[k] = torch.cat([v[:, :10], v[:, HETERO_FLOW_DIM:]], dim=1)
@@ -2034,10 +2045,15 @@ def test_p0_2_pooling_unified_head_local_and_batch_equivalence(tmp_path):
         torch.testing.assert_close(lp_b, lp_s, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(ent_b, ent_s, atol=1e-5, rtol=1e-5)
 
-    # 4. 剥离全部 P0-2 键构造 P0-1 检查点并加载，核验与关闭 P0-2 的基准完全等价
+    # 4. 剥离全部 P0-2/P0-3 键构造 P0-1 检查点并加载，核验与关闭 P0-2/P0-3 的基准完全等价
     torch.manual_seed(23)
     ref_p01 = build_actor_critic(
-        "r3_hetero", 16, enable_alt_pool=False, enable_bottleneck_pool=False, enable_unified_head=False
+        "r3_hetero",
+        16,
+        enable_alt_pool=False,
+        enable_bottleneck_pool=False,
+        enable_unified_head=False,
+        enable_critic_comp_readout=False,
     ).eval()
     p02_only_tokens = (
         ".flow_pool_ext.",
@@ -2050,6 +2066,10 @@ def test_p0_2_pooling_unified_head_local_and_batch_equivalence(tmp_path):
         "actor_cancel_ctx_head.",
         "actor_keep_uni_scale",
         "actor_cancel_uni_scale",
+        "critic_flow_self_head.",
+        "critic_path_norm.",
+        "critic_dem_norm.",
+        "critic_flow_comp_head.",
     )
     p01_state = {
         k: v.clone()
@@ -2068,6 +2088,120 @@ def test_p0_2_pooling_unified_head_local_and_batch_equivalence(tmp_path):
             atol=1e-6,
             rtol=1e-6,
         )
+
+
+def test_p0_3_critic_gradient_flow_competition_sensitivity_and_compat(tmp_path):
+    """验证 P0-3 Critic 后端梯度打通、同特征竞争拓扑分辨、合批与稳态校准一致性及 P0-2 检查点兼容。"""
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    from leo_routing.learning.batching import _batched_critic_values
+    from leo_routing.learning.graph import HETERO_EDGE_DIM, HETERO_FLOW_DIM, HETERO_TERMINAL_DIM
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import calibrate_critic_steady_state_bias
+    from leo_routing.learning.trainer import split_actor_critic_params
+
+    # 1. 构造含异向争用(m^port)与同边共享(m^share)的双场景图用于梯度审计
+    _, geom_c, traf_c, _ = make_two_flow_contention_scenario(
+        parameters={"mode": "contention", "delta_s": 2.0, "hold_q_s": 6.0, "backup_d_s": 5.0}
+    )
+    env_c = RoutingEnv(EnvConfig(event_driven=True, delta_t=1.0, channel_slots=4, allow_rejection=False), geom_c, traf_c)
+    snap_c = btrdr_candidate_snapshot(env_c.observe())
+    g_c = build_hetero_graph(snap_c, allow_cancel=True, use_lookahead=True)
+
+    _, geom_s, traf_s, _ = make_two_flow_contention_scenario(
+        parameters={"mode": "share", "delta_s": 2.0, "hold_q_s": 6.0, "backup_d_s": 5.0}
+    )
+    env_s = RoutingEnv(EnvConfig(event_driven=True, delta_t=1.0, channel_slots=4, allow_rejection=False), geom_s, traf_s)
+    snap_s = btrdr_candidate_snapshot(env_s.observe())
+    g_s = build_hetero_graph(snap_s, allow_cancel=True, use_lookahead=True)
+
+    torch.manual_seed(7)
+    m_old = build_actor_critic("r3_hetero", 16, enable_critic_comp_readout=False)
+    m_old.zero_grad()
+    (m_old.value(g_c) + m_old.value(g_s)).backward()
+    for mod_name in ("phi_z", "phi_d", "phi_s", "phi_c", "phi_r", "phi_p"):
+        for p in getattr(m_old.critic_encoder, mod_name).parameters():
+            assert p.grad is None or float(p.grad.abs().max()) == 0.0
+
+    torch.manual_seed(7)
+    m_new = build_actor_critic("r3_hetero", 16, enable_critic_comp_readout=True)
+    m_new.zero_grad()
+    (m_new.value(g_c) + m_new.value(g_s)).backward()
+    for mod_name in ("path_init", "edge_init", "phi_f", "phi_z", "phi_d", "phi_s", "phi_c", "phi_r", "phi_p"):
+        norms = [float(p.grad.norm()) for p in getattr(m_new.critic_encoder, mod_name).parameters() if p.grad is not None]
+        assert norms and any(n > 1e-8 for n in norms), f"Critic 编码器模块 {mod_name} 未获得有效梯度"
+    self_norms = [float(p.grad.norm()) for p in m_new.critic_flow_self_head.parameters() if p.grad is not None]
+    assert self_norms and any(n > 1e-8 for n in self_norms)
+    comp_norms = [float(p.grad.norm()) for p in m_new.critic_flow_comp_head.parameters() if p.grad is not None]
+    assert comp_norms and any(n > 1e-8 for n in comp_norms)
+
+    # 2. 同节点/路径/边特征，仅 edge_terminal_idx 是否产生同端竞争不同：检验 Critic 拓扑竞争分辨力
+    rng_g = torch.Generator().manual_seed(11)
+    f_feat = torch.rand((2, HETERO_FLOW_DIM), generator=rng_g)
+    e_feat = torch.rand((2, HETERO_EDGE_DIM), generator=rng_g)
+    t_feat = torch.rand((4, HETERO_TERMINAL_DIM), generator=rng_g)
+    g_disjoint = _build_synthetic_graph(
+        2, [(0, 1), (2, 3)], [(0, [0]), (1, [1])],
+        flow_features=f_feat, edge_features=e_feat, term_features=t_feat,
+    )
+    g_contend = _build_synthetic_graph(
+        2, [(0, 1), (0, 2)], [(0, [0]), (1, [1])],
+        flow_features=f_feat, edge_features=e_feat, term_features=t_feat,
+    )
+    m_old.eval()
+    m_new.eval()
+    with torch.no_grad():
+        assert abs(float(m_old.value(g_contend) - m_old.value(g_disjoint))) < 1e-6
+        assert abs(float(m_new.value(g_contend) - m_new.value(g_disjoint))) > 1e-4
+
+        # 3. 合批 Critic 前向与单图 value() 严格一致，且支持跨无路径/多路径图混合合批
+        snap_empty = deepcopy(snap_c)
+        snap_empty.candidates = {0: [], 1: []}
+        g_empty = build_hetero_graph(snap_empty, allow_cancel=True, use_lookahead=True)
+        batch_graphs = [g_c, g_empty, g_contend, g_disjoint]
+        v_batch = _batched_critic_values(m_new, batch_graphs, chunk_size=2)
+        v_single = torch.stack([m_new.value(g) for g in batch_graphs])
+        torch.testing.assert_close(v_batch, v_single, atol=1e-5, rtol=1e-5)
+
+        # 4. calibrate_critic_steady_state_bias 精确平移总价值
+        fake_rollouts = [
+            SimpleNamespace(
+                rewards=[-10.0, -10.0],
+                durations=[1.0, 1.0],
+                values=[float(m_new.value(g_c)), float(m_new.value(g_contend))],
+                bootstrap_value=float(m_new.value(g_disjoint)),
+            )
+        ]
+        cal = calibrate_critic_steady_state_bias(m_new, fake_rollouts, discount_rate=0.01)
+        assert cal is not None
+        assert float(m_new.value(g_c)) == pytest.approx(fake_rollouts[0].values[0], abs=1e-4)
+        assert float(m_new.value(g_contend)) == pytest.approx(fake_rollouts[0].values[1], abs=1e-4)
+
+    # 5. 参数拆分归类检查 & P0-2 检查点向 P0-3 无损迁移
+    actor_p, critic_p = split_actor_critic_params(m_new)
+    assert actor_p and critic_p
+
+    torch.manual_seed(41)
+    ref_p02 = build_actor_critic("r3_hetero", 16, enable_critic_comp_readout=False).eval()
+    p03_only_tokens = (
+        "critic_flow_self_head.",
+        "critic_path_norm.",
+        "critic_dem_norm.",
+        "critic_flow_comp_head.",
+    )
+    p02_state = {
+        k: v.clone()
+        for k, v in ref_p02.state_dict().items()
+        if not any(tok in k for tok in p03_only_tokens)
+    }
+    p02_ckpt = tmp_path / "p02_compat.pt"
+    p02_cfg = TrainConfig(rollout_steps=2, updates=1, epochs=1, hidden_dim=16, arch="r3_hetero")
+    torch.save({"model_state": p02_state, "config": asdict(p02_cfg), "allow_rejection": False}, p02_ckpt)
+    loaded_p03 = load_policy(p02_ckpt)
+    with torch.no_grad():
+        torch.testing.assert_close(loaded_p03.model.value(g_c), ref_p02.value(g_c), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(loaded_p03.model.value(g_contend), ref_p02.value(g_contend), atol=1e-6, rtol=1e-6)
+
 
 
 

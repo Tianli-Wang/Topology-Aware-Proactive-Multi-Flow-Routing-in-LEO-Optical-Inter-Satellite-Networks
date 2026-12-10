@@ -27,6 +27,7 @@ from .graph import (
     HETERO_DEMAND_DIM,
     HETERO_EDGE_DIM,
     HETERO_FLOW_DIM,
+    HETERO_GLOBAL_DIM,
     HETERO_PATH_DIM,
     HETERO_PATH_EDGE_DIM,
     HETERO_TERMINAL_DIM,
@@ -77,10 +78,11 @@ class TrainConfig:
     arch: str = "r3_hetero"
     ablate_share: bool = False
     ablate_port: bool = False
-    # P0-2 异构图池化与竞争感知统一动作头开关（默认全开；设 False 可用于逐模块消融）
+    # P0-2 / P0-3 异构图池化、统一动作头与竞争感知 Critic 开关（默认全开；设 False 可用于逐模块消融）
     enable_alt_pool: bool = True
     enable_bottleneck_pool: bool = True
     enable_unified_head: bool = True
+    enable_critic_comp_readout: bool = True
     use_lookahead: bool = True
     normalize_advantage: bool = True
     clip_mode: str = "per_flow"
@@ -248,7 +250,7 @@ class TrainConfig:
             raise ValueError("skip_forced_actor_samples 必须是布尔值")
         if not isinstance(self.use_local_actor_graph, bool):
             raise ValueError("use_local_actor_graph 必须是布尔值")
-        for name in ("enable_alt_pool", "enable_bottleneck_pool", "enable_unified_head"):
+        for name in ("enable_alt_pool", "enable_bottleneck_pool", "enable_unified_head", "enable_critic_comp_readout"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} 必须是布尔值")
         if not isinstance(self.dynamic_worker_steps, bool):
@@ -931,6 +933,7 @@ def train(
             enable_alt_pool=config.enable_alt_pool,
             enable_bottleneck_pool=config.enable_bottleneck_pool,
             enable_unified_head=config.enable_unified_head,
+            enable_critic_comp_readout=config.enable_critic_comp_readout,
         ).to(device)
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (
@@ -1005,7 +1008,7 @@ def train(
                 # 旧检查点无此字段；严格复现旧特征可使用提交 2714165。
                 "pat_feature_version": 2,
                 "graph_feature_version": 2,
-                "model_structure_version": 2,
+                "model_structure_version": 3,
                 "optimizer_state": {
                     "actor": actor_optimizer.state_dict(),
                     "critic": critic_optimizer.state_dict(),
@@ -1285,6 +1288,23 @@ def _migrate_legacy_hetero_state(
             migrated[f"{ctx_p}.2.bias"] = ref_tensor.new_zeros((1,))
         if scale_k not in migrated:
             migrated[scale_k] = ref_tensor.new_zeros(())
+
+    # 11) P0-3 流级加性竞争感知 Critic 读出：旧检查点缺失时残差头权重严格置零，保证 v_sum == 0.0
+    flow_hidden = max(16, hidden_dim // 2)
+    if "critic_flow_self_head.0.weight" not in migrated:
+        migrated["critic_flow_self_head.0.weight"] = ref_tensor.new_zeros((flow_hidden, hidden_dim))
+        migrated["critic_flow_self_head.0.bias"] = ref_tensor.new_zeros((flow_hidden,))
+        migrated["critic_flow_self_head.2.weight"] = ref_tensor.new_zeros((1, flow_hidden))
+        migrated["critic_flow_self_head.2.bias"] = ref_tensor.new_zeros((1,))
+    for norm_name in ("critic_path_norm", "critic_dem_norm"):
+        if f"{norm_name}.weight" not in migrated:
+            migrated[f"{norm_name}.weight"] = ref_tensor.new_ones((hidden_dim,))
+            migrated[f"{norm_name}.bias"] = ref_tensor.new_zeros((hidden_dim,))
+    if "critic_flow_comp_head.0.weight" not in migrated:
+        migrated["critic_flow_comp_head.0.weight"] = ref_tensor.new_zeros((flow_hidden, 2 * hidden_dim))
+        migrated["critic_flow_comp_head.0.bias"] = ref_tensor.new_zeros((flow_hidden,))
+        migrated["critic_flow_comp_head.2.weight"] = ref_tensor.new_zeros((1, flow_hidden))
+        migrated["critic_flow_comp_head.2.bias"] = ref_tensor.new_zeros((1,))
     return migrated
 
 
@@ -1312,6 +1332,7 @@ def load_policy(
         enable_alt_pool=config.enable_alt_pool,
         enable_bottleneck_pool=config.enable_bottleneck_pool,
         enable_unified_head=config.enable_unified_head,
+        enable_critic_comp_readout=config.enable_critic_comp_readout,
     ).to(target_device)
     model.load_state_dict(state_dict)
     if allow_rejection is None:
