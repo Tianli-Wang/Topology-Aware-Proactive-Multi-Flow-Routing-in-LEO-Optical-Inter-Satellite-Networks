@@ -2457,6 +2457,13 @@ def update_mappo_from_rollouts(
                 "stale_init_clip_fraction": (
                     stale_init_clip_count / stale_init_clip_denom if stale_init_clip_denom > 0 else 0.0
                 ),
+                "active_flows": int(active_flows),
+                "active_non_empty_events": int(active_non_empty_events),
+                "mean_active_flows_per_active_event": (
+                    float(active_flows) / float(active_non_empty_events)
+                    if active_non_empty_events > 0
+                    else 0.0
+                ),
             }
             if epoch_callback:
                 epoch_callback(epoch_index + 1)
@@ -2606,6 +2613,13 @@ def update_mappo_from_rollouts(
                     joint_abs_log_ratio_sum / non_empty_events if non_empty_events > 0 else 0.0
                 ),
                 "actor_updated": bool(update_actor),
+                "active_flows": int(active_flows),
+                "active_non_empty_events": int(active_non_empty_events),
+                "mean_active_flows_per_active_event": (
+                    float(active_flows) / float(active_non_empty_events)
+                    if active_non_empty_events > 0
+                    else 0.0
+                ),
             }
 
             if epoch_callback:
@@ -2802,7 +2816,16 @@ def train_parallel_mappo(
                     raise FileNotFoundError(f"预训练复用检查点不存在（{stage_label}）：{ckpt_file}")
                 loaded = torch.load(ckpt_file, map_location="cpu", weights_only=True)
                 loaded_cfg = loaded.get("config") or {}
-                for field_name in ("arch", "hidden_dim", "ablate_share", "ablate_port"):
+                for field_name in (
+                    "arch",
+                    "hidden_dim",
+                    "ablate_share",
+                    "ablate_port",
+                    "enable_alt_pool",
+                    "enable_bottleneck_pool",
+                    "enable_unified_head",
+                    "enable_critic_comp_readout",
+                ):
                     if field_name in loaded_cfg and loaded_cfg[field_name] != getattr(config, field_name):
                         raise ValueError(
                             f"复用 {stage_label} 检查点 {ckpt_file} 与当前配置不匹配："
@@ -2890,6 +2913,15 @@ def train_parallel_mappo(
             prefetched_for_update: int | None = None
             prefetch_dispatch_s = 0.0
             prefetch_started_at = 0.0
+            actor_updates_done = 0
+
+            def _is_actor_update(upd_idx: int, used_events: int) -> bool:
+                """判定当前更新是否解冻 Actor；支持同时按轮次与按物理交互事件数对齐 Critic 预热期。"""
+                if upd_idx < config.critic_warmup_updates:
+                    return False
+                if config.critic_warmup_events is not None and used_events < config.critic_warmup_events:
+                    return False
+                return True
 
             def _plan_steps_for_update(used_events: int, ema: list[float] | None) -> int | list[int] | None:
                 limit = (
@@ -2920,8 +2952,8 @@ def train_parallel_mappo(
                 # 工作台通过可选观察器记录采样阶段。命令行调用默认跳过全部回调。
                 if observer:
                     observer.phase("rollout_started", update_index + 1)
-                update_actor = update_index >= config.critic_warmup_updates
                 used_before = history[-1]["steps"] if history else 0
+                update_actor = _is_actor_update(update_index, used_before)
                 if prefetched_for_update == update_index:
                     t_wait0 = perf_counter()
                     rollouts, worker_stats = pool.finish_collect(sync_model=model)
@@ -2977,7 +3009,9 @@ def train_parallel_mappo(
                         used_before + batch_total_events, worker_step_ema
                     )
                     if next_steps is not None:
-                        next_update_actor = (update_index + 1) >= config.critic_warmup_updates
+                        next_update_actor = _is_actor_update(
+                            update_index + 1, used_before + batch_total_events
+                        )
                         t_disp0 = perf_counter()
                         pool.start_collect(
                             model, next_steps, include_actor_chunks=next_update_actor
@@ -2988,7 +3022,8 @@ def train_parallel_mappo(
 
                 cur_bc_kl_coef = 0.0
                 if update_actor:
-                    actor_step = update_index - config.critic_warmup_updates + 1
+                    actor_updates_done += 1
+                    actor_step = actor_updates_done
                     if config.actor_warmup_updates > 0:
                         lr_scale = min(1.0, actor_step / float(config.actor_warmup_updates))
                         for pg in actor_optimizer.param_groups:
@@ -3039,6 +3074,19 @@ def train_parallel_mappo(
                 non_exempt_switch_penalty_per_physical_s = (
                     sum(float(ws.get("non_exempt_switch_penalty_sum", 0.0)) for ws in worker_stats) / denom_s
                 )
+                worker_phys_list = [float(ws.get("batch_physical_s", 0.0)) for ws in worker_stats]
+                if config.gae_decay_rate is not None:
+                    gae_mode = "physical"
+                    gae_effective_tau_s = 1.0 / (float(config.discount_rate) + float(config.gae_decay_rate))
+                else:
+                    gae_mode = "event"
+                    if float(config.gae_lambda) < 1.0:
+                        gae_effective_tau_s = 1.0 / (
+                            float(config.discount_rate)
+                            - math.log(max(float(config.gae_lambda), 1e-12)) / max(mean_event_dt_s, 1e-9)
+                        )
+                    else:
+                        gae_effective_tau_s = 1.0 / float(config.discount_rate)
                 metrics.update(
                     update=update_index + 1,
                     environment_time=worker_stats[0]["env_time"],
@@ -3056,6 +3104,14 @@ def train_parallel_mappo(
                         if config.rollout_physical_seconds is not None else 0.0
                     ),
                     mean_event_dt_s=mean_event_dt_s,
+                    gae_mode=gae_mode,
+                    gae_effective_tau_s=gae_effective_tau_s,
+                    actor_equal_active_event_weight=bool(config.actor_equal_active_event_weight),
+                    worker_physical_s_min=min(worker_phys_list) if worker_phys_list else 0.0,
+                    worker_physical_s_max=max(worker_phys_list) if worker_phys_list else 0.0,
+                    worker_physical_s_mean=(
+                        sum(worker_phys_list) / len(worker_phys_list) if worker_phys_list else 0.0
+                    ),
                     raw_cost_per_physical_s=raw_cost_per_physical_s,
                     waiting_per_physical_s=waiting_per_physical_s,
                     interruption_per_physical_s=interruption_per_physical_s,

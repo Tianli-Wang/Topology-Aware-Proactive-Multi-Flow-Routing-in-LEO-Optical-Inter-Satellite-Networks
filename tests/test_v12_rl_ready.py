@@ -2203,6 +2203,82 @@ def test_p0_3_critic_gradient_flow_competition_sensitivity_and_compat(tmp_path):
         torch.testing.assert_close(loaded_p03.model.value(g_contend), ref_p02.value(g_contend), atol=1e-6, rtol=1e-6)
 
 
+def test_p1_physical_time_gae_invariance_and_event_warmup_diagnostics(tmp_path):
+    """验证 P1 物理时间 GAE 心跳插值不变性、事件级 Critic 预热门控与物理时间诊断日志字段。"""
+    import json
+    import math
+    from pathlib import Path
+    from leo_routing.learning.parallel import train_parallel_mappo
+    from leo_routing.learning.rollout import continuous_time_gae
+
+    # 1. 验证连续物理时间 GAE 在插入零惩罚、严格一致性的中间心跳节点时对 adv[0] 保持严格不变，
+    #    而旧版逐事件折扣 gae_lambda=0.95 会因步数增加引入显著漂移
+    r_base = torch.tensor([-2.0, -3.0], dtype=torch.float32)
+    v_base = torch.tensor([-10.0, -12.0], dtype=torch.float32)
+    dt_base = torch.tensor([0.5, 0.5], dtype=torch.float32)
+    beta = 0.01
+    v_boot = -11.0
+    v_mid = math.exp(-beta * 0.3) * (-12.0)
+
+    r_split = torch.tensor([-2.0, 0.0, -3.0], dtype=torch.float32)
+    v_split = torch.tensor([-10.0, v_mid, -12.0], dtype=torch.float32)
+    dt_split = torch.tensor([0.2, 0.3, 0.5], dtype=torch.float32)
+
+    adv_phys_base, _ = continuous_time_gae(
+        r_base, v_base, dt_base, v_boot, discount_rate=beta, gae_lambda=0.95, gae_decay_rate=0.05
+    )
+    adv_phys_split, _ = continuous_time_gae(
+        r_split, v_split, dt_split, v_boot, discount_rate=beta, gae_lambda=0.95, gae_decay_rate=0.05
+    )
+    assert abs(float(adv_phys_base[0] - adv_phys_split[0])) < 1e-6
+
+    adv_evt_base, _ = continuous_time_gae(
+        r_base, v_base, dt_base, v_boot, discount_rate=beta, gae_lambda=0.95, gae_decay_rate=None
+    )
+    adv_evt_split, _ = continuous_time_gae(
+        r_split, v_split, dt_split, v_boot, discount_rate=beta, gae_lambda=0.95, gae_decay_rate=None
+    )
+    assert abs(float(adv_evt_base[0] - adv_evt_split[0])) > 0.05
+
+    # 2. 端到端并行 MAPPO：物理时间 Rollout + critic_warmup_events + actor_equal_active_event_weight
+    raw_cfg = json.loads(Path("configs/v12_gate2_two_flow.json").read_text(encoding="utf-8"))
+    tr_dict = dict(raw_cfg["training"])
+    tr_dict.update(
+        rollout_steps=32,
+        rollout_physical_seconds=6.0,
+        rollout_event_cap=64,
+        gae_decay_rate=0.05,
+        critic_warmup_updates=0,
+        critic_warmup_events=8,
+        actor_equal_active_event_weight=True,
+        train_event_budget=24,
+        updates=10,
+        hidden_dim=16,
+        device="cpu",
+    )
+    cfg = TrainConfig(**tr_dict)
+    out_dir = tmp_path / "p1_parallel_diag"
+    train_parallel_mappo(raw_cfg, cfg, out_dir, num_workers=2, show_progress=False)
+
+    rows = [
+        json.loads(line)
+        for line in (out_dir / "training.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) >= 2
+    assert any(not row["actor_updated"] for row in rows)
+    assert any(row["actor_updated"] for row in rows)
+    for row in rows:
+        used_before = int(row["steps"]) - int(row["batch_total_events"])
+        assert row["actor_updated"] is (used_before >= 8)
+        assert row["gae_mode"] == "physical"
+        assert row["gae_effective_tau_s"] == pytest.approx(1.0 / (0.01 + 0.05), rel=1e-6)
+        assert row["actor_equal_active_event_weight"] is True
+        assert row["worker_physical_s_mean"] > 0.0
+        assert row["active_flows"] >= 0
+        assert "mean_active_flows_per_active_event" in row
+
+
 
 
 

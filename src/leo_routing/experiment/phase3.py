@@ -278,6 +278,10 @@ def run_train_method(
             async_clip_epsilon=cfg.async_clip_epsilon,
             train_switch_exempt_proactive_s=cfg.train_switch_exempt_proactive_s,
             bc_warmup_steps=cfg.bc_warmup_steps, train_switch_weight=cfg.train_switch_weight,
+            critic_warmup_updates=cfg.critic_warmup_updates,
+            critic_warmup_events=cfg.critic_warmup_events,
+            actor_equal_active_event_weight=cfg.actor_equal_active_event_weight,
+            enable_critic_comp_readout=cfg.enable_critic_comp_readout,
         ), ensure_ascii=False), flush=True)
         return train_parallel_mappo(
             raw,

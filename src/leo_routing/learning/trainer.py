@@ -99,6 +99,8 @@ class TrainConfig:
     bc_learning_rate: float = 2e-3
     # 前若干次 PPO update 冻结 Actor 仅训练 Critic，防止初期高方差估值冲散 BC 策略
     critic_warmup_updates: int = 0
+    # 可选按真实交互事件数对齐 Critic 独立预热期（物理时长模式下各轮事件数可变，设 None 沿用 critic_warmup_updates）
+    critic_warmup_events: int | None = None
     # 诊断默认关闭；两个 R3 分块上限为空时沿用设备自适应规则。
     profile_collect: bool = False
     r3_chunk_size: int | None = None
@@ -186,6 +188,12 @@ class TrainConfig:
             or self.critic_warmup_updates < 0
         ):
             raise ValueError("critic_warmup_updates 必须是非负整数")
+        if self.critic_warmup_events is not None and (
+            isinstance(self.critic_warmup_events, bool)
+            or not isinstance(self.critic_warmup_events, int)
+            or self.critic_warmup_events < 0
+        ):
+            raise ValueError("critic_warmup_events 必须是 None 或非负整数")
         for name in ("r3_chunk_size", "r3_max_demands_per_chunk"):
             value = getattr(self, name)
             if value is not None and (
