@@ -2283,6 +2283,7 @@ def test_cpp_r3_actor_infer_equivalence_and_cache_invalidation():
     """校验 C++17 R3 Actor 推理在全开关组合、空图边界与权重热更新下的数值精确等价性（< 1e-5）。"""
     import itertools
     import os
+    from leo_routing.core.models import Action, ActionKind
     from leo_routing.learning.graph import (
         HETERO_DEMAND_DIM,
         HETERO_EDGE_DIM,
