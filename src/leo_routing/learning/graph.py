@@ -1787,8 +1787,8 @@ def _try_build_round_graph_cpp(
         or (round_cache is not None and round_cache.base is not None)
     ):
         return None
-    if snapshot.flows and not snapshot.occupied_slots:
-        # 合成快照未预填 occupied_slots 时回退纯 Python 以保持历史测试语义一致
+    if snapshot.flows and occ_slots is not snapshot.occupied_slots:
+        # 合成快照未预填 occupied_slots/occupied_terminals 时回退纯 Python 以保持历史测试语义一致
         return None
     if not occupied_terminals and term_index:
         occupied_terminals = set(term_index)
