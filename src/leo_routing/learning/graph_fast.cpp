@@ -914,24 +914,20 @@ ReadinessResult compute_path_readiness_edge_ids(
     bool use_lookahead,
     BuildScratch& sc
 ) {
+    (void)horizon;
     if (plen == 0) {
-        return {1.0, 0.0, 0.0, use_lookahead ? horizon : 0.0};
+        return {1.0, 0.0, 0.0, 0.0};
     }
     double min_life = std::numeric_limits<double>::infinity();
-    for (int i = 0; i < plen; ++i) {
-        int e = p_edges[i];
-        if (!ea.avail[e]) {
-            return {0.0, horizon, horizon, 0.0};
-        }
-        if (use_lookahead && ea.life[e] < min_life) {
-            min_life = ea.life[e];
+    if (use_lookahead) {
+        for (int i = 0; i < plen; ++i) {
+            double lf = ea.life[p_edges[i]];
+            if (lf < min_life) min_life = lf;
         }
     }
     const double min_life_ret = use_lookahead ? min_life : 0.0;
-    const double window = use_lookahead ? std::max(0.0, std::min(horizon, min_life)) : horizon;
-    if (use_lookahead && window <= 0.0) {
-        return {0.0, 0.0, 0.0, min_life_ret};
-    }
+    const double window_s = use_lookahead ? min_life : std::numeric_limits<double>::infinity();
+    const double fallback = std::isfinite(window_s) ? window_s : 0.0;
 
     sc.hop_cdfs.clear();
     double ready_prob = 1.0;
@@ -941,19 +937,18 @@ ReadinessResult compute_path_readiness_edge_ids(
         if (ea.status[e] == 2) continue;
         if (ea.has_desc[e]) {
             const HopCdf& raw = get_edge_cond_cdf(ea, e, sc);
-            const double dl = use_lookahead ? window : std::numeric_limits<double>::infinity();
-            const auto sb = success_before_cdf(raw, dl, clipped);
+            const auto sb = success_before_cdf(raw, window_s, clipped);
             if (!sb.second) {
-                return {0.0, window, window, min_life_ret};
+                return {0.0, fallback, fallback, min_life_ret};
             }
             ready_prob *= sb.first;
             sc.hop_cdfs.push_back(std::move(clipped));
         } else {
             double rem = setup_seconds_edge(ea, e);
             if (rem < 0.0) rem = 0.0;
-            const bool ok = (!use_lookahead) || (rem < window);
+            const bool ok = (!use_lookahead) || (rem < window_s);
             if (!ok) {
-                return {0.0, window, window, min_life_ret};
+                return {0.0, fallback, fallback, min_life_ret};
             }
             HopCdf det;
             det.point_prob = 1.0;
@@ -963,10 +958,10 @@ ReadinessResult compute_path_readiness_edge_ids(
         }
     }
     if (sc.hop_cdfs.empty()) {
-        return {ready_prob, 0.0, 0.0, min_life_ret};
+        return {use_lookahead ? 1.0 : 0.0, 0.0, 0.0, min_life_ret};
     }
     const auto jq = compute_joint_max_hops(sc.hop_cdfs, 0.9, sc.bps, sc.stoch_hops);
-    return {ready_prob, jq.first, jq.second, min_life_ret};
+    return {use_lookahead ? ready_prob : 0.0, jq.first, jq.second, min_life_ret};
 }
 
 double compute_expected_reservation_edge_ids(
