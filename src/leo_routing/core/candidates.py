@@ -706,6 +706,7 @@ def expected_reservation_s(
     horizon: float,
     *,
     use_lookahead: bool = True,
+    edge_cdf_cache: dict | None = None,
 ) -> float:
     """估算本流在固定路上持有预约的时长，截止于首次 PAT 失败、传输完成或观测窗口。
 
@@ -737,7 +738,14 @@ def expected_reservation_s(
             success_cdfs.append(ConditionalRemCDF.deterministic(rem))
             continue
         age = snapshot.pat_elapsed_s.get(edge, 0.0) if link.status == LinkStatus.PAT else 0.0
-        raw = descriptor.conditional_rem_cdf(age)
+        if edge_cdf_cache is not None:
+            cdf_key = (descriptor, age)
+            raw = edge_cdf_cache.get(cdf_key)
+            if raw is None:
+                raw = descriptor.conditional_rem_cdf(age)
+                edge_cdf_cache[cdf_key] = raw
+        else:
+            raw = descriptor.conditional_rem_cdf(age)
         if raw.point_prob and raw.point_rem < end:
             failures.append((raw.point_rem, raw.point_prob))
         prob, conditional = raw.success_before(deadline)

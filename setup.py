@@ -66,6 +66,12 @@ ext_modules = [
         language="c++",
         extra_compile_args=actor_compile_args,
     ),
+    Extension(
+        name="leo_routing.learning.graph_fast",
+        sources=["src/leo_routing/learning/graph_fast.cpp"],
+        language="c++",
+        extra_compile_args=actor_compile_args,
+    ),
 ]
 
 setup(

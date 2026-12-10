@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, replace
 from typing import Sequence
@@ -139,7 +138,7 @@ class RoutingEnv:
         if flow.service_path is not None or flow.target_path is not None or flow.ever_served:
             raise ValueError("注入任务必须尚未接入，物理链路只能通过动作建立")
         self._seen_ids.add(flow.id)
-        self.flows[flow.id] = deepcopy(flow)
+        self.flows[flow.id] = replace(flow)
         self.totals["arrivals"] += 1
         self._events["arrivals"] += 1
         self._pair_record(flow)['arrivals'] += 1
@@ -293,7 +292,7 @@ class RoutingEnv:
         active = Counter(e for flow in self.flows.values() for e in (flow.service_path or ()))
         snapshot = Snapshot(
             time=self.time, step_index=self.step_index,
-            links=links, flows=deepcopy(self.flows), candidates={},
+            links=links, flows={fid: replace(f) for fid, f in self.flows.items()}, candidates={},
             available=available,
             future_lifetime=future_lifetime,
             horizon=self.config.lookahead, phase=self.geometry.phase(self.time),

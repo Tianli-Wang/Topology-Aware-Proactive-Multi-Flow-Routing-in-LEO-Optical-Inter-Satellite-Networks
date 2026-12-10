@@ -13,14 +13,38 @@ P0-1 可观测性升级（在保留全部旧列下标与 1-hop 局部子图加�
 
 from __future__ import annotations
 
+from array import array
 from collections import defaultdict
 from dataclasses import dataclass
 import math
+import os
 
 import torch
 
 from leo_routing.core.candidates import expected_reservation_s, path_readiness_features
 from leo_routing.core.models import Action, Edge, Flow, LinkStatus, Path, Snapshot
+
+try:
+    from leo_routing.learning import graph_fast as _graph_fast
+except ImportError:  # pragma: no cover - 无本地编译器时回退纯 Python / PyTorch 路径
+    _graph_fast = None
+
+
+def has_cpp_graph() -> bool:
+    """返回当前运行时是否已加载 C++17 异构图切片与整轮构图加速扩展。"""
+    return _graph_fast is not None
+
+
+def _buf_to_tensor(buf: bytearray, rows: int, cols: int | None, dtype: torch.dtype) -> torch.Tensor:
+    """将 C++ 返回的连续可写 bytearray 零拷贝封装为给定形状与 dtype 的 CPU 张量。"""
+    if rows == 0:
+        if cols is None:
+            return torch.zeros((0,), dtype=dtype)
+        return torch.zeros((0, cols), dtype=dtype)
+    t = torch.frombuffer(buf, dtype=dtype)
+    if cols is None:
+        return t
+    return t.view(rows, cols)
 
 
 LEGACY_HETERO_FLOW_DIM_V1 = 10
@@ -233,9 +257,10 @@ def compute_endpoint_avail_ratios(snapshot: Snapshot) -> dict[int, float]:
     }
 
 
-# 路径特征和单跳 CDF 共用调用方传入的轮内缓存。独立键避免与路径签名冲突。
+# 路径特征、单跳 CDF 与持有预约时长缓存共用调用方传入的轮内字典；使用独立哨兵键防止冲突。
 _CDF_EVALUATORS = object()
 _EDGE_CDF_CACHE = object()
+_RES_CACHE = object()
 
 
 def _cached_path_readiness(
@@ -477,9 +502,37 @@ def _flow_held_releases(
     rem_tx_s = max(0.0, flow.remaining_data / max(flow.rate, 1e-6))
 
     if flow.target_path:
-        tar_hold_s = expected_reservation_s(
-            snapshot, flow.target_path, rem_tx_s, horizon, use_lookahead=use_lookahead
-        )
+        if readiness_cache is not None:
+            res_map = readiness_cache.setdefault(_RES_CACHE, {})
+            tar_sig = tuple(
+                (
+                    st.status,
+                    snapshot.pat_elapsed_s.get(e, 0.0) if st.status == LinkStatus.PAT else 0.0,
+                    (
+                        st.remaining_pat
+                        if (st.status == LinkStatus.PAT and snapshot.pat_descriptors.get(e) is None)
+                        else 0.0
+                    ),
+                )
+                for e in flow.target_path
+                for st in (snapshot.links[e],)
+            )
+            res_key = (snapshot.time, horizon, use_lookahead, flow.target_path, rem_tx_s, tar_sig)
+            tar_hold_s = res_map.get(res_key)
+            if tar_hold_s is None:
+                tar_hold_s = expected_reservation_s(
+                    snapshot,
+                    flow.target_path,
+                    rem_tx_s,
+                    horizon,
+                    use_lookahead=use_lookahead,
+                    edge_cdf_cache=readiness_cache.setdefault(_EDGE_CDF_CACHE, {}),
+                )
+                res_map[res_key] = tar_hold_s
+        else:
+            tar_hold_s = expected_reservation_s(
+                snapshot, flow.target_path, rem_tx_s, horizon, use_lookahead=use_lookahead
+            )
     else:
         tar_hold_s = 0.0
 
@@ -1516,6 +1569,95 @@ class RoundGraphCache:
         assert self.master_pe_features is not None
         assert self.cur_demand_features is not None
 
+        if (
+            _graph_fast is not None
+            and os.environ.get("LEO_DISABLE_CPP_GRAPH") != "1"
+            and self.cur_flow_features.device.type == "cpu"
+        ):
+            # 若上游经由切片或非常规构建产生非连续张量，仅在必要时转为 C 连续
+            xf = self.cur_flow_features.contiguous()
+            xp = self.cur_path_features.contiguous()
+            xe = self.cur_edge_features.contiguous()
+            xt = self.cur_terminal_features.contiguous()
+            xd = self.cur_demand_features.contiguous()
+            po = base.path_owner_flow.contiguous()
+            ps = base.path_action_slot.contiguous()
+            pep = self.master_pe_path_idx.contiguous()
+            pee = self.master_pe_edge_idx.contiguous()
+            ped = self.master_pe_demand_idx.contiguous()
+            pef = self.master_pe_features.contiguous()
+            df = self.master_demand_flow_idx.contiguous()
+            de = self.master_demand_edge_idx.contiguous()
+            et = base.edge_terminal_idx.contiguous()
+            pm = self._pending_mask.view(torch.uint8).contiguous()
+            ad = self._active_demand_mask.view(torch.uint8).contiguous()
+            ape = self._active_pe_mask.view(torch.uint8).contiguous()
+
+            cpp_out = _graph_fast.slice_local_substep_cpp(
+                int(flow_index),
+                xf, xp, xe, xt, xd,
+                po, ps, pep, pee, ped, pef,
+                df, de, et, pm, ad, ape,
+            )
+            if len(cpp_out) == 1:
+                only_idx = cpp_out[0]
+                local_graph = HeteroGraphInput(
+                    flow_features=xf[only_idx : only_idx + 1].clone(),
+                    path_features=xp.new_zeros((0, xp.shape[1])),
+                    edge_features=xe.new_zeros((0, xe.shape[1])),
+                    terminal_features=xt.new_zeros((0, xt.shape[1])),
+                    global_features=base.global_features,
+                    flow_ids=(base.flow_ids[only_idx],),
+                    actions=(self.cur_actions[only_idx],),
+                    path_owner_flow=po.new_zeros((0,)),
+                    path_action_slot=ps.new_zeros((0,)),
+                    pe_path_idx=pep.new_zeros((0,)),
+                    pe_edge_idx=pee.new_zeros((0,)),
+                    pe_demand_idx=ped.new_zeros((0,)),
+                    pe_features=pef.new_zeros((0, pef.shape[1])),
+                    demand_flow_idx=df.new_zeros((0,)),
+                    demand_edge_idx=de.new_zeros((0,)),
+                    edge_terminal_idx=et.new_zeros((0, 2)),
+                    flow_counts=base.flow_counts,
+                    has_cancel=(self.cur_has_cancel[only_idx],),
+                    is_local_actor_graph=True,
+                    demand_features=xd.new_zeros((0, HETERO_DEMAND_DIM)),
+                    legacy_observability=self.base_legacy_observability,
+                )
+                return local_graph, 0
+
+            (
+                local_flow_idx,
+                ba_xf, ba_xp, ba_xe, ba_xt, ba_xd,
+                ba_po, ba_ps, ba_pep, ba_pee, ba_ped, ba_pef,
+                ba_df, ba_de, ba_et, kept_f_indices,
+                (nF, nP, nE, nT, nD, nM),
+            ) = cpp_out
+            local_graph = HeteroGraphInput(
+                flow_features=_buf_to_tensor(ba_xf, nF, HETERO_FLOW_DIM, torch.float32),
+                path_features=_buf_to_tensor(ba_xp, nP, HETERO_PATH_DIM, torch.float32),
+                edge_features=_buf_to_tensor(ba_xe, nE, HETERO_EDGE_DIM, torch.float32),
+                terminal_features=_buf_to_tensor(ba_xt, nT, HETERO_TERMINAL_DIM, torch.float32),
+                global_features=base.global_features,
+                flow_ids=tuple(base.flow_ids[i] for i in kept_f_indices),
+                actions=tuple(self.cur_actions[i] for i in kept_f_indices),
+                path_owner_flow=_buf_to_tensor(ba_po, nP, None, torch.long),
+                path_action_slot=_buf_to_tensor(ba_ps, nP, None, torch.long),
+                pe_path_idx=_buf_to_tensor(ba_pep, nM, None, torch.long),
+                pe_edge_idx=_buf_to_tensor(ba_pee, nM, None, torch.long),
+                pe_demand_idx=_buf_to_tensor(ba_ped, nM, None, torch.long),
+                pe_features=_buf_to_tensor(ba_pef, nM, HETERO_PATH_EDGE_DIM, torch.float32),
+                demand_flow_idx=_buf_to_tensor(ba_df, nD, None, torch.long),
+                demand_edge_idx=_buf_to_tensor(ba_de, nD, None, torch.long),
+                edge_terminal_idx=_buf_to_tensor(ba_et, nE, 2, torch.long),
+                flow_counts=base.flow_counts,
+                has_cancel=tuple(self.cur_has_cancel[i] for i in kept_f_indices),
+                is_local_actor_graph=True,
+                demand_features=_buf_to_tensor(ba_xd, nD, HETERO_DEMAND_DIM, torch.float32),
+                legacy_observability=self.base_legacy_observability,
+            )
+            return local_graph, int(local_flow_idx)
+
         pending = self._pending_mask
         d_active = self._active_demand_mask
         d_flow = self.master_demand_flow_idx
@@ -1620,6 +1762,370 @@ class RoundGraphCache:
         return local_graph, int(f_map[flow_index])
 
 
+def _try_build_round_graph_cpp(
+    snapshot: Snapshot,
+    *,
+    allow_cancel: bool,
+    use_lookahead: bool,
+    compact_edges: bool,
+    endpoint_avail_ratios: dict[int, float] | None,
+    round_cache: RoundGraphCache | None,
+    eff_legacy: bool,
+    horizon: float,
+    channel_slots: int | None,
+    occ_slots: dict[Edge, int],
+    term_index: dict[tuple[int, int], Edge],
+    occupied_terminals: set[tuple[int, int]],
+    sorted_links: list[tuple[Edge, object]],
+    ep_ratios: dict[int, float] | None,
+) -> HeteroGraphInput | None:
+    """使用 C++17 整数索引化内核构建整轮异构图（以及首轮主缓存表）；遇异常边界时返回 None 安全回退。"""
+    if (
+        _graph_fast is None
+        or os.environ.get("LEO_DISABLE_CPP_GRAPH") == "1"
+        or eff_legacy
+        or (round_cache is not None and round_cache.base is not None)
+    ):
+        return None
+    if snapshot.flows and not snapshot.occupied_slots:
+        # 合成快照未预填 occupied_slots 时回退纯 Python 以保持历史测试语义一致
+        return None
+    if not occupied_terminals and term_index:
+        occupied_terminals = set(term_index)
+
+    sorted_terminals = sorted({t for e, _ in sorted_links for t in e.endpoints})
+    terminal_to_idx = {t: idx for idx, t in enumerate(sorted_terminals)}
+    edge_to_idx = {e: idx for idx, (e, _) in enumerate(sorted_links)}
+
+    sorted_flows = sorted(snapshot.flows.items())
+    # 校验相关持有/候选/占用边均存在索引及合法距离，确保 C++ 侧零异常处理
+    for e, state in sorted_links:
+        if state.status == LinkStatus.OFF and e not in snapshot.pat_descriptors:
+            pat_d = snapshot.pat_duration_s.get(e)
+            if pat_d is None or not math.isfinite(pat_d) or pat_d < 0:
+                return None
+
+    node_total_edges: dict[int, int] = {}
+    node_avail_edges: dict[int, int] = {}
+    avail_map = snapshot.available
+    dist_map = snapshot.distance_m
+    omega_map = snapshot.angular_rate_rad_s
+    life_map = snapshot.future_lifetime
+    desc_map = snapshot.pat_descriptors
+    elap_map = snapshot.pat_elapsed_s
+    pdur_map = snapshot.pat_duration_s
+    occ_map = snapshot.occupied_slots
+    act_map = snapshot.active_slots
+    gnd_nodes = snapshot.ground_nodes
+
+    ei_arr = array("i")
+    ej_arr = array("i")
+    et0_arr = array("i")
+    et1_arr = array("i")
+    st_arr = array("i")
+    av_arr = bytearray()
+    occ_arr = array("i")
+    act_arr = array("i")
+    gsl_arr = bytearray()
+    hdesc_arr = bytearray()
+    msc_arr = array("i")
+    dist_arr = array("d")
+    omg_arr = array("d")
+    life_arr = array("d")
+    rpat_arr = array("d")
+    elap_arr = array("d")
+    pdur_arr = array("d")
+    scp_arr = array("d")
+    scfs_arr = array("d")
+
+    max_node = 0
+    for n in gnd_nodes:
+        if n > max_node:
+            max_node = n
+
+    for e, state in sorted_links:
+        avail = bool(avail_map.get(e, False))
+        if not compact_edges:
+            for n in (e.i, e.j):
+                node_total_edges[n] = node_total_edges.get(n, 0) + 1
+                if avail:
+                    node_avail_edges[n] = node_avail_edges.get(n, 0) + 1
+        t0, t1 = e.endpoints
+        ei_arr.append(e.i)
+        ej_arr.append(e.j)
+        if e.j > max_node:
+            max_node = e.j
+        et0_arr.append(terminal_to_idx[t0])
+        et1_arr.append(terminal_to_idx[t1])
+        st_code = 2 if state.status == LinkStatus.ACTIVE else (1 if state.status == LinkStatus.PAT else 0)
+        st_arr.append(st_code)
+        av_arr.append(1 if avail else 0)
+        occ_arr.append(int(occ_map.get(e, 0)))
+        act_arr.append(int(act_map.get(e, 0)))
+        gsl_arr.append(1 if (e.i in gnd_nodes or e.j in gnd_nodes) else 0)
+        desc = desc_map.get(e)
+        if desc is not None:
+            hdesc_arr.append(1)
+            msc_arr.append(int(desc.max_scans))
+            scp_arr.append(float(desc.scan_success_prob))
+            scfs_arr.append(float(desc.scan_fail_s))
+        else:
+            hdesc_arr.append(0)
+            msc_arr.append(0)
+            scp_arr.append(1.0)
+            scfs_arr.append(1.0)
+        dist_arr.append(float(dist_map.get(e, 0.0)))
+        omg_arr.append(max(0.0, float(omega_map.get(e, 0.0))))
+        life_arr.append(float(life_map.get(e, 0.0)) if use_lookahead else 0.0)
+        rpat_arr.append(float(state.remaining_pat))
+        elap_arr.append(float(elap_map.get(e, 0.0)) if st_code == 1 else 0.0)
+        pdur_arr.append(float(pdur_map.get(e, 0.0)))
+
+    t_node_arr = array("i")
+    t_slot_arr = array("i")
+    t_occ_arr = bytearray()
+    t_owner_arr = array("i")
+    for t in sorted_terminals:
+        t_node_arr.append(t[0])
+        t_slot_arr.append(t[1])
+        if t[0] > max_node:
+            max_node = t[0]
+        t_occ_arr.append(1 if t in occupied_terminals else 0)
+        own_e = term_index.get(t)
+        if own_e is not None:
+            oe_idx = edge_to_idx.get(own_e)
+            if oe_idx is None:
+                return None
+            t_owner_arr.append(oe_idx)
+        else:
+            t_owner_arr.append(-1)
+
+    is_cache_init = round_cache is not None and round_cache.base is None
+    acted_set = round_cache.acted if round_cache is not None else ()
+    flow_ids: list[int] = []
+    action_lists: list[tuple[Action, ...]] = []
+    has_cancel_list: list[bool] = []
+    flow_valid_paths: list[tuple[Path, ...]] = []
+    flow_path_ranges: list[tuple[int, int]] = []
+
+    f_src_arr = array("i")
+    f_dst_arr = array("i")
+    f_ever_arr = bytearray()
+    f_acted_arr = bytearray()
+    f_rem_arr = array("d")
+    f_tot_arr = array("d")
+    f_rate_arr = array("d")
+    f_arr_arr = array("d")
+    f_sr_arr = array("d")
+    f_dr_arr = array("d")
+
+    srv_off = array("i", [0])
+    srv_e = array("i")
+    tar_off = array("i", [0])
+    tar_e = array("i")
+    fp_off = array("i", [0])
+    pe_off = array("i", [0])
+    pe_ids = array("i")
+    cand_map = snapshot.candidates
+
+    for fid, flow in sorted_flows:
+        flow_ids.append(fid)
+        if flow.source > max_node:
+            max_node = flow.source
+        if flow.destination > max_node:
+            max_node = flow.destination
+        f_src_arr.append(flow.source)
+        f_dst_arr.append(flow.destination)
+        f_ever_arr.append(1 if flow.ever_served else 0)
+        f_acted_arr.append(1 if fid in acted_set else 0)
+        f_rem_arr.append(float(flow.remaining_data))
+        f_tot_arr.append(float(flow.total_data))
+        f_rate_arr.append(float(flow.rate))
+        f_arr_arr.append(float(flow.arrival_time))
+        if ep_ratios is not None:
+            f_sr_arr.append(float(ep_ratios.get(flow.source, 0.0)))
+            f_dr_arr.append(float(ep_ratios.get(flow.destination, 0.0)))
+        else:
+            f_sr_arr.append(
+                node_avail_edges.get(flow.source, 0) / max(1, node_total_edges.get(flow.source, 1))
+            )
+            f_dr_arr.append(
+                node_avail_edges.get(flow.destination, 0) / max(1, node_total_edges.get(flow.destination, 1))
+            )
+
+        if flow.service_path:
+            for e in flow.service_path:
+                ei = edge_to_idx.get(e)
+                if ei is None:
+                    return None
+                srv_e.append(ei)
+        srv_off.append(len(srv_e))
+
+        if flow.target_path:
+            for e in flow.target_path:
+                ei = edge_to_idx.get(e)
+                if ei is None:
+                    return None
+                tar_e.append(ei)
+        tar_off.append(len(tar_e))
+
+        options: list[Action] = [Action.keep()]
+        can_cancel = bool(allow_cancel and flow.target_path is not None)
+        has_cancel_list.append(can_cancel)
+        if can_cancel:
+            options.append(Action.cancel())
+
+        unique_paths = dict.fromkeys(cand_map.get(fid, []))
+        valid_paths = tuple(
+            p for p in unique_paths
+            if p and all(avail_map.get(e, False) for e in p)
+            and (p != flow.target_path and (p != flow.service_path or flow.target_path is not None))
+        )
+        flow_valid_paths.append(valid_paths)
+        p_start = fp_off[-1]
+        for path in valid_paths:
+            options.append(Action.route(path))
+            for e in path:
+                ei = edge_to_idx.get(e)
+                if ei is None:
+                    return None
+                pe_ids.append(ei)
+            pe_off.append(len(pe_ids))
+            if is_cache_init:
+                for edge in path:
+                    round_cache.flows_by_cand_edge[edge].add(fid)
+                    for t in edge.endpoints:
+                        round_cache.flows_by_cand_term[t].add(fid)
+        fp_off.append(len(pe_off) - 1)
+        flow_path_ranges.append((p_start, fp_off[-1]))
+        action_lists.append(tuple(options))
+
+    is_gnd_node = bytearray(max_node + 1)
+    for n in gnd_nodes:
+        is_gnd_node[n] = 1
+
+    waiting = sum(f.service_path is None and not f.ever_served for f in snapshot.flows.values())
+    interrupted = sum(f.service_path is None and f.ever_served for f in snapshot.flows.values())
+    ph0 = snapshot.exogenous_phases[0] if len(snapshot.exogenous_phases) > 0 else 0.0
+    ph1 = snapshot.exogenous_phases[1] if len(snapshot.exogenous_phases) > 1 else 0.0
+    global_features = torch.tensor([
+        math.sin(2.0 * math.pi * snapshot.phase),
+        math.cos(2.0 * math.pi * snapshot.phase),
+        math.log1p(horizon),
+        math.sin(2.0 * math.pi * ph0),
+        math.cos(2.0 * math.pi * ph0),
+        math.sin(2.0 * math.pi * ph1),
+        math.cos(2.0 * math.pi * ph1),
+        math.log1p(len(flow_ids)),
+        math.log1p(waiting),
+        math.log1p(interrupted),
+    ], dtype=torch.float32)
+
+    cpp_res = _graph_fast.build_round_graph_cpp(
+        float(snapshot.time),
+        float(horizon),
+        float(snapshot.delta_t),
+        float(snapshot.light_speed),
+        float(snapshot.relay_processing_s),
+        -1 if channel_slots is None else int(channel_slots),
+        snapshot.switch_protocol == "make_before_break",
+        bool(use_lookahead),
+        bool(is_cache_init),
+        bool(gnd_nodes),
+        ei_arr, ej_arr, et0_arr, et1_arr, st_arr, av_arr, occ_arr, act_arr,
+        gsl_arr, hdesc_arr, msc_arr, dist_arr, omg_arr, life_arr,
+        rpat_arr, elap_arr, pdur_arr, scp_arr, scfs_arr,
+        t_node_arr, t_slot_arr, t_occ_arr, t_owner_arr, is_gnd_node,
+        f_src_arr, f_dst_arr, f_ever_arr, f_acted_arr,
+        f_rem_arr, f_tot_arr, f_rate_arr, f_arr_arr, f_sr_arr, f_dr_arr,
+        srv_off, srv_e, tar_off, tar_e, fp_off, pe_off, pe_ids,
+    )
+    (
+        ba_term, ba_edge, ba_et, ba_flow, ba_path, ba_pof, ba_pas, ba_pfeas, ba_fholds,
+        ba_adf, ba_ade, ba_adfeat, ba_apep, ba_apee, ba_aped, ba_apef,
+        master_tup,
+        (nAD, nAPE, nMD, nMPE, nP, nT),
+    ) = cpp_res
+
+    nE = len(sorted_links)
+    nF = len(flow_ids)
+    graph = HeteroGraphInput(
+        flow_features=_buf_to_tensor(ba_flow, nF, HETERO_FLOW_DIM, torch.float32),
+        path_features=_buf_to_tensor(ba_path, nP, HETERO_PATH_DIM, torch.float32),
+        edge_features=_buf_to_tensor(ba_edge, nE, HETERO_EDGE_DIM, torch.float32),
+        terminal_features=_buf_to_tensor(ba_term, nT, HETERO_TERMINAL_DIM, torch.float32),
+        global_features=global_features,
+        flow_ids=tuple(flow_ids),
+        actions=tuple(action_lists),
+        path_owner_flow=_buf_to_tensor(ba_pof, nP, None, torch.long),
+        path_action_slot=_buf_to_tensor(ba_pas, nP, None, torch.long),
+        pe_path_idx=_buf_to_tensor(ba_apep, nAPE, None, torch.long),
+        pe_edge_idx=_buf_to_tensor(ba_apee, nAPE, None, torch.long),
+        pe_demand_idx=_buf_to_tensor(ba_aped, nAPE, None, torch.long),
+        pe_features=_buf_to_tensor(ba_apef, nAPE, HETERO_PATH_EDGE_DIM, torch.float32),
+        demand_flow_idx=_buf_to_tensor(ba_adf, nAD, None, torch.long),
+        demand_edge_idx=_buf_to_tensor(ba_ade, nAD, None, torch.long),
+        edge_terminal_idx=_buf_to_tensor(ba_et, nE, 2, torch.long),
+        flow_counts=(nF, waiting, interrupted),
+        has_cancel=tuple(has_cancel_list),
+        demand_features=_buf_to_tensor(ba_adfeat, nAD, HETERO_DEMAND_DIM, torch.float32),
+        legacy_observability=eff_legacy,
+    )
+
+    if is_cache_init:
+        assert round_cache is not None and master_tup is not None
+        (
+            ba_mdf, ba_mde, ba_mdfeat, ba_mactd,
+            ba_mpep, ba_mpee, ba_mped, ba_mpef, ba_mactpe, ba_mfdoff,
+        ) = master_tup
+        round_cache.base = graph
+        round_cache.base_edges = tuple(edge_to_idx)
+        round_cache.base_edge_to_idx = dict(edge_to_idx)
+        round_cache.base_terminals = tuple(sorted_terminals)
+        round_cache.base_term_to_idx = dict(terminal_to_idx)
+        round_cache.base_flow_to_idx = {fid: idx for idx, fid in enumerate(flow_ids)}
+        round_cache.base_flow_path_range = flow_path_ranges
+        round_cache.base_flow_valid_paths = flow_valid_paths
+        round_cache.base_ep_ratios = ep_ratios
+        round_cache.base_allow_cancel = allow_cancel
+        round_cache.base_use_lookahead = use_lookahead
+        round_cache.base_compact_edges = compact_edges
+        round_cache.base_legacy_observability = eff_legacy
+
+        round_cache.master_demand_flow_idx = _buf_to_tensor(ba_mdf, nMD, None, torch.long)
+        master_de_t = _buf_to_tensor(ba_mde, nMD, None, torch.long)
+        round_cache.master_demand_edge_idx = master_de_t
+        round_cache._master_demand_edge_idx_list = master_de_t.tolist()
+        fd_off_mv = memoryview(ba_mfdoff).cast("i")
+        round_cache.master_flow_demand_indices = [
+            list(range(fd_off_mv[idx], fd_off_mv[idx + 1])) for idx in range(nF)
+        ]
+        round_cache.master_pe_path_idx = _buf_to_tensor(ba_mpep, nMPE, None, torch.long)
+        round_cache.master_pe_edge_idx = _buf_to_tensor(ba_mpee, nMPE, None, torch.long)
+        round_cache.master_pe_demand_idx = _buf_to_tensor(ba_mped, nMPE, None, torch.long)
+        round_cache.master_pe_features = _buf_to_tensor(ba_mpef, nMPE, HETERO_PATH_EDGE_DIM, torch.float32)
+
+        round_cache.cur_flow_features = graph.flow_features
+        round_cache.cur_path_features = graph.path_features
+        round_cache.cur_edge_features = graph.edge_features
+        round_cache.cur_terminal_features = graph.terminal_features
+        round_cache.cur_demand_features = _buf_to_tensor(ba_mdfeat, nMD, HETERO_DEMAND_DIM, torch.float32)
+        round_cache.cur_has_cancel = list(graph.has_cancel)
+        round_cache.cur_actions = list(graph.actions)
+        fh_mv = memoryview(ba_fholds).cast("d")
+        round_cache.flow_holds = {
+            flow_ids[idx]: (fh_mv[2 * idx], fh_mv[2 * idx + 1]) for idx in range(nF)
+        }
+        round_cache._cow_cloned.clear()
+        round_cache._pending_mask = torch.tensor(
+            [fid not in round_cache.acted for fid in flow_ids], dtype=torch.bool
+        )
+        round_cache._path_feasible_mask = _buf_to_tensor(ba_pfeas, nP, None, torch.bool)
+        round_cache._active_demand_mask = _buf_to_tensor(ba_mactd, nMD, None, torch.bool)
+        round_cache._active_pe_mask = _buf_to_tensor(ba_mactpe, nMPE, None, torch.bool)
+    return graph
+
+
 def build_hetero_graph(
     snapshot: Snapshot,
     *,
@@ -1692,6 +2198,27 @@ def build_hetero_graph(
             if state.status != LinkStatus.OFF:
                 occupied_terminals.update(edge.endpoints)
         sorted_links = sorted(snapshot.links.items())
+
+    # 非 legacy 首轮/独立建图优先走 C++17 整数索引化内核（精确对齐下行 Python 参考实现）
+    if not eff_legacy and (round_cache is None or round_cache.base is None):
+        cpp_graph = _try_build_round_graph_cpp(
+            snapshot,
+            allow_cancel=allow_cancel,
+            use_lookahead=use_lookahead,
+            compact_edges=compact_edges,
+            endpoint_avail_ratios=endpoint_avail_ratios,
+            round_cache=round_cache,
+            eff_legacy=eff_legacy,
+            horizon=horizon,
+            channel_slots=channel_slots,
+            occ_slots=occ_slots,
+            term_index=term_index,
+            occupied_terminals=occupied_terminals,
+            sorted_links=sorted_links,
+            ep_ratios=ep_ratios,
+        )
+        if cpp_graph is not None:
+            return cpp_graph
 
     if eff_legacy:
         edge_holds_all: dict[Edge, list[float]] = {}

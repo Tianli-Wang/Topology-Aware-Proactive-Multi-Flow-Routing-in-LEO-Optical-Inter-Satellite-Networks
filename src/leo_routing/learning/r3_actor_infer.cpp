@@ -270,6 +270,32 @@ inline void accum_segment_wt(
     }
 }
 
+// 4 行分块预转置累加核：每加载一次 wt[i, :] 同时更新 4 个输入样本输出向量，
+// 在严格保持与单行累加相同 FP32 求和顺序下将权重带宽降至 1/4。
+inline void accum_segment_wt_x4(
+    const float* __restrict x0, const float* __restrict x1,
+    const float* __restrict x2, const float* __restrict x3,
+    int len,
+    const float* __restrict wt, int out_d,
+    float* __restrict y0, float* __restrict y1,
+    float* __restrict y2, float* __restrict y3
+) noexcept {
+    for (int i = 0; i < len; ++i) {
+        const float v0 = x0[i];
+        const float v1 = x1[i];
+        const float v2 = x2[i];
+        const float v3 = x3[i];
+        const float* __restrict row = wt + static_cast<size_t>(i) * out_d;
+        for (int o = 0; o < out_d; ++o) {
+            const float w = row[o];
+            y0[o] += v0 * w;
+            y1[o] += v1 * w;
+            y2[o] += v2 * w;
+            y3[o] += v3 * w;
+        }
+    }
+}
+
 // 单行线性层：y = x * W^T (+ b)
 inline void linear_row(const LinearParam& p, const float* __restrict x, float* __restrict y) noexcept {
     const int in_d = p.in_dim;
@@ -285,6 +311,44 @@ inline void linear_row(const LinearParam& p, const float* __restrict x, float* _
         std::fill(y, y + out_d, 0.0f);
     }
     accum_segment_wt(x, in_d, p.weight_t.data(), out_d, y);
+}
+
+inline void linear_init_4(
+    const LinearParam& p,
+    float* __restrict y0, float* __restrict y1,
+    float* __restrict y2, float* __restrict y3
+) noexcept {
+    const int out_d = p.out_dim;
+    if (p.has_bias) {
+        const float* __restrict b = p.bias.data();
+        std::copy(b, b + out_d, y0);
+        std::copy(b, b + out_d, y1);
+        std::copy(b, b + out_d, y2);
+        std::copy(b, b + out_d, y3);
+    } else {
+        std::fill(y0, y0 + out_d, 0.0f);
+        std::fill(y1, y1 + out_d, 0.0f);
+        std::fill(y2, y2 + out_d, 0.0f);
+        std::fill(y3, y3 + out_d, 0.0f);
+    }
+}
+
+inline void linear_rows4(
+    const LinearParam& p,
+    const float* __restrict x0, const float* __restrict x1,
+    const float* __restrict x2, const float* __restrict x3,
+    float* __restrict y0, float* __restrict y1,
+    float* __restrict y2, float* __restrict y3
+) noexcept {
+    if (p.out_dim == 1) {
+        linear_row(p, x0, y0);
+        linear_row(p, x1, y1);
+        linear_row(p, x2, y2);
+        linear_row(p, x3, y3);
+        return;
+    }
+    linear_init_4(p, y0, y1, y2, y3);
+    accum_segment_wt_x4(x0, x1, x2, x3, p.in_dim, p.weight_t.data(), p.out_dim, y0, y1, y2, y3);
 }
 
 // 两段拼接线性输入求和等价形式（避免多余拷贝且全程走预转置 SIMD 通道）
@@ -364,6 +428,84 @@ inline void linear_row_cat4(
     accum_segment_wt(x4, d4, wt + static_cast<size_t>(d1 + d2 + d3) * out_d, out_d, y);
 }
 
+inline void linear_rows4_cat2(
+    const LinearParam& p,
+    const float* __restrict x1_0, const float* __restrict x1_1,
+    const float* __restrict x1_2, const float* __restrict x1_3, int d1,
+    const float* __restrict x2_0, const float* __restrict x2_1,
+    const float* __restrict x2_2, const float* __restrict x2_3, int d2,
+    float* __restrict y0, float* __restrict y1,
+    float* __restrict y2, float* __restrict y3
+) noexcept {
+    const int out_d = p.out_dim;
+    if (out_d == 1) {
+        linear_row_cat2(p, x1_0, d1, x2_0, d2, y0);
+        linear_row_cat2(p, x1_1, d1, x2_1, d2, y1);
+        linear_row_cat2(p, x1_2, d1, x2_2, d2, y2);
+        linear_row_cat2(p, x1_3, d1, x2_3, d2, y3);
+        return;
+    }
+    linear_init_4(p, y0, y1, y2, y3);
+    const float* wt = p.weight_t.data();
+    accum_segment_wt_x4(x1_0, x1_1, x1_2, x1_3, d1, wt, out_d, y0, y1, y2, y3);
+    accum_segment_wt_x4(x2_0, x2_1, x2_2, x2_3, d2, wt + static_cast<size_t>(d1) * out_d, out_d, y0, y1, y2, y3);
+}
+
+inline void linear_rows4_cat3(
+    const LinearParam& p,
+    const float* __restrict x1_0, const float* __restrict x1_1,
+    const float* __restrict x1_2, const float* __restrict x1_3, int d1,
+    const float* __restrict x2_0, const float* __restrict x2_1,
+    const float* __restrict x2_2, const float* __restrict x2_3, int d2,
+    const float* __restrict x3_0, const float* __restrict x3_1,
+    const float* __restrict x3_2, const float* __restrict x3_3, int d3,
+    float* __restrict y0, float* __restrict y1,
+    float* __restrict y2, float* __restrict y3
+) noexcept {
+    const int out_d = p.out_dim;
+    if (out_d == 1) {
+        linear_row_cat3(p, x1_0, d1, x2_0, d2, x3_0, d3, y0);
+        linear_row_cat3(p, x1_1, d1, x2_1, d2, x3_1, d3, y1);
+        linear_row_cat3(p, x1_2, d1, x2_2, d2, x3_2, d3, y2);
+        linear_row_cat3(p, x1_3, d1, x2_3, d2, x3_3, d3, y3);
+        return;
+    }
+    linear_init_4(p, y0, y1, y2, y3);
+    const float* wt = p.weight_t.data();
+    accum_segment_wt_x4(x1_0, x1_1, x1_2, x1_3, d1, wt, out_d, y0, y1, y2, y3);
+    accum_segment_wt_x4(x2_0, x2_1, x2_2, x2_3, d2, wt + static_cast<size_t>(d1) * out_d, out_d, y0, y1, y2, y3);
+    accum_segment_wt_x4(x3_0, x3_1, x3_2, x3_3, d3, wt + static_cast<size_t>(d1 + d2) * out_d, out_d, y0, y1, y2, y3);
+}
+
+inline void linear_rows4_cat4(
+    const LinearParam& p,
+    const float* __restrict x1_0, const float* __restrict x1_1,
+    const float* __restrict x1_2, const float* __restrict x1_3, int d1,
+    const float* __restrict x2_0, const float* __restrict x2_1,
+    const float* __restrict x2_2, const float* __restrict x2_3, int d2,
+    const float* __restrict x3_0, const float* __restrict x3_1,
+    const float* __restrict x3_2, const float* __restrict x3_3, int d3,
+    const float* __restrict x4_0, const float* __restrict x4_1,
+    const float* __restrict x4_2, const float* __restrict x4_3, int d4,
+    float* __restrict y0, float* __restrict y1,
+    float* __restrict y2, float* __restrict y3
+) noexcept {
+    const int out_d = p.out_dim;
+    if (out_d == 1) {
+        linear_row_cat4(p, x1_0, d1, x2_0, d2, x3_0, d3, x4_0, d4, y0);
+        linear_row_cat4(p, x1_1, d1, x2_1, d2, x3_1, d3, x4_1, d4, y1);
+        linear_row_cat4(p, x1_2, d1, x2_2, d2, x3_2, d3, x4_2, d4, y2);
+        linear_row_cat4(p, x1_3, d1, x2_3, d2, x3_3, d3, x4_3, d4, y3);
+        return;
+    }
+    linear_init_4(p, y0, y1, y2, y3);
+    const float* wt = p.weight_t.data();
+    accum_segment_wt_x4(x1_0, x1_1, x1_2, x1_3, d1, wt, out_d, y0, y1, y2, y3);
+    accum_segment_wt_x4(x2_0, x2_1, x2_2, x2_3, d2, wt + static_cast<size_t>(d1) * out_d, out_d, y0, y1, y2, y3);
+    accum_segment_wt_x4(x3_0, x3_1, x3_2, x3_3, d3, wt + static_cast<size_t>(d1 + d2) * out_d, out_d, y0, y1, y2, y3);
+    accum_segment_wt_x4(x4_0, x4_1, x4_2, x4_3, d4, wt + static_cast<size_t>(d1 + d2 + d3) * out_d, out_d, y0, y1, y2, y3);
+}
+
 // 两层 LeakyReLU(0.1) MLP
 inline void mlp_finish_from_hidden(const LinearParam& l2, float* __restrict hid, float* __restrict out) noexcept {
     const int h_d = l2.in_dim;
@@ -411,6 +553,105 @@ inline void mlp_row_cat4(
 ) noexcept {
     linear_row_cat4(m.l1, x1, d1, x2, d2, x3, d3, x4, d4, hid);
     mlp_finish_from_hidden(m.l2, hid, out);
+}
+
+inline void mlp_finish4_from_hidden(
+    const LinearParam& l2,
+    float* __restrict h0, float* __restrict h1,
+    float* __restrict h2, float* __restrict h3,
+    float* __restrict out0, float* __restrict out1,
+    float* __restrict out2, float* __restrict out3
+) noexcept {
+    const int h_d = l2.in_dim;
+    for (int i = 0; i < h_d; ++i) {
+        if (h0[i] < 0.0f) h0[i] *= kLeakySlope;
+        if (h1[i] < 0.0f) h1[i] *= kLeakySlope;
+        if (h2[i] < 0.0f) h2[i] *= kLeakySlope;
+        if (h3[i] < 0.0f) h3[i] *= kLeakySlope;
+    }
+    linear_rows4(l2, h0, h1, h2, h3, out0, out1, out2, out3);
+}
+
+inline void mlp_rows4(
+    const MlpParam& m,
+    const float* __restrict x0, const float* __restrict x1,
+    const float* __restrict x2, const float* __restrict x3,
+    float* __restrict hid4,
+    float* __restrict out0, float* __restrict out1,
+    float* __restrict out2, float* __restrict out3
+) noexcept {
+    const int h_d = m.l2.in_dim;
+    float* h0 = hid4;
+    float* h1 = hid4 + h_d;
+    float* h2 = hid4 + 2 * h_d;
+    float* h3 = hid4 + 3 * h_d;
+    linear_rows4(m.l1, x0, x1, x2, x3, h0, h1, h2, h3);
+    mlp_finish4_from_hidden(m.l2, h0, h1, h2, h3, out0, out1, out2, out3);
+}
+
+inline void mlp_rows4_cat2(
+    const MlpParam& m,
+    const float* __restrict x1_0, const float* __restrict x1_1,
+    const float* __restrict x1_2, const float* __restrict x1_3, int d1,
+    const float* __restrict x2_0, const float* __restrict x2_1,
+    const float* __restrict x2_2, const float* __restrict x2_3, int d2,
+    float* __restrict hid4,
+    float* __restrict out0, float* __restrict out1,
+    float* __restrict out2, float* __restrict out3
+) noexcept {
+    const int h_d = m.l2.in_dim;
+    float* h0 = hid4;
+    float* h1 = hid4 + h_d;
+    float* h2 = hid4 + 2 * h_d;
+    float* h3 = hid4 + 3 * h_d;
+    linear_rows4_cat2(m.l1, x1_0, x1_1, x1_2, x1_3, d1, x2_0, x2_1, x2_2, x2_3, d2, h0, h1, h2, h3);
+    mlp_finish4_from_hidden(m.l2, h0, h1, h2, h3, out0, out1, out2, out3);
+}
+
+inline void mlp_rows4_cat3(
+    const MlpParam& m,
+    const float* __restrict x1_0, const float* __restrict x1_1,
+    const float* __restrict x1_2, const float* __restrict x1_3, int d1,
+    const float* __restrict x2_0, const float* __restrict x2_1,
+    const float* __restrict x2_2, const float* __restrict x2_3, int d2,
+    const float* __restrict x3_0, const float* __restrict x3_1,
+    const float* __restrict x3_2, const float* __restrict x3_3, int d3,
+    float* __restrict hid4,
+    float* __restrict out0, float* __restrict out1,
+    float* __restrict out2, float* __restrict out3
+) noexcept {
+    const int h_d = m.l2.in_dim;
+    float* h0 = hid4;
+    float* h1 = hid4 + h_d;
+    float* h2 = hid4 + 2 * h_d;
+    float* h3 = hid4 + 3 * h_d;
+    linear_rows4_cat3(m.l1, x1_0, x1_1, x1_2, x1_3, d1, x2_0, x2_1, x2_2, x2_3, d2,
+                      x3_0, x3_1, x3_2, x3_3, d3, h0, h1, h2, h3);
+    mlp_finish4_from_hidden(m.l2, h0, h1, h2, h3, out0, out1, out2, out3);
+}
+
+inline void mlp_rows4_cat4(
+    const MlpParam& m,
+    const float* __restrict x1_0, const float* __restrict x1_1,
+    const float* __restrict x1_2, const float* __restrict x1_3, int d1,
+    const float* __restrict x2_0, const float* __restrict x2_1,
+    const float* __restrict x2_2, const float* __restrict x2_3, int d2,
+    const float* __restrict x3_0, const float* __restrict x3_1,
+    const float* __restrict x3_2, const float* __restrict x3_3, int d3,
+    const float* __restrict x4_0, const float* __restrict x4_1,
+    const float* __restrict x4_2, const float* __restrict x4_3, int d4,
+    float* __restrict hid4,
+    float* __restrict out0, float* __restrict out1,
+    float* __restrict out2, float* __restrict out3
+) noexcept {
+    const int h_d = m.l2.in_dim;
+    float* h0 = hid4;
+    float* h1 = hid4 + h_d;
+    float* h2 = hid4 + 2 * h_d;
+    float* h3 = hid4 + 3 * h_d;
+    linear_rows4_cat4(m.l1, x1_0, x1_1, x1_2, x1_3, d1, x2_0, x2_1, x2_2, x2_3, d2,
+                      x3_0, x3_1, x3_2, x3_3, d3, x4_0, x4_1, x4_2, x4_3, d4, h0, h1, h2, h3);
+    mlp_finish4_from_hidden(m.l2, h0, h1, h2, h3, out0, out1, out2, out3);
 }
 
 // LayerNorm（完全对齐 torch.nn.LayerNorm(eps=1e-5, unbiased=False)）
@@ -560,10 +801,19 @@ struct InferScratch {
     std::vector<float> srv_max;
     std::vector<float> tar_max;
 
-    // 单行临时向量
+    // 单行临时向量与 4 行分块缓冲
     std::vector<float> tmp_h1;
+    std::vector<float> tmp_h1_x4;
     std::vector<float> tmp_h2;
+    std::vector<float> tmp_h2_x4;
     std::vector<float> tmp_h3;
+    std::vector<float> phi_r_in_x4;
+    std::vector<int> s_act_ranks;
+    std::vector<int> s_act_edges;
+    std::vector<int> c_act_ranks;
+    std::vector<int> c_act_edges;
+    std::vector<int> c_act_terms;
+    std::vector<int> c_act_out_slots;
     std::vector<float> tmp_mean;
     std::vector<float> tmp_max;
     std::vector<float> tmp_attn;
@@ -579,7 +829,9 @@ struct InferScratch {
 
     void ensure_h(int H) {
         tmp_h1.resize(H);
+        tmp_h1_x4.resize(4 * H);
         tmp_h2.resize(H);
+        tmp_h2_x4.resize(4 * H);
         tmp_h3.resize(H);
         tmp_mean.resize(H);
         tmp_max.resize(H);
@@ -951,12 +1203,37 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
     thread_local InferScratch sc;
     sc.ensure_h(H);
 
-    // 1) 计算候选路径初始嵌入 h0_path 与焦点流 owned paths 列表
+    // 1) 计算候选路径初始嵌入 h0_path 与焦点流 owned paths 列表（4 行分块向量化）
     sc.own_paths.clear();
     if (P > 0) {
         sc.h0_path.resize(static_cast<size_t>(P) * H);
         sc.feas_indices.clear();
-        for (int p = 0; p < P; ++p) {
+        int p = 0;
+        for (; p + 3 < P; p += 4) {
+            const float* xp0 = x_path + static_cast<size_t>(p) * kPathDim;
+            const float* xp1 = xp0 + kPathDim;
+            const float* xp2 = xp1 + kPathDim;
+            const float* xp3 = xp2 + kPathDim;
+            float* d0 = sc.h0_path.data() + static_cast<size_t>(p) * H;
+            float* d1 = d0 + H;
+            float* d2 = d1 + H;
+            float* d3 = d2 + H;
+            mlp_rows4(w->path_init, xp0, xp1, xp2, xp3, sc.tmp_h1_x4.data(), d0, d1, d2, d3);
+            layer_norm_inplace(w->norm_path_init, d0);
+            layer_norm_inplace(w->norm_path_init, d1);
+            layer_norm_inplace(w->norm_path_init, d2);
+            layer_norm_inplace(w->norm_path_init, d3);
+            for (int k = 0; k < 4; ++k) {
+                int pk = p + k;
+                if (x_path[static_cast<size_t>(pk) * kPathDim + 14] > 0.5f) {
+                    sc.feas_indices.push_back(pk);
+                }
+                if (owner_flow[pk] == flow_index) {
+                    sc.own_paths.push_back(pk);
+                }
+            }
+        }
+        for (; p < P; ++p) {
             const float* xp = x_path + static_cast<size_t>(p) * kPathDim;
             float* dst = sc.h0_path.data() + static_cast<size_t>(p) * H;
             mlp_row(w->path_init, xp, sc.tmp_h1.data(), dst);
@@ -987,18 +1264,44 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
         sc.h_flow.assign(static_cast<size_t>(F) * H, 0.0f);
     }
 
-    // 2) 式(30) 第一行：h_f = norm_flow(phi_f([x_f, pooled_init_paths]))
-    for (int f = 0; f < F; ++f) {
-        float* hf_dst = sc.h_flow.data() + static_cast<size_t>(f) * H;
-        std::copy(hf_dst, hf_dst + H, sc.tmp_h2.data());
-        mlp_row_cat2(
-            w->phi_f,
-            x_flow + static_cast<size_t>(f) * kFlowDim, kFlowDim,
-            sc.tmp_h2.data(), H,
-            sc.tmp_h1.data(),
-            hf_dst
-        );
-        layer_norm_inplace(w->norm_flow, hf_dst);
+    // 2) 式(30) 第一行：h_f = norm_flow(phi_f([x_f, pooled_init_paths]))（4 行分块向量化）
+    {
+        int f = 0;
+        for (; f + 3 < F; f += 4) {
+            float* d0 = sc.h_flow.data() + static_cast<size_t>(f) * H;
+            float* d1 = d0 + H;
+            float* d2 = d1 + H;
+            float* d3 = d2 + H;
+            std::copy(d0, d0 + 4 * H, sc.tmp_h2_x4.data());
+            const float* p0 = sc.tmp_h2_x4.data();
+            const float* p1 = p0 + H;
+            const float* p2 = p1 + H;
+            const float* p3 = p2 + H;
+            const float* xf0 = x_flow + static_cast<size_t>(f) * kFlowDim;
+            mlp_rows4_cat2(
+                w->phi_f,
+                xf0, xf0 + kFlowDim, xf0 + 2 * kFlowDim, xf0 + 3 * kFlowDim, kFlowDim,
+                p0, p1, p2, p3, H,
+                sc.tmp_h1_x4.data(),
+                d0, d1, d2, d3
+            );
+            layer_norm_inplace(w->norm_flow, d0);
+            layer_norm_inplace(w->norm_flow, d1);
+            layer_norm_inplace(w->norm_flow, d2);
+            layer_norm_inplace(w->norm_flow, d3);
+        }
+        for (; f < F; ++f) {
+            float* hf_dst = sc.h_flow.data() + static_cast<size_t>(f) * H;
+            std::copy(hf_dst, hf_dst + H, sc.tmp_h2.data());
+            mlp_row_cat2(
+                w->phi_f,
+                x_flow + static_cast<size_t>(f) * kFlowDim, kFlowDim,
+                sc.tmp_h2.data(), H,
+                sc.tmp_h1.data(),
+                hf_dst
+            );
+            layer_norm_inplace(w->norm_flow, hf_dst);
+        }
     }
 
     // 预计算焦点流打分公用的 w_flow_f = actor_w_flow(actor_flow_norm(h_flow[flow_index]))
@@ -1112,41 +1415,122 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
             sc.z_demand.assign(static_cast<size_t>(U) * H, 0.0f);
             if (has_pe && n_act > 0) {
                 sc.sel_m.clear();
-                sc.z_inputs_buf.resize(static_cast<size_t>(M) * H);
                 for (int m = 0; m < M; ++m) {
-                    int u = static_cast<int>(pe_demand[m]);
-                    if (!sc.active_dem[u]) continue;
-                    int p = static_cast<int>(pe_path[m]);
-                    int e = static_cast<int>(pe_edge[m]);
-                    int pf = static_cast<int>(owner_flow[p]);
-                    float* dst = sc.z_inputs_buf.data() + static_cast<size_t>(m) * H;
-                    mlp_row_cat4(
-                        w->phi_z,
-                        sc.h0_path.data() + static_cast<size_t>(p) * H, H,
-                        sc.h_flow.data() + static_cast<size_t>(pf) * H, H,
-                        x_edge + static_cast<size_t>(e) * kEdgeDim, kEdgeDim,
-                        pe_feat + static_cast<size_t>(m) * kPeDim, kPeDim,
-                        sc.tmp_h1.data(),
-                        dst
-                    );
-                    sc.sel_m.push_back(m);
+                    if (sc.active_dem[pe_demand[m]]) {
+                        sc.sel_m.push_back(m);
+                    }
                 }
-                pool_grouped_rows(
-                    sc,
-                    sc.z_inputs_buf.data(),
-                    sc.sel_m.data(),
-                    pe_demand,
-                    static_cast<int>(sc.sel_m.size()),
-                    U,
-                    H,
-                    w->enable_alt_pool,
-                    &w->demand_pool_ext,
-                    sc.z_demand.data(),
-                    sc.active_dem.data()
-                );
+                const int n_sel = static_cast<int>(sc.sel_m.size());
+                if (n_sel > 0) {
+                    sc.z_inputs_buf.resize(static_cast<size_t>(M) * H);
+                    int s = 0;
+                    for (; s + 3 < n_sel; s += 4) {
+                        int m0 = sc.sel_m[s];
+                        int m1 = sc.sel_m[s + 1];
+                        int m2 = sc.sel_m[s + 2];
+                        int m3 = sc.sel_m[s + 3];
+                        int p0 = static_cast<int>(pe_path[m0]), p1 = static_cast<int>(pe_path[m1]);
+                        int p2 = static_cast<int>(pe_path[m2]), p3 = static_cast<int>(pe_path[m3]);
+                        int e0 = static_cast<int>(pe_edge[m0]), e1 = static_cast<int>(pe_edge[m1]);
+                        int e2 = static_cast<int>(pe_edge[m2]), e3 = static_cast<int>(pe_edge[m3]);
+                        int f0 = static_cast<int>(owner_flow[p0]), f1 = static_cast<int>(owner_flow[p1]);
+                        int f2 = static_cast<int>(owner_flow[p2]), f3 = static_cast<int>(owner_flow[p3]);
+                        mlp_rows4_cat4(
+                            w->phi_z,
+                            sc.h0_path.data() + static_cast<size_t>(p0) * H,
+                            sc.h0_path.data() + static_cast<size_t>(p1) * H,
+                            sc.h0_path.data() + static_cast<size_t>(p2) * H,
+                            sc.h0_path.data() + static_cast<size_t>(p3) * H, H,
+                            sc.h_flow.data() + static_cast<size_t>(f0) * H,
+                            sc.h_flow.data() + static_cast<size_t>(f1) * H,
+                            sc.h_flow.data() + static_cast<size_t>(f2) * H,
+                            sc.h_flow.data() + static_cast<size_t>(f3) * H, H,
+                            x_edge + static_cast<size_t>(e0) * kEdgeDim,
+                            x_edge + static_cast<size_t>(e1) * kEdgeDim,
+                            x_edge + static_cast<size_t>(e2) * kEdgeDim,
+                            x_edge + static_cast<size_t>(e3) * kEdgeDim, kEdgeDim,
+                            pe_feat + static_cast<size_t>(m0) * kPeDim,
+                            pe_feat + static_cast<size_t>(m1) * kPeDim,
+                            pe_feat + static_cast<size_t>(m2) * kPeDim,
+                            pe_feat + static_cast<size_t>(m3) * kPeDim, kPeDim,
+                            sc.tmp_h1_x4.data(),
+                            sc.z_inputs_buf.data() + static_cast<size_t>(m0) * H,
+                            sc.z_inputs_buf.data() + static_cast<size_t>(m1) * H,
+                            sc.z_inputs_buf.data() + static_cast<size_t>(m2) * H,
+                            sc.z_inputs_buf.data() + static_cast<size_t>(m3) * H
+                        );
+                    }
+                    for (; s < n_sel; ++s) {
+                        int m = sc.sel_m[s];
+                        int p = static_cast<int>(pe_path[m]);
+                        int e = static_cast<int>(pe_edge[m]);
+                        int pf = static_cast<int>(owner_flow[p]);
+                        mlp_row_cat4(
+                            w->phi_z,
+                            sc.h0_path.data() + static_cast<size_t>(p) * H, H,
+                            sc.h_flow.data() + static_cast<size_t>(pf) * H, H,
+                            x_edge + static_cast<size_t>(e) * kEdgeDim, kEdgeDim,
+                            pe_feat + static_cast<size_t>(m) * kPeDim, kPeDim,
+                            sc.tmp_h1.data(),
+                            sc.z_inputs_buf.data() + static_cast<size_t>(m) * H
+                        );
+                    }
+                    pool_grouped_rows(
+                        sc,
+                        sc.z_inputs_buf.data(),
+                        sc.sel_m.data(),
+                        pe_demand,
+                        n_sel,
+                        U,
+                        H,
+                        w->enable_alt_pool,
+                        &w->demand_pool_ext,
+                        sc.z_demand.data(),
+                        sc.active_dem.data()
+                    );
+                }
             }
             float zero_dem[kDemDim] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            for (int u : sc.active_dem_list) {
+            int r_idx = 0;
+            for (; r_idx + 3 < n_act; r_idx += 4) {
+                int u0 = sc.active_dem_list[r_idx], u1 = sc.active_dem_list[r_idx + 1];
+                int u2 = sc.active_dem_list[r_idx + 2], u3 = sc.active_dem_list[r_idx + 3];
+                int f0 = static_cast<int>(d_flow[u0]), f1 = static_cast<int>(d_flow[u1]);
+                int f2 = static_cast<int>(d_flow[u2]), f3 = static_cast<int>(d_flow[u3]);
+                int e0 = static_cast<int>(d_edge[u0]), e1 = static_cast<int>(d_edge[u1]);
+                int e2 = static_cast<int>(d_edge[u2]), e3 = static_cast<int>(d_edge[u3]);
+                const float* xd0 = x_demand ? (x_demand + static_cast<size_t>(u0) * kDemDim) : zero_dem;
+                const float* xd1 = x_demand ? (x_demand + static_cast<size_t>(u1) * kDemDim) : zero_dem;
+                const float* xd2 = x_demand ? (x_demand + static_cast<size_t>(u2) * kDemDim) : zero_dem;
+                const float* xd3 = x_demand ? (x_demand + static_cast<size_t>(u3) * kDemDim) : zero_dem;
+                float* h2_0 = sc.tmp_h2_x4.data();
+                float* h2_1 = h2_0 + H;
+                float* h2_2 = h2_1 + H;
+                float* h2_3 = h2_2 + H;
+                mlp_rows4_cat3(
+                    w->phi_d,
+                    sc.h_flow.data() + static_cast<size_t>(f0) * H,
+                    sc.h_flow.data() + static_cast<size_t>(f1) * H,
+                    sc.h_flow.data() + static_cast<size_t>(f2) * H,
+                    sc.h_flow.data() + static_cast<size_t>(f3) * H, H,
+                    x_edge + static_cast<size_t>(e0) * kEdgeDim,
+                    x_edge + static_cast<size_t>(e1) * kEdgeDim,
+                    x_edge + static_cast<size_t>(e2) * kEdgeDim,
+                    x_edge + static_cast<size_t>(e3) * kEdgeDim, kEdgeDim,
+                    xd0, xd1, xd2, xd3, kDemDim,
+                    sc.tmp_h1_x4.data(),
+                    h2_0, h2_1, h2_2, h2_3
+                );
+                int us[4] = {u0, u1, u2, u3};
+                float* h2s[4] = {h2_0, h2_1, h2_2, h2_3};
+                for (int k = 0; k < 4; ++k) {
+                    float* zd = sc.z_demand.data() + static_cast<size_t>(us[k]) * H;
+                    for (int j = 0; j < H; ++j) zd[j] += h2s[k][j];
+                    layer_norm_inplace(w->norm_demand, zd);
+                }
+            }
+            for (; r_idx < n_act; ++r_idx) {
+                int u = sc.active_dem_list[r_idx];
                 int f = static_cast<int>(d_flow[u]);
                 int e = static_cast<int>(d_edge[u]);
                 const float* xd = x_demand ? (x_demand + static_cast<size_t>(u) * kDemDim) : zero_dem;
@@ -1164,7 +1548,7 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
             }
         }
 
-        // 计算同边共享通路所需统计与消息（仅围绕 needed_edge）
+        // 计算同边共享通路所需统计与消息（仅围绕 needed_edge，4 行分块计算 phi_s）
         if (!w->ablate_share) {
             sc.edge_deg.assign(E, 0);
             for (int u : sc.active_dem_list) {
@@ -1176,23 +1560,56 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
             sc.edge_dems.resize(sc.edge_off[E]);
             sc.edge_cur.assign(sc.edge_off.begin(), sc.edge_off.begin() + E);
             sc.active_s_msg.resize(static_cast<size_t>(n_act) * H);
+            sc.s_act_ranks.clear();
+            sc.s_act_edges.clear();
             for (int r = 0; r < n_act; ++r) {
                 int u = sc.active_dem_list[r];
                 int e = static_cast<int>(d_edge[u]);
                 if (sc.needed_edge[e]) {
                     sc.edge_dems[sc.edge_cur[e]++] = r;
-                    mlp_row_cat2(
-                        w->phi_s,
-                        sc.z_demand.data() + static_cast<size_t>(u) * H, H,
-                        x_edge + static_cast<size_t>(e) * kEdgeDim, kEdgeDim,
-                        sc.tmp_h1.data(),
-                        sc.active_s_msg.data() + static_cast<size_t>(r) * H
-                    );
+                    sc.s_act_ranks.push_back(r);
+                    sc.s_act_edges.push_back(e);
                 }
+            }
+            const int n_s = static_cast<int>(sc.s_act_ranks.size());
+            int k = 0;
+            for (; k + 3 < n_s; k += 4) {
+                int r0 = sc.s_act_ranks[k], r1 = sc.s_act_ranks[k + 1];
+                int r2 = sc.s_act_ranks[k + 2], r3 = sc.s_act_ranks[k + 3];
+                int u0 = sc.active_dem_list[r0], u1 = sc.active_dem_list[r1];
+                int u2 = sc.active_dem_list[r2], u3 = sc.active_dem_list[r3];
+                mlp_rows4_cat2(
+                    w->phi_s,
+                    sc.z_demand.data() + static_cast<size_t>(u0) * H,
+                    sc.z_demand.data() + static_cast<size_t>(u1) * H,
+                    sc.z_demand.data() + static_cast<size_t>(u2) * H,
+                    sc.z_demand.data() + static_cast<size_t>(u3) * H, H,
+                    x_edge + static_cast<size_t>(sc.s_act_edges[k]) * kEdgeDim,
+                    x_edge + static_cast<size_t>(sc.s_act_edges[k + 1]) * kEdgeDim,
+                    x_edge + static_cast<size_t>(sc.s_act_edges[k + 2]) * kEdgeDim,
+                    x_edge + static_cast<size_t>(sc.s_act_edges[k + 3]) * kEdgeDim, kEdgeDim,
+                    sc.tmp_h1_x4.data(),
+                    sc.active_s_msg.data() + static_cast<size_t>(r0) * H,
+                    sc.active_s_msg.data() + static_cast<size_t>(r1) * H,
+                    sc.active_s_msg.data() + static_cast<size_t>(r2) * H,
+                    sc.active_s_msg.data() + static_cast<size_t>(r3) * H
+                );
+            }
+            for (; k < n_s; ++k) {
+                int r = sc.s_act_ranks[k];
+                int u = sc.active_dem_list[r];
+                int e = sc.s_act_edges[k];
+                mlp_row_cat2(
+                    w->phi_s,
+                    sc.z_demand.data() + static_cast<size_t>(u) * H, H,
+                    x_edge + static_cast<size_t>(e) * kEdgeDim, kEdgeDim,
+                    sc.tmp_h1.data(),
+                    sc.active_s_msg.data() + static_cast<size_t>(r) * H
+                );
             }
         }
 
-        // 计算异向端口争用通路所需关联表与消息（仅围绕 needed_term）
+        // 计算异向端口争用通路所需关联表与消息（仅围绕 needed_term，4 行分块计算 phi_c）
         if (!w->ablate_port && T > 0) {
             sc.term_deg.assign(T, 0);
             for (int r = 0; r < n_act; ++r) {
@@ -1210,6 +1627,10 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
             sc.term_sides.resize(total_td);
             sc.term_cur.assign(sc.term_off.begin(), sc.term_off.begin() + T);
             sc.active_c_both.resize(static_cast<size_t>(2 * n_act) * H);
+            sc.c_act_ranks.clear();
+            sc.c_act_edges.clear();
+            sc.c_act_terms.clear();
+            sc.c_act_out_slots.clear();
             for (int r = 0; r < n_act; ++r) {
                 int u = sc.active_dem_list[r];
                 int e = static_cast<int>(d_edge[u]);
@@ -1219,38 +1640,72 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
                     int pos = sc.term_cur[t0]++;
                     sc.term_dems[pos] = r;
                     sc.term_sides[pos] = 0;
-                    mlp_row_cat3(
-                        w->phi_c,
-                        sc.z_demand.data() + static_cast<size_t>(u) * H, H,
-                        x_edge + static_cast<size_t>(e) * kEdgeDim, kEdgeDim,
-                        x_term + static_cast<size_t>(t0) * kTermDim, kTermDim,
-                        sc.tmp_h1.data(),
-                        sc.active_c_both.data() + static_cast<size_t>(2 * r) * H
-                    );
+                    sc.c_act_ranks.push_back(r);
+                    sc.c_act_edges.push_back(e);
+                    sc.c_act_terms.push_back(t0);
+                    sc.c_act_out_slots.push_back(2 * r);
                 }
                 if (sc.needed_term[t1]) {
                     int pos = sc.term_cur[t1]++;
                     sc.term_dems[pos] = r;
                     sc.term_sides[pos] = 1;
-                    mlp_row_cat3(
-                        w->phi_c,
-                        sc.z_demand.data() + static_cast<size_t>(u) * H, H,
-                        x_edge + static_cast<size_t>(e) * kEdgeDim, kEdgeDim,
-                        x_term + static_cast<size_t>(t1) * kTermDim, kTermDim,
-                        sc.tmp_h1.data(),
-                        sc.active_c_both.data() + static_cast<size_t>(2 * r + 1) * H
-                    );
+                    sc.c_act_ranks.push_back(r);
+                    sc.c_act_edges.push_back(e);
+                    sc.c_act_terms.push_back(t1);
+                    sc.c_act_out_slots.push_back(2 * r + 1);
                 }
+            }
+            const int n_c = static_cast<int>(sc.c_act_ranks.size());
+            int k = 0;
+            for (; k + 3 < n_c; k += 4) {
+                int u0 = sc.active_dem_list[sc.c_act_ranks[k]];
+                int u1 = sc.active_dem_list[sc.c_act_ranks[k + 1]];
+                int u2 = sc.active_dem_list[sc.c_act_ranks[k + 2]];
+                int u3 = sc.active_dem_list[sc.c_act_ranks[k + 3]];
+                mlp_rows4_cat3(
+                    w->phi_c,
+                    sc.z_demand.data() + static_cast<size_t>(u0) * H,
+                    sc.z_demand.data() + static_cast<size_t>(u1) * H,
+                    sc.z_demand.data() + static_cast<size_t>(u2) * H,
+                    sc.z_demand.data() + static_cast<size_t>(u3) * H, H,
+                    x_edge + static_cast<size_t>(sc.c_act_edges[k]) * kEdgeDim,
+                    x_edge + static_cast<size_t>(sc.c_act_edges[k + 1]) * kEdgeDim,
+                    x_edge + static_cast<size_t>(sc.c_act_edges[k + 2]) * kEdgeDim,
+                    x_edge + static_cast<size_t>(sc.c_act_edges[k + 3]) * kEdgeDim, kEdgeDim,
+                    x_term + static_cast<size_t>(sc.c_act_terms[k]) * kTermDim,
+                    x_term + static_cast<size_t>(sc.c_act_terms[k + 1]) * kTermDim,
+                    x_term + static_cast<size_t>(sc.c_act_terms[k + 2]) * kTermDim,
+                    x_term + static_cast<size_t>(sc.c_act_terms[k + 3]) * kTermDim, kTermDim,
+                    sc.tmp_h1_x4.data(),
+                    sc.active_c_both.data() + static_cast<size_t>(sc.c_act_out_slots[k]) * H,
+                    sc.active_c_both.data() + static_cast<size_t>(sc.c_act_out_slots[k + 1]) * H,
+                    sc.active_c_both.data() + static_cast<size_t>(sc.c_act_out_slots[k + 2]) * H,
+                    sc.active_c_both.data() + static_cast<size_t>(sc.c_act_out_slots[k + 3]) * H
+                );
+            }
+            for (; k < n_c; ++k) {
+                int u = sc.active_dem_list[sc.c_act_ranks[k]];
+                int e = sc.c_act_edges[k];
+                int t = sc.c_act_terms[k];
+                mlp_row_cat3(
+                    w->phi_c,
+                    sc.z_demand.data() + static_cast<size_t>(u) * H, H,
+                    x_edge + static_cast<size_t>(e) * kEdgeDim, kEdgeDim,
+                    x_term + static_cast<size_t>(t) * kTermDim, kTermDim,
+                    sc.tmp_h1.data(),
+                    sc.active_c_both.data() + static_cast<size_t>(sc.c_act_out_slots[k]) * H
+                );
             }
             if (static_cast<int>(sc.flow_seen_stamp.size()) < F) {
                 sc.flow_seen_stamp.assign(F, 0);
             }
         }
 
-        // 只为 needed_dem 计算 demand_edge_ctx = norm_edge_ctx(phi_r(...))
+        // 只为 needed_dem 计算 demand_edge_ctx = norm_edge_ctx(phi_r(...))（4 行分块批处理 phi_r）
         const int n_need = static_cast<int>(sc.needed_dem_list.size());
+        const int phi_r_dim = kEdgeDim + 2 * H + 2;
         sc.dem_ctx.resize(static_cast<size_t>(n_need) * H);
-        sc.phi_r_in.resize(kEdgeDim + 2 * H + 2);
+        sc.phi_r_in_x4.resize(static_cast<size_t>(4) * phi_r_dim);
         sc.dem_to_need_slot.assign(U, -1);
 
         for (int n_idx = 0; n_idx < n_need; ++n_idx) {
@@ -1259,13 +1714,15 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
             int e_u = static_cast<int>(d_edge[u]);
             int f_u = static_cast<int>(d_flow[u]);
             int r_u = sc.dem_active_rank[u];
+            int slot4 = n_idx & 3;
+            float* r_in = sc.phi_r_in_x4.data() + static_cast<size_t>(slot4) * phi_r_dim;
 
             // [0..kEdgeDim) = x_edge[e_u]
             const float* xe_u = x_edge + static_cast<size_t>(e_u) * kEdgeDim;
-            std::copy(xe_u, xe_u + kEdgeDim, sc.phi_r_in.data());
+            std::copy(xe_u, xe_u + kEdgeDim, r_in);
 
             // [kEdgeDim .. kEdgeDim + H) = m_share, [end - 2] = log1p(n_share)
-            float* m_share_ptr = sc.phi_r_in.data() + kEdgeDim;
+            float* m_share_ptr = r_in + kEdgeDim;
             float log_n_share = 0.0f;
             if (w->ablate_share) {
                 std::fill(m_share_ptr, m_share_ptr + H, 0.0f);
@@ -1292,7 +1749,7 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
             }
 
             // [kEdgeDim + H .. kEdgeDim + 2H) = m_port, [end - 1] = log1p(n_port)
-            float* m_port_ptr = sc.phi_r_in.data() + kEdgeDim + H;
+            float* m_port_ptr = r_in + kEdgeDim + H;
             float log_n_port = 0.0f;
             if (w->ablate_port || T == 0) {
                 std::fill(m_port_ptr, m_port_ptr + H, 0.0f);
@@ -1358,11 +1815,31 @@ PyObject* py_infer_flow_logits(PyObject* /*self*/, PyObject* args) {
                 log_n_port = std::log1p(static_cast<float>(distinct_comp_flows));
             }
 
-            sc.phi_r_in[kEdgeDim + 2 * H] = log_n_share;
-            sc.phi_r_in[kEdgeDim + 2 * H + 1] = log_n_port;
+            r_in[kEdgeDim + 2 * H] = log_n_share;
+            r_in[kEdgeDim + 2 * H + 1] = log_n_port;
 
+            if (slot4 == 3) {
+                int base_idx = n_idx - 3;
+                float* c0 = sc.dem_ctx.data() + static_cast<size_t>(base_idx) * H;
+                float* c1 = c0 + H;
+                float* c2 = c1 + H;
+                float* c3 = c2 + H;
+                const float* i0 = sc.phi_r_in_x4.data();
+                const float* i1 = i0 + phi_r_dim;
+                const float* i2 = i1 + phi_r_dim;
+                const float* i3 = i2 + phi_r_dim;
+                mlp_rows4(w->phi_r, i0, i1, i2, i3, sc.tmp_h1_x4.data(), c0, c1, c2, c3);
+                layer_norm_inplace(w->norm_edge_ctx, c0);
+                layer_norm_inplace(w->norm_edge_ctx, c1);
+                layer_norm_inplace(w->norm_edge_ctx, c2);
+                layer_norm_inplace(w->norm_edge_ctx, c3);
+            }
+        }
+        for (int n_idx = (n_need & ~3); n_idx < n_need; ++n_idx) {
+            int slot4 = n_idx & 3;
+            const float* r_in = sc.phi_r_in_x4.data() + static_cast<size_t>(slot4) * phi_r_dim;
             float* ctx_out = sc.dem_ctx.data() + static_cast<size_t>(n_idx) * H;
-            mlp_row(w->phi_r, sc.phi_r_in.data(), sc.tmp_h1.data(), ctx_out);
+            mlp_row(w->phi_r, r_in, sc.tmp_h1.data(), ctx_out);
             layer_norm_inplace(w->norm_edge_ctx, ctx_out);
         }
 

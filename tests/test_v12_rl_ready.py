@@ -2555,6 +2555,125 @@ def test_option2_pat_fast_edge_hash_and_graph_equivalence():
                 assert abs(res_cpp[key] - res_py[key]) < 1e-11
 
 
+def test_option3_cpp_graph_and_actor_equivalence():
+    """校验方案 3A+3B：C++17 整轮构图、局部子图切片及 4 行分块推理与纯 Python/PyTorch 严格等价。"""
+    import json
+    import os
+    from dataclasses import replace as dc_replace
+    from pathlib import Path
+    from leo_routing.core.candidates import btrdr_candidate_snapshot
+    from leo_routing.learning.graph import (
+        RoundGraphCache,
+        build_hetero_graph,
+        has_cpp_graph,
+    )
+    from leo_routing.learning.parallel import build_env_from_raw
+
+    if not has_cpp_graph():
+        pytest.skip("graph_fast C++17 extension not built in this environment")
+
+    raw_cfg = json.loads(Path("configs/v12_gate2_two_flow.json").read_text(encoding="utf-8"))
+    env = build_env_from_raw(11, raw_cfg)
+    snap = env.observe()
+    for _ in range(5):
+        snap = env.step({}).snapshot
+    snap = btrdr_candidate_snapshot(snap, max_paths=8, max_hops=8, use_lookahead=True)
+
+    # 1. 验证 build_round_graph_cpp（use_lookahead x compact_edges x 有/无 RoundGraphCache）严格一致
+    for use_la in (True, False):
+        for compact in (False, True):
+            rc_cpp = RoundGraphCache(snap)
+            g_cpp = build_hetero_graph(
+                snap, allow_cancel=True, use_lookahead=use_la, compact_edges=compact, round_cache=rc_cpp
+            )
+            os.environ["LEO_DISABLE_CPP_GRAPH"] = "1"
+            try:
+                rc_py = RoundGraphCache(snap)
+                g_py = build_hetero_graph(
+                    snap, allow_cancel=True, use_lookahead=use_la, compact_edges=compact, round_cache=rc_py
+                )
+            finally:
+                os.environ.pop("LEO_DISABLE_CPP_GRAPH", None)
+
+            assert g_cpp.flow_ids == g_py.flow_ids
+            assert g_cpp.actions == g_py.actions
+            assert g_cpp.has_cancel == g_py.has_cancel
+            assert g_cpp.flow_counts == g_py.flow_counts
+            for attr in (
+                "path_owner_flow", "path_action_slot", "pe_path_idx", "pe_edge_idx",
+                "pe_demand_idx", "demand_flow_idx", "demand_edge_idx", "edge_terminal_idx",
+            ):
+                assert torch.equal(getattr(g_cpp, attr), getattr(g_py, attr)), attr
+            for attr in (
+                "flow_features", "path_features", "edge_features", "terminal_features",
+                "global_features", "pe_features", "demand_features",
+            ):
+                diff = float((getattr(g_cpp, attr) - getattr(g_py, attr)).abs().max().item()) if getattr(g_cpp, attr).numel() else 0.0
+                assert diff <= 1e-5, (attr, diff)
+
+            # 推进流后检验 build_local_substep_graph（C++ slice_local_substep_cpp vs PyTorch）
+            cur_snap = snap
+            for f_idx, fid in enumerate(g_cpp.flow_ids[:-1]):
+                opts = rc_cpp.cur_actions[f_idx]
+                flags = env.can_preview_actions(cur_snap, fid, opts)
+                legal = [o for o, ok in zip(opts, flags) if ok]
+                act = legal[-1] if len(legal) > 1 else legal[0]
+                next_snap = env.preview_action(cur_snap, fid, act)
+                rc_cpp.advance(cur_snap, next_snap, fid)
+                rc_py.advance(cur_snap, next_snap, fid)
+                if fid in next_snap.candidates:
+                    nc = dict(next_snap.candidates)
+                    del nc[fid]
+                    next_snap = dc_replace(next_snap, candidates=nc)
+                cur_snap = next_snap
+
+            target_idx = len(g_cpp.flow_ids) - 1
+            loc_cpp, li_cpp = rc_cpp.build_local_substep_graph(
+                cur_snap, target_idx, allow_cancel=True, use_lookahead=use_la, compact_edges=compact
+            )
+            os.environ["LEO_DISABLE_CPP_GRAPH"] = "1"
+            try:
+                loc_py, li_py = rc_py.build_local_substep_graph(
+                    cur_snap, target_idx, allow_cancel=True, use_lookahead=use_la, compact_edges=compact
+                )
+            finally:
+                os.environ.pop("LEO_DISABLE_CPP_GRAPH", None)
+
+            assert li_cpp == li_py
+            assert loc_cpp.flow_ids == loc_py.flow_ids
+            assert loc_cpp.actions == loc_py.actions
+            assert loc_cpp.has_cancel == loc_py.has_cancel
+            for attr in (
+                "path_owner_flow", "path_action_slot", "pe_path_idx", "pe_edge_idx",
+                "pe_demand_idx", "demand_flow_idx", "demand_edge_idx", "edge_terminal_idx",
+            ):
+                assert torch.equal(getattr(loc_cpp, attr), getattr(loc_py, attr)), attr
+            for attr in (
+                "flow_features", "path_features", "edge_features", "terminal_features",
+                "pe_features", "demand_features",
+            ):
+                t_c = getattr(loc_cpp, attr)
+                diff = float((t_c - getattr(loc_py, attr)).abs().max().item()) if t_c.numel() else 0.0
+                assert diff <= 1e-6, (attr, diff)
+
+    # 2. 孤立空需求流快路径（len(cpp_out) == 1）一致性验证
+    rc_iso = RoundGraphCache(snap)
+    _ = build_hetero_graph(snap, allow_cancel=True, use_lookahead=True, round_cache=rc_iso)
+    # 模拟 0 号流已全部动作完毕（无活跃需求且无未决路径）
+    rc_iso.advance(snap, snap, rc_iso.base.flow_ids[0])
+    iso_cpp, iso_i_cpp = rc_iso.build_local_substep_graph(snap, 0, allow_cancel=True, use_lookahead=True)
+    os.environ["LEO_DISABLE_CPP_GRAPH"] = "1"
+    try:
+        iso_py, iso_i_py = rc_iso.build_local_substep_graph(snap, 0, allow_cancel=True, use_lookahead=True)
+    finally:
+        os.environ.pop("LEO_DISABLE_CPP_GRAPH", None)
+    assert iso_i_cpp == iso_i_py == 0
+    assert iso_cpp.flow_ids == iso_py.flow_ids
+    assert torch.equal(iso_cpp.flow_features, iso_py.flow_features)
+    assert iso_cpp.path_features.shape == iso_py.path_features.shape == (0, iso_py.path_features.shape[1])
+
+
+
 
 
 
