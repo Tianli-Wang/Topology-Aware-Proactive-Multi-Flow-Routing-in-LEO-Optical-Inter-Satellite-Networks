@@ -1003,6 +1003,7 @@ class HeteroFlowActorCritic(nn.Module):
         self, graph: HeteroGraphInput, flow_index: int
     ) -> torch.Tensor | None:
         """在满足无梯度 CPU FP32 R3 条件时调用 C++17 单流焦点前向，否则平滑回退 PyTorch。"""
+        direct_buffers = graph.__dict__.pop("_direct_actor_buffers", None)
         if (
             _r3_actor_infer is None
             or os.environ.get("LEO_DISABLE_CPP_ACTOR") == "1"
@@ -1048,10 +1049,8 @@ class HeteroFlowActorCritic(nn.Module):
         elif x_demand.device.type != "cpu" or x_demand.dtype != torch.float32:
             return None
 
-        logits_list = _r3_actor_infer.infer_flow_logits(
-            self._cpp_actor_capsule,
-            int(flow_index),
-            bool(graph.has_cancel[flow_index]),
+        # 切片缓冲区和张量共享内存。试验组直接创建有类型的缓冲视图，基准组保留原张量转换。
+        actor_buffers = tuple(memoryview(buf).cast(fmt) for buf, fmt in direct_buffers) if direct_buffers else (
             graph.flow_features.contiguous().numpy(),
             graph.path_features.contiguous().numpy(),
             graph.edge_features.contiguous().numpy(),
@@ -1065,6 +1064,9 @@ class HeteroFlowActorCritic(nn.Module):
             graph.demand_edge_idx.contiguous().numpy(),
             graph.edge_terminal_idx.contiguous().numpy(),
             x_demand.contiguous().numpy(),
+        )
+        logits_list = _r3_actor_infer.infer_flow_logits(
+            self._cpp_actor_capsule, int(flow_index), bool(graph.has_cancel[flow_index]), *actor_buffers
         )
         return torch.tensor(logits_list, dtype=torch.float32)
 

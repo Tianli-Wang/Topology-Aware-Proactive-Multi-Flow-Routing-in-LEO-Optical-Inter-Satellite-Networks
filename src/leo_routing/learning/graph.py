@@ -1656,6 +1656,14 @@ class RoundGraphCache:
                 demand_features=_buf_to_tensor(ba_xd, nD, HETERO_DEMAND_DIM, torch.float32),
                 legacy_observability=self.base_legacy_observability,
             )
+            if os.environ.get("LEO_EXPERIMENT_DIRECT_ACTOR_BUFFERS") == "1":
+                # 试验路径把切片输出的缓冲区直接交给 CPU Actor，避免将同一内存再次包装成 NumPy 视图。
+                # 样本仍保留上面构建的张量，供 PPO 后续反传。该临时属性由 Actor 读取后立即释放。
+                local_graph._direct_actor_buffers = (
+                    (ba_xf, "f"), (ba_xp, "f"), (ba_xe, "f"), (ba_xt, "f"),
+                    (ba_po, "q"), (ba_pep, "q"), (ba_pee, "q"), (ba_ped, "q"),
+                    (ba_pef, "f"), (ba_df, "q"), (ba_de, "q"), (ba_et, "q"), (ba_xd, "f"),
+                )
             return local_graph, int(local_flow_idx)
 
         pending = self._pending_mask
