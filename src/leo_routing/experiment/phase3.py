@@ -274,6 +274,7 @@ def run_train_method(
             btrdr_residual_prior=cfg.btrdr_residual_prior,
             safe_keep_min_life_s=cfg.safe_keep_min_life_s,
             dynamic_worker_steps=cfg.dynamic_worker_steps,
+            physical_window_schedule=cfg.physical_window_schedule,
             async_rollout_overlap=cfg.async_rollout_overlap,
             async_clip_epsilon=cfg.async_clip_epsilon,
             train_switch_exempt_proactive_s=cfg.train_switch_exempt_proactive_s,

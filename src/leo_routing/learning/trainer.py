@@ -145,6 +145,8 @@ class TrainConfig:
     # ======================== Track 2（默认关闭的可选实验开关） ========================
     # 5.2 Worker 动态步数负载均衡：按上一轮各 worker 每事件耗时的 EMA 反比调整本轮事件数，保持总事件预算一致
     dynamic_worker_steps: bool = False
+    # 物理窗负载均衡属于可选训练实验：总目标秒数恒定，各轨迹的截断位置会改变。
+    physical_window_schedule: str = "fixed"
     dynamic_worker_min_ratio: float = 0.5
     dynamic_worker_max_ratio: float = 1.5
     dynamic_worker_ema_alpha: float = 0.5
@@ -263,6 +265,10 @@ class TrainConfig:
                 raise ValueError(f"{name} 必须是布尔值")
         if not isinstance(self.dynamic_worker_steps, bool):
             raise ValueError("dynamic_worker_steps 必须是布尔值")
+        if self.physical_window_schedule not in ("fixed", "forecast", "shared_budget") or (
+            self.physical_window_schedule != "fixed" and self.rollout_physical_seconds is None
+        ):
+            raise ValueError("物理窗口调度须为 fixed、forecast 或 shared_budget，动态模式需要物理窗口")
         for name in ("dynamic_worker_min_ratio", "dynamic_worker_max_ratio", "dynamic_worker_ema_alpha"):
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
@@ -602,7 +608,8 @@ def sample_round(
     return order, actions, samples
 
 
-def collect_rollout(env, model, length: int, config=None, order_rng=None, *, timings: dict | None = None) -> Rollout:
+def collect_rollout(env, model, length: int, config=None, order_rng=None, *, timings: dict | None = None,
+                    extend_window=None) -> Rollout:
     """从当前物理状态继续采样；不 reset，也不因单流完成而截断网络过程。"""
     rollout = Rollout()
     cfg = config or TrainConfig()
@@ -700,7 +707,19 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
             next_snapshot = getattr(result, "snapshot", None)
             snapshot = next_snapshot if next_snapshot is not None else env.observe()
             if target_seconds is not None and rollout.batch_physical_s + 1e-9 >= target_seconds:
-                break
+                # 保留这一条连续轨迹和同一组旧策略概率，仅在真实事件边界尝试续领预算。
+                # 领取过程不切片、不额外 bootstrap；到达事件数上限时也不会预留无法使用的下一段。
+                if extend_window is None or rollout.batch_events >= min(length, cfg.rollout_event_cap):
+                    break
+                # 单个环境事件可能跨过多个小配额；先用已经产生的物理时间抵扣续领额度，
+                # 再判断是否进入下一事件，以免为已经完成的目标额外产生动作。
+                while rollout.batch_physical_s + 1e-9 >= target_seconds:
+                    new_target = extend_window()
+                    if new_target <= target_seconds:
+                        break
+                    target_seconds = new_target
+                if rollout.batch_physical_s + 1e-9 >= target_seconds:
+                    break
         # 片段截断时利用末端真实下一状态的 Critic 估值补全后续回报（Bootstrap）。
         # Bootstrap 独立计量，避免掺入逐事件候选生成和轮首图时间。
         started = perf_counter() if timings is not None else 0.0

@@ -1203,6 +1203,7 @@ def _rollout_worker_loop(
     shared_table_spec: dict | None = None,
     pack_chunk_size: int = 32,
     pack_max_demands: int | None = None,
+    window_budget=None,
 ) -> None:
     """持久化 CPU 采样工作进程：跨多次 PPO 更新持续推进各自独立的连续时间环境。"""
     env = None
@@ -1244,18 +1245,41 @@ def _rollout_worker_loop(
             msg = conn.recv()
             if msg is None:
                 break
-            if len(msg) == 3:
+            if len(msg) == 4:
+                state_dict_cpu, rollout_steps, include_actor_chunks, target_s = msg
+                # 只替换本次片段的物理时长；随机流、环境状态和事件上限沿用本进程的配置。
+                cfg = replace(cfg, rollout_physical_seconds=target_s)
+            elif len(msg) == 3:
                 state_dict_cpu, rollout_steps, include_actor_chunks = msg
             else:
                 state_dict_cpu, rollout_steps = msg
                 include_actor_chunks = True
+            # 每个环境先取得保底窗口。只有本批确实较快的环境才会从共享余额领取额外配额。
+            # 余额由父进程在本批派发前重置，多个 worker 通过同一把锁避免重复领取。
+            worker_cfg = cfg
+            claimed = cfg.rollout_physical_seconds
+            if window_budget is not None:
+                nominal = cfg.rollout_physical_seconds
+                claimed = nominal * cfg.dynamic_worker_min_ratio
+                worker_cfg = replace(cfg, rollout_physical_seconds=claimed)
+
+            def extend_window():
+                nonlocal claimed
+                with window_budget.get_lock():
+                    delta = min(nominal / 10, window_budget.value,
+                                nominal * cfg.dynamic_worker_max_ratio - claimed)
+                    if delta > 1e-10:
+                        window_budget.value -= delta
+                        claimed += delta
+                return claimed
             # perf_counter 跨同一台主机的进程共享时钟，可对齐派发、发送和收齐时间。
             timing = {} if cfg.profile_collect else None
             received = perf_counter() if timing is not None else 0.0
             model.load_state_dict(state_dict_cpu)
             collect_start = perf_counter()
             rollout = collect_rollout(
-                env, model, rollout_steps, cfg, order_rng, timings=timing,
+                env, model, rollout_steps, worker_cfg, order_rng, timings=timing,
+                extend_window=extend_window if window_budget is not None else None,
             )
             pack_start = perf_counter()
             collect_seconds = pack_start - collect_start
@@ -1296,6 +1320,7 @@ def _rollout_worker_loop(
                         "invalid": int(env.totals["invalid"]),
                         "batch_events": int(rollout.batch_events),
                         "batch_physical_s": float(rollout.batch_physical_s),
+                        "worker_target_s": claimed,
                         "raw_cost_sum": float(rollout.raw_cost_sum),
                         "waiting_cost_sum": float(rollout.waiting_cost_sum),
                         "interruption_cost_sum": float(rollout.interruption_cost_sum),
@@ -1420,6 +1445,21 @@ class _PendingCollect:
     receiver_thread: threading.Thread | None = None
 
 
+def balanced_physical_windows(
+    target: float, rates: Sequence[float], low_ratio: float, high_ratio: float
+) -> list[float]:
+    """按每仿真秒的实测墙钟分配有界窗口；二分求共同忙时，使目标窗口之和守恒。"""
+    low, high = target * low_ratio, target * high_ratio
+    left, right = 0.0, high * max(rates)
+    for _ in range(52):
+        mid = (left + right) / 2
+        if sum(min(high, max(low, mid / rate)) for rate in rates) < target * len(rates):
+            left = mid
+        else:
+            right = mid
+    return [min(high, max(low, right / rate)) for rate in rates]
+
+
 class ParallelRolloutPool:
     """持久化多环境并行采样池（num_workers=1 时自动退化为零拷贝进程内模式）。"""
 
@@ -1445,6 +1485,8 @@ class ParallelRolloutPool:
         self._single_order_rng = None
         self._pending_collect: _PendingCollect | None = None
         self.last_collect_profile: dict | None = None
+        self._physical_rates: list[float] | None = None
+        self._window_budget = None
 
         if self.num_workers == 1:
             self._single_env = build_env_from_raw(config.seed, self.raw_config)
@@ -1468,6 +1510,8 @@ class ParallelRolloutPool:
                 enabled=True,
             )
             ctx = multiprocessing.get_context("spawn")
+            if config.physical_window_schedule == "shared_budget":
+                self._window_budget = ctx.Value("d", 0.0)
             cfg_dict = asdict(config)
             pack_chunk_size, pack_max_demands = _configured_chunk_limits(
                 config, _resolve_device(config.device)
@@ -1488,6 +1532,7 @@ class ParallelRolloutPool:
                             self._shared_table.spec,
                             pack_chunk_size,
                             pack_max_demands,
+                            self._window_budget,
                         ),
                         daemon=True,
                     )
@@ -1550,10 +1595,20 @@ class ParallelRolloutPool:
 
         state_cpu = {k: v.detach().cpu() for k, v in model.state_dict().items()}
         dispatch_starts: list[float] = []
-        for conn, length in zip(self._conns, steps):
+        targets = None
+        if self._window_budget is not None:
+            self._window_budget.value = (self.num_workers * self.config.rollout_physical_seconds
+                                         * (1 - self.config.dynamic_worker_min_ratio))
+        if self.config.physical_window_schedule == "forecast" and self._physical_rates is not None:
+            targets = balanced_physical_windows(
+                self.config.rollout_physical_seconds, self._physical_rates,
+                self.config.dynamic_worker_min_ratio, self.config.dynamic_worker_max_ratio,
+            )
+        for wid, (conn, length) in enumerate(zip(self._conns, steps)):
             if profiling:
                 dispatch_starts.append(perf_counter())
-            conn.send((state_cpu, length, bool(include_actor_chunks)))
+            message = (state_cpu, length, bool(include_actor_chunks))
+            conn.send(message if targets is None else (*message, targets[wid]))
         dispatched = perf_counter()
 
         req = _PendingCollect(
@@ -1689,6 +1744,14 @@ class ParallelRolloutPool:
                 )
                 worker_stats[wid]["profile"] = timing
         deserialize_s = perf_counter() - deserialize_start
+        if self.config.physical_window_schedule == "forecast":
+            # 以实际推进的物理秒数为分母；只读取已完成窗口，避免利用未来事件。
+            rates = [max(1e-9, w["worker_busy_s"]) / max(1e-9, w["batch_physical_s"])
+                     for w in worker_stats]
+            alpha = self.config.dynamic_worker_ema_alpha
+            self._physical_rates = rates if self._physical_rates is None else [
+                alpha * new + (1 - alpha) * old for new, old in zip(rates, self._physical_rates)
+            ]
 
         if req.profiling:
             wall = perf_counter() - req.started
@@ -3099,7 +3162,7 @@ def train_parallel_mappo(
                     batch_total_physical_s=batch_total_physical_s,
                     rollout_target_s=config.rollout_physical_seconds,
                     rollout_cap_hit_ratio=(
-                        sum(float(ws["batch_physical_s"]) + 1e-9 < config.rollout_physical_seconds
+                        sum(float(ws["batch_physical_s"]) + 1e-9 < ws.get("worker_target_s", config.rollout_physical_seconds)
                             for ws in worker_stats) / num_workers
                         if config.rollout_physical_seconds is not None else 0.0
                     ),
@@ -3121,6 +3184,13 @@ def train_parallel_mappo(
                     worker_steps_min=min(int(ws.get("batch_events", 0)) for ws in worker_stats),
                     worker_steps_max=max(int(ws.get("batch_events", 0)) for ws in worker_stats),
                 )
+                if config.physical_window_schedule != "fixed":
+                    # 正式日志保留每个环境的目标、实采秒数和忙时，便于核查采样分布及长尾。
+                    metrics["worker_target_physical_s"] = [
+                        ws.get("worker_target_s", config.rollout_physical_seconds) for ws in worker_stats
+                    ]
+                    metrics["worker_actual_physical_s"] = worker_phys_list
+                    metrics["worker_busy_s"] = [ws["worker_busy_s"] for ws in worker_stats]
                 history.append(metrics)
                 if observer:
                     # 附加统计仅用于工作台日志，吞吐分母含采样与本轮 PPO 优化。
