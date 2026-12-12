@@ -722,6 +722,17 @@ def _pool_held_demand_ctx(
     return 0.5 * (mean_ctx + max_ctx) * has_any
 
 
+def _value_readout(head, features, fp32):
+    """保留隐藏层的混合精度，在加入稳态大偏置之前切回单精度，避免小幅价值变化被舍入。"""
+    if not fp32:
+        return head(features)
+    for index in range(len(head) - 1):
+        features = head[index](features)
+    # AMP 下参数仍是单精度。三条分支都输出 FP32，后面的逐流相加和分图求和沿用该类型。
+    with torch.autocast(device_type=features.device.type, enabled=False):
+        return head[-1](features.float())
+
+
 def _eval_critic_values(
     model: nn.Module,
     bg: HeteroGraphInput,
@@ -741,8 +752,9 @@ def _eval_critic_values(
     global_feat = bg.global_features.to(device)
     if global_feat.ndim == 1:
         global_feat = global_feat.unsqueeze(0)
-    v_base = model.critic_head(
-        torch.cat([flow_pool, edge_pool, global_feat], dim=-1)
+    fp32 = getattr(model, "critic_readout_fp32", False)
+    v_base = _value_readout(
+        model.critic_head, torch.cat([flow_pool, edge_pool, global_feat], dim=-1), fp32
     ).squeeze(-1)
     if not getattr(model, "enable_critic_comp_readout", False):
         return v_base
@@ -752,7 +764,7 @@ def _eval_critic_values(
         return v_base
 
     # 1) 单流自身状态估值：体现多流并发规模的广延可加性，避免全图均值池化抹平流数尺度
-    v_flow = model.critic_flow_self_head(c_flow)
+    v_flow = _value_readout(model.critic_flow_self_head, c_flow, fp32)
 
     # 2) 流内可行候选路径竞争表征：仅保留存在物理可行备路的流，其余置零防止背景流稀释
     if c_path.shape[0] > 0:
@@ -791,8 +803,8 @@ def _eval_critic_values(
         c_flow_dem = c_flow.new_zeros((num_flows, model.hidden_dim))
 
     # 4) 叠加流级竞争残差并按所属子图求和，构成广延可加的集中式价值估计
-    v_flow = v_flow + model.critic_flow_comp_head(
-        torch.cat([c_flow_path, c_flow_dem], dim=-1)
+    v_flow = v_flow + _value_readout(
+        model.critic_flow_comp_head, torch.cat([c_flow_path, c_flow_dem], dim=-1), fp32
     )
     v_sum = _scatter_sum(v_flow, fgid_dev, n_sub).squeeze(-1)
     return v_base + v_sum

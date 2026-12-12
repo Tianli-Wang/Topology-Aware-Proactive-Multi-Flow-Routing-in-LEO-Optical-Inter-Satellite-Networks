@@ -117,6 +117,10 @@ class TrainConfig:
     critic_steady_state_init: bool = False
     # 在支持 BF16 的 CUDA 设备上启用混合精度前向（Tensor Core 加速），数值归约与损失仍保持 FP32
     use_amp_bf16: bool = True
+    # 仅用于并行 R3 基线。缺省值保持历史检查点行为，0 倍学习率表示完成预训练后冻结编码器。
+    critic_readout_fp32: bool = False
+    advantage_mode: str = "legacy"
+    actor_encoder_lr_scale: float = 1.0
     # 基线引导残差 Actor 先验偏置 β0 (>0 时在当前 BTRDR 参考动作槽注入 β0，使起点等价 BTRDR-Rand)
     btrdr_residual_prior: float = 0.0
     # 构造 BTRDR 参考动作所用的主动切换触发阈值（秒）
@@ -257,6 +261,14 @@ class TrainConfig:
             raise ValueError("bc_kl_coef 必须是有限非负数")
         if not isinstance(self.critic_steady_state_init, bool):
             raise ValueError("critic_steady_state_init 必须是布尔值")
+        if not isinstance(self.critic_readout_fp32, bool):
+            raise ValueError("critic_readout_fp32 必须为布尔值")
+        if self.advantage_mode not in ("legacy", "pooled", "history_rms"):
+            raise ValueError("未知 advantage_mode")
+        if self.advantage_mode != "legacy" and not self.normalize_advantage:
+            raise ValueError("显式优势模式需要开启 normalize_advantage")
+        if not 0 <= self.actor_encoder_lr_scale <= 1:
+            raise ValueError("actor_encoder_lr_scale 需在 0 和 1 之间")
         if not isinstance(self.use_amp_bf16, bool):
             raise ValueError("use_amp_bf16 必须是布尔值")
         if not isinstance(self.skip_forced_actor_samples, bool):

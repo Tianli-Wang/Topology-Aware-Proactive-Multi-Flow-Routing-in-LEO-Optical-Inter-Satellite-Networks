@@ -1881,6 +1881,32 @@ def _partition_chunk_indices(n_chunks: int, num_minibatches: int) -> list[list[i
     return [perm[i::n_mb] for i in range(n_mb)]
 
 
+def _actor_groups(model, params, scale):
+    """按原参数次序连续分组，确保检查点中优化器参数顺序和历史诊断工具一致。"""
+    if scale == 1:
+        return params
+    encoder = {id(p) for p in model.actor_encoder.parameters()}
+    groups = []
+    for param in params:
+        ratio = scale if id(param) in encoder else 1.0
+        if not groups or groups[-1]["lr_scale"] != ratio:
+            groups.append({"params": [], "lr_scale": ratio})
+        groups[-1]["params"].append(param)
+    return groups
+
+
+def _history_scale(advantages, group, update_actor):
+    """滞后一批的公共尺度。用价值预热批初始化，保存到 Adam 参数组以随优化器一起续训。"""
+    previous = group.get("advantage_ms")
+    if previous is None and update_actor:
+        raise ValueError("history_rms 需要先执行至少一轮 Critic 预热")
+    current = float(advantages.square().mean())
+    # 先固定本批要用的分母，再纳入当前样本。预热批不更新策略，允许用自身初始化。
+    scale = math.sqrt(previous if previous is not None else current)
+    group["advantage_ms"] = current if previous is None else 0.9 * previous + 0.1 * current
+    return advantages / max(scale, 1e-8)
+
+
 def update_mappo_from_rollouts(
     model,
     actor_optimizer: torch.optim.Optimizer,
@@ -1956,8 +1982,11 @@ def update_mappo_from_rollouts(
     old_values_all = torch.tensor(all_old_values, dtype=torch.float32, device=device)
     rewards_all = torch.tensor(all_rewards, dtype=torch.float32, device=device)
 
+    model.critic_readout_fp32 = config.critic_readout_fp32
     if config.normalize_advantage:
-        if normalize_per_env:
+        if config.advantage_mode == "history_rms":
+            actor_advantages = _history_scale(raw_advantages, actor_optimizer.param_groups[0], update_actor)
+        elif normalize_per_env and config.advantage_mode == "legacy":
             norm_chunks = []
             for chunk in env_advantages:
                 if chunk.numel() > 1 and float(chunk.std(unbiased=False)) > 1e-8:
@@ -2836,7 +2865,9 @@ def train_parallel_mappo(
                     pass
             return torch.optim.Adam(params, lr=lr)
 
-        actor_optimizer = _make_adam(actor_params, config.learning_rate)
+        actor_optimizer = _make_adam(
+            _actor_groups(model, actor_params, config.actor_encoder_lr_scale), config.learning_rate
+        )
         critic_optimizer = _make_adam(critic_params, critic_lr)
         algo_name = f"continuous_time_sequential_{config.arch}_mappo"
 
@@ -3008,6 +3039,11 @@ def train_parallel_mappo(
                         p.requires_grad_(False)
                 if 0 in stages:
                     save_checkpoint(output_dir / "after_cf.pt", {"algorithm": algo_name, "update": 0})
+            # 在 BC 和反事实预训练结束后才冻结，避免影响预训练或独立 Critic 的更新。
+            if config.actor_encoder_lr_scale == 0:
+                model.actor_encoder.requires_grad_(False)
+            for group in actor_optimizer.param_groups:
+                group["lr"] = config.learning_rate * group.get("lr_scale", 1.0)
             worker_step_ema: list[float] | None = None
             prefetched_for_update: int | None = None
             prefetch_dispatch_s = 0.0
@@ -3126,7 +3162,7 @@ def train_parallel_mappo(
                     if config.actor_warmup_updates > 0:
                         lr_scale = min(1.0, actor_step / float(config.actor_warmup_updates))
                         for pg in actor_optimizer.param_groups:
-                            pg["lr"] = float(config.learning_rate) * lr_scale
+                            pg["lr"] = float(config.learning_rate) * lr_scale * pg.get("lr_scale", 1.0)
                     if bc_ref_model is not None:
                         if config.bc_kl_coef > 0.0:
                             decay_steps = max(10, int(config.actor_warmup_updates) * 2)
@@ -3203,6 +3239,11 @@ def train_parallel_mappo(
                         if config.rollout_physical_seconds is not None else 0.0
                     ),
                     mean_event_dt_s=mean_event_dt_s,
+                    # 同时报出物理时间奖励率，避免事件密度变化掩盖真实趋势。
+                    reward_per_physical_s=metrics["mean_reward"] * batch_total_events / denom_s,
+                    critic_readout_fp32=config.critic_readout_fp32,
+                    advantage_mode=config.advantage_mode,
+                    actor_encoder_lr_scale=config.actor_encoder_lr_scale,
                     gae_mode=gae_mode,
                     gae_effective_tau_s=gae_effective_tau_s,
                     actor_equal_active_event_weight=bool(config.actor_equal_active_event_weight),
