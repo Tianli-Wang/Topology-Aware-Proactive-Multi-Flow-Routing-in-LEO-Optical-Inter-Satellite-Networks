@@ -66,3 +66,23 @@ def test_action_dependent_multiplicity_can_reverse_direction():
     weighted, = torch.autograd.grad(probs @ (advantage / count), logits)
     assert normal[2].item() == pytest.approx(1/15)
     assert weighted[2].item() == pytest.approx(-2/45)
+
+
+def test_centering_reweights_events_even_with_exact_value():
+    """穷举独立对称的二元动作，检验短片段中心化推导中每个事件的系数。"""
+    # 每轮独立等概率选择 ±1，奖励等于动作本身。真实状态价值为零，
+    # 对称策略在原点的对数概率得分正好等于动作，故未中心化期望梯度为 1。
+    n = 6
+    signs = torch.tensor([-1., 1.], dtype=torch.float64)
+    actions = torch.cartesian_prod(*([signs] * n))
+    q = 0.93
+    # 显式反向递推整段优势，不在此处复用解析系数，以便抓住求和边界错误。
+    advantages = actions.clone()
+    for t in reversed(range(n - 1)):
+        advantages[:, t] += q * advantages[:, t + 1]
+    centered = advantages - advantages.mean(1, keepdim=True)
+    expected = torch.tensor(
+        [1 - (1 - q ** (t + 1)) / (n * (1 - q)) for t in range(n)], dtype=torch.float64
+    )
+    torch.testing.assert_close((actions * advantages).mean(0), torch.ones_like(expected))
+    torch.testing.assert_close((actions * centered).mean(0), expected)
