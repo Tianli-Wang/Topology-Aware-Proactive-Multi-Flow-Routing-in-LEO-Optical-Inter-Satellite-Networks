@@ -1,7 +1,8 @@
 """验证物理窗配额的总预算、慢轨迹下限及冷启动配置。"""
 import pytest
+import torch
 
-from leo_routing.learning.parallel import balanced_physical_windows
+from leo_routing.learning.parallel import _RolloutWeights, balanced_physical_windows
 from leo_routing.learning.trainer import TrainConfig
 
 
@@ -21,7 +22,31 @@ def test_physical_mode_must_have_time_target():
             TrainConfig(physical_window_schedule=mode)
 
 
-def test_shared_window_training_writes_actual_allocations(tmp_path):
+def test_rollout_weight_snapshot():
+    """异步派发后即使父进程立即更新模型，子进程仍须读到原批次的精确权重。"""
+    model = torch.nn.Linear(3, 2)
+    # 覆盖非连续视图、标量计数器、空缓冲区及精度转换会丢失的大整数。
+    model.register_buffer("transposed", torch.arange(6.).reshape(2, 3).T)
+    model.register_buffer("counter", torch.tensor(2**55 + 1))
+    model.register_buffer("empty", torch.empty(0, dtype=torch.bool))
+    expected = {k: v.clone() for k, v in model.state_dict().items()}
+    snapshot = _RolloutWeights.capture(model)
+    with torch.no_grad():
+        model.weight.add_(1)
+        model.counter.add_(1)
+    restored = snapshot.unpack()
+    assert len(snapshot.blocks) == 3
+    assert restored.keys() == expected.keys()
+    for key, value in restored.items():
+        torch.testing.assert_close(value, expected[key], rtol=0, atol=0)
+    # 下一批必须刷新，且不能复写尚由上一批引用的存储。
+    latest = _RolloutWeights.capture(model).unpack()
+    assert torch.equal(latest["weight"], model.weight)
+    assert torch.equal(restored["weight"], expected["weight"])
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_shared_window_training_writes_actual_allocations(tmp_path, overlap):
     """小规模穿通正式训练入口，核验共享分配、跨批重置、训练指标及保存检查点。"""
     import json
     import math
@@ -32,10 +57,11 @@ def test_shared_window_training_writes_actual_allocations(tmp_path):
     cfg = TrainConfig(device="cpu", hidden_dim=16, updates=2, epochs=1,
                       rollout_physical_seconds=4, rollout_event_cap=64,
                       physical_window_schedule="shared_budget", bc_warmup_steps=0,
-                      critic_warmup_updates=0, use_amp_bf16=False)
+                      critic_warmup_updates=0, use_amp_bf16=False, async_rollout_overlap=overlap)
     train_parallel_mappo(raw, cfg, num_workers=2, output_dir=tmp_path)
     rows = [json.loads(line) for line in (tmp_path / "training.jsonl").read_text().splitlines()]
     assert len(rows) == 2 and (tmp_path / "checkpoint.pt").is_file()
+    assert [row["is_stale_policy"] for row in rows] == [False, overlap]
     for row in rows:
         targets = row["worker_target_physical_s"]
         assert sum(targets) == pytest.approx(8)

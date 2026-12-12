@@ -1192,6 +1192,37 @@ def _pretrain_actor_from_counterfactual(
     }
 
 
+@dataclass
+class _RolloutWeights:
+    """把一次派发的模型快照按数据类型合并，每种类型只传一个共享存储句柄。"""
+
+    blocks: list[tuple[torch.Tensor, list[tuple[str, torch.Size]]]]
+
+    @classmethod
+    def capture(cls, model: torch.nn.Module) -> _RolloutWeights:
+        # 逐张量发送会让每个进程逐一向父进程索取文件描述符，64 路并发时排队明显。
+        # 只合并相同设备、相同类型的参数与缓冲区，保留整型计数器、布尔掩码等原始精度。
+        groups = defaultdict(list)
+        for name, value in model.state_dict().items():
+            groups[value.device, value.dtype].append((name, value.detach()))
+        blocks = []
+        for group in groups.values():
+            # cat 即使只有一个张量也会分配独立存储，父进程随后执行 PPO 不会改变已派发权重。
+            # 在源设备合并后一次搬到 CPU，同一批所有采样进程只读共享这块快照。
+            flat = torch.cat([value.reshape(-1) for _, value in group]).cpu()
+            blocks.append((flat.share_memory_(), [(name, value.shape) for name, value in group]))
+        return cls(blocks)
+
+    def unpack(self) -> dict[str, torch.Tensor]:
+        # 只创建视图。后续 load_state_dict 负责拷入进程私有模型，避免把共享区用作可写参数。
+        state = {}
+        for flat, layout in self.blocks:
+            parts = flat.split([shape.numel() for _, shape in layout])
+            for (name, shape), part in zip(layout, parts):
+                state[name] = part.view(shape)
+        return state
+
+
 def _rollout_worker_loop(
     conn,
     raw_config: dict,
@@ -1274,6 +1305,9 @@ def _rollout_worker_loop(
                 return claimed
             # perf_counter 跨同一台主机的进程共享时钟，可对齐派发、发送和收齐时间。
             timing = {} if cfg.profile_collect else None
+            # 保留旧字典消息的兼容路径，并将解包时间计入权重接收，便于前后对照。
+            if isinstance(state_dict_cpu, _RolloutWeights):
+                state_dict_cpu = state_dict_cpu.unpack()
             received = perf_counter() if timing is not None else 0.0
             model.load_state_dict(state_dict_cpu)
             collect_start = perf_counter()
@@ -1593,7 +1627,7 @@ class ParallelRolloutPool:
             )
             return
 
-        state_cpu = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        state_cpu = _RolloutWeights.capture(model)
         dispatch_starts: list[float] = []
         targets = None
         if self._window_budget is not None:
