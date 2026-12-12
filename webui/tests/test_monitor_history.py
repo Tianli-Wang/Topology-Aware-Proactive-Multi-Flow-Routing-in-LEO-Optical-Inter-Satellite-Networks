@@ -179,7 +179,7 @@ def test_monitored_simulations_sorting_telemetry_and_analysis_summary(tmp_path, 
             return external_runs.psutil.STATUS_RUNNING
 
         def children(self, recursive=False):
-            return []
+            raise AssertionError("任务卡不应逐个调用 children 扫描全机进程")
 
         def memory_info(self):
             class _Mem:
@@ -256,6 +256,25 @@ def test_monitored_simulations_sorting_telemetry_and_analysis_summary(tmp_path, 
     assert top["analysis_summary"]["rows"][0]["category"] == "proactive_0_5"
     assert "# summary" in top["summary_markdown"]
     assert top["rss_mb"] == 64.0
+
+
+def test_monitor_snapshot_and_recent_results(tmp_path, monkeypatch):
+    """两层采样进程只计一次，排队连锁失败也不能把完成的结果全部挤掉。"""
+    from types import SimpleNamespace
+
+    task = SimpleNamespace(pid=2)
+    worker = SimpleNamespace(pid=3)
+    index = {1: [task], 2: [worker], 3: [task]}
+    assert [p.pid for p in external_runs._descendants(1, index)] == [2, 3]
+    monkeypatch.setattr(external_runs, "PROJECT_ROOT", tmp_path)
+    for i in range(20):
+        folder = tmp_path / "outputs" / "studio_jobs" / str(i)
+        folder.mkdir(parents=True)
+        state = dict(name=str(i), started=i, status="FAILED" if i else "COMPLETED")
+        (folder / "status.json").write_text(json.dumps(state))
+    rows = external_runs.monitored_simulations(True)
+    assert rows[0]["status"] == "COMPLETED"
+    assert len(rows) == 5
 
 
 def test_studio_simulation_command_logs_progress_and_training_metadata(tmp_path, monkeypatch):

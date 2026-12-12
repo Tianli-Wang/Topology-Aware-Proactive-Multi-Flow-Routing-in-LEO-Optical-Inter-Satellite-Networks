@@ -59,7 +59,7 @@ def _valid_output_path(raw: str | Path, base_dir: Path, roots: set[Path]) -> str
     return None
 
 
-def _find_training_output(state: dict, proc: psutil.Process | None, roots: set[Path]) -> str | None:
+def _find_training_output(state: dict, proc: psutil.Process | None, roots: set[Path], direct) -> str | None:
     """解析 studio_jobs 关联的训练输出目录：优先读 manifest，其次从运行中子进程命令行提取。"""
     recorded = state.get("training_output")
     if isinstance(recorded, str) and recorded:
@@ -68,12 +68,7 @@ def _find_training_output(state: dict, proc: psutil.Process | None, roots: set[P
             if valid is not None:
                 return valid
     if proc is not None:
-        candidates = [proc]
-        try:
-            candidates.extend(proc.children(recursive=False))
-        except psutil.Error:
-            pass
-        for p in candidates:
+        for p in [proc, *direct]:
             try:
                 argv = p.cmdline()
                 out_val = _cli_option(argv, "--output")
@@ -216,13 +211,21 @@ def _read_analysis_summary(paths: list[Path]) -> tuple[dict | None, str | None]:
     return analysis_summary, summary_markdown
 
 
-def _collect_live_telemetry(live_proc: psutil.Process) -> dict:
-    """非阻塞采集存活任务的直接子进程数、总 RSS 内存及脚本标识，不阻塞接口响应。"""
+def _descendants(pid, index):
+    """遍历本次请求的父子关系快照。用已访问集合防止进程退出或 PID 复用造成环路。"""
+    seen = {pid}
+    pending = list(index.get(pid, ()))
+    while pending:
+        child = pending.pop()
+        if child.pid not in seen:
+            seen.add(child.pid)
+            yield child
+            pending.extend(index.get(child.pid, ()))
+
+
+def _collect_live_telemetry(live_proc, direct, children):
+    """复用请求级进程快照，避免对每张卡反复扫描整台服务器的进程表。"""
     telemetry: dict = {}
-    try:
-        children = live_proc.children(recursive=True)
-    except psutil.Error:
-        children = []
     telemetry["live_children"] = len(children)
     total_rss = 0
     for proc in [live_proc, *children]:
@@ -232,10 +235,6 @@ def _collect_live_telemetry(live_proc: psutil.Process) -> dict:
             continue
     if total_rss > 0:
         telemetry["rss_mb"] = round(total_rss / (1024 * 1024), 1)
-    try:
-        direct = live_proc.children(recursive=False)
-    except psutil.Error:
-        direct = []
     for proc in direct:
         try:
             argv = proc.cmdline()
@@ -257,6 +256,8 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
     base = PROJECT_ROOT / "outputs" / "studio_jobs"
     active_jobs, recent_jobs = [], []
     now = time.time()
+    # Linux 上每次 children() 都会重新构建全机 PID 映射。首次遇到存活任务时才取一次。
+    index = None
     for manifest in base.glob("*/status.json"):
         try:
             if manifest.resolve() != manifest or manifest.stat().st_size > 64 * 1024:
@@ -281,7 +282,16 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
                     status = "FAILED"
                 if status == "FAILED":
                     state["error"] = "任务进程已退出，未写入最终状态"
-            training_output = _find_training_output(state, live_proc, roots)
+            if status != "RUNNING" and not include_recent:
+                continue
+            direct = []
+            if live_proc is not None:
+                if index is None:
+                    index = {}
+                    for child in psutil.process_iter(["ppid"]):
+                        index.setdefault(child.info.get("ppid"), []).append(child)
+                direct = index.get(state["pid"], [])
+            training_output = _find_training_output(state, live_proc, roots, direct)
             started = state.get("started")
             finished = state.get("finished")
             elapsed_seconds = None
@@ -307,7 +317,7 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
                 candidate_dirs.insert(0, Path(training_output))
 
             if live_proc is not None:
-                telemetry = _collect_live_telemetry(live_proc)
+                telemetry = _collect_live_telemetry(live_proc, direct, list(_descendants(state["pid"], index)))
                 for key, val in telemetry.items():
                     if key not in job or job[key] is None or key in ("live_children", "rss_mb"):
                         job[key] = val
@@ -343,10 +353,13 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
             (active_jobs if status == "RUNNING" else recent_jobs).append(job)
         except (OSError, ValueError, TypeError, KeyError, psutil.Error):
             continue
-    # 活跃任务按启动时间倒序排列，确保新启动的任务总是排在首位。
-    active_jobs.sort(key=lambda j: j.get("started") or 0, reverse=True)
+    # 前置任务未结束时包装进程也处于 RUNNING，优先展示已经开始计算的任务。
+    active_jobs.sort(key=lambda j: (bool(j.get("live_children")), j.get("started") or 0), reverse=True)
     if include_recent:
-        active_jobs.extend(sorted(recent_jobs, key=lambda j: j.get("started") or 0, reverse=True)[:12])
+        # 一批排队任务可能同时失败，给已完成的评估和训练保留独立名额。
+        recent_jobs.sort(key=lambda j: j.get("finished") or j.get("started") or 0, reverse=True)
+        active_jobs.extend([j for j in recent_jobs if j["status"] == "COMPLETED"][:12])
+        active_jobs.extend([j for j in recent_jobs if j["status"] != "COMPLETED"][:4])
     return active_jobs
 
 
