@@ -17,6 +17,10 @@ def test_bounded_budget_under_skew():
 def test_physical_mode_must_have_time_target():
     # 旧配置应继续产生等长窗口，显式启用动态窗时必须有物理时间预算。
     assert TrainConfig().physical_window_schedule == "fixed"
+    assert TrainConfig().shared_window_increment_s is None
+    for invalid in (0, -1, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="shared_window_increment_s"):
+            TrainConfig(shared_window_increment_s=invalid)
     for mode in ("shared_budget", "forecast", "invalid"):
         with pytest.raises(ValueError, match="物理窗口"):
             TrainConfig(physical_window_schedule=mode)
@@ -57,13 +61,17 @@ def test_shared_window_training_writes_actual_allocations(tmp_path, overlap):
     cfg = TrainConfig(device="cpu", hidden_dim=16, updates=2, epochs=1,
                       rollout_physical_seconds=4, rollout_event_cap=64,
                       physical_window_schedule="shared_budget", bc_warmup_steps=0,
-                      critic_warmup_updates=0, use_amp_bf16=False, async_rollout_overlap=overlap)
+                      critic_warmup_updates=0, use_amp_bf16=False, async_rollout_overlap=overlap,
+                      shared_window_increment_s=1.0 if overlap else None)
     train_parallel_mappo(raw, cfg, num_workers=2, output_dir=tmp_path)
     rows = [json.loads(line) for line in (tmp_path / "training.jsonl").read_text().splitlines()]
     assert len(rows) == 2 and (tmp_path / "checkpoint.pt").is_file()
     assert [row["is_stale_policy"] for row in rows] == [False, overlap]
     for row in rows:
         targets = row["worker_target_physical_s"]
+        if overlap:
+            # 固定 2 秒保底、每次续领 1 秒，配额必须落在整数秒网格上。
+            assert all(float(target).is_integer() for target in targets)
         assert sum(targets) == pytest.approx(8)
         assert all(2 - 1e-8 <= target <= 6 + 1e-8 for target in targets)
         assert all(actual + 1e-8 >= target for actual, target in

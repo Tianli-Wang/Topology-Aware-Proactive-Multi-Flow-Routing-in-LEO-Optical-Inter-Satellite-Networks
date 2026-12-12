@@ -25,8 +25,9 @@ def load_run(folder):
     # 允许改变并发数与单环境窗口，但须把这类结果视为联合方案，不能归因给单一变量。
     protocol = {**cfg, "training": dict(training)}
     protocol.pop("num_workers")
-    for key in ("async_rollout_overlap", "rollout_physical_seconds"):
-        protocol["training"].pop(key)
+    for key in ("async_rollout_overlap", "rollout_physical_seconds", "shared_window_increment_s",
+                "dynamic_worker_min_ratio", "dynamic_worker_max_ratio"):
+        protocol["training"].pop(key, None)
     return (protocol, budget), rows
 
 

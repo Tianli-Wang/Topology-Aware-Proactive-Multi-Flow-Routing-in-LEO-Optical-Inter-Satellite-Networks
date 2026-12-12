@@ -154,6 +154,9 @@ class TrainConfig:
     async_rollout_overlap: bool = False
     # 异步滞后采样可选裁剪阈值（None 表示沿用 clip_epsilon）
     async_clip_epsilon: float | None = None
+    # 共享窗口每次续领的物理秒数。默认沿用标称窗口的十分之一，旧配置行为不变。
+    # 对具有整秒决策时钟的 Heavy 场景，可配合整数上下限设置为 1 秒，减少跨事件超采。
+    shared_window_increment_s: float | None = None
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -269,6 +272,12 @@ class TrainConfig:
             self.physical_window_schedule != "fixed" and self.rollout_physical_seconds is None
         ):
             raise ValueError("物理窗口调度须为 fixed、forecast 或 shared_budget，动态模式需要物理窗口")
+        increment = self.shared_window_increment_s
+        if increment is not None and (
+            isinstance(increment, bool) or not isinstance(increment, (int, float))
+            or not math.isfinite(increment) or increment <= 1e-10
+        ):
+            raise ValueError("shared_window_increment_s 须为超过共享余额容差 1e-10 的有限秒数")
         for name in ("dynamic_worker_min_ratio", "dynamic_worker_max_ratio", "dynamic_worker_ema_alpha"):
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):

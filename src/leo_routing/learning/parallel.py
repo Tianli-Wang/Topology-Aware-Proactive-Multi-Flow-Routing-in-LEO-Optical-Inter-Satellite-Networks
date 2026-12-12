@@ -1297,7 +1297,9 @@ def _rollout_worker_loop(
             def extend_window():
                 nonlocal claimed
                 with window_budget.get_lock():
-                    delta = min(nominal / 10, window_budget.value,
+                    # 仅改变续领粒度，不能为了对齐时间人为插入物理事件。余额和单环境上限仍是硬约束。
+                    increment = cfg.shared_window_increment_s or nominal / 10
+                    delta = min(increment, window_budget.value,
                                 nominal * cfg.dynamic_worker_max_ratio - claimed)
                     if delta > 1e-10:
                         window_budget.value -= delta
