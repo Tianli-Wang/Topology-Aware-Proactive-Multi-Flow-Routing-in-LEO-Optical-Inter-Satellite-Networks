@@ -1,6 +1,7 @@
 import { Target, apiBase, socketBase, remote } from "./Target";
 import {
   ExternalRuns,
+  externalJobStatus,
   isJobRunning,
   isTrainingExternalJob,
   useExternalJobs,
@@ -130,7 +131,7 @@ function App() {
       (run ? undefined : defaultCliJob)
     : undefined;
   const selectedStatus = cliJob
-    ? cliJob.status ?? (cliJob.pid ? "RUNNING" : "COMPLETED")
+    ? externalJobStatus(cliJob)
     : run?.status;
   const rows = React.useMemo(
     () => events.filter((e) => e.event === "update_completed"),
@@ -373,7 +374,7 @@ function App() {
             {isMonitorOrLogs && cliTrainJobs.length > 0 && (
               <optgroup label="CLI 训练任务（含曲线）">
                 {cliTrainJobs.map((job) => {
-                  const statusText = job.status ?? (job.pid ? "RUNNING" : "COMPLETED");
+                  const statusText = externalJobStatus(job);
                   const histCount = job.history?.length ?? 0;
                   const label = job.kind
                     ? job.name
@@ -389,7 +390,7 @@ function App() {
             {isMonitorOrLogs && cliSimJobs.length > 0 && (
               <optgroup label="CLI 脚本仿真 / 诊断任务">
                 {cliSimJobs.map((job) => {
-                  const statusText = job.status ?? (job.pid ? "RUNNING" : "COMPLETED");
+                  const statusText = externalJobStatus(job);
                   const prog = job.total ? `·${job.completed ?? 0}/${job.total}` : "";
                   return (
                     <option key={job.output} value={"cli:" + job.output}>
@@ -402,7 +403,7 @@ function App() {
             {isMonitorOrLogs && cliEvalJobs.length > 0 && (
               <optgroup label="CLI 评估任务（600 s 对比评测）">
                 {cliEvalJobs.map((job) => {
-                  const statusText = job.status ?? (job.pid ? "RUNNING" : "COMPLETED");
+                  const statusText = externalJobStatus(job);
                   const prog = job.total ? `·${job.completed ?? 0}/${job.total}` : "";
                   return (
                     <option key={job.output} value={"cli:" + job.output}>

@@ -44,7 +44,7 @@ export type ExternalJob = {
   history?: Record<string, number>[];
   evaluations?: [number, number][];
   kind?: "command" | "eval";
-  status?: "RUNNING" | "COMPLETED" | "FAILED";
+  status?: "RUNNING" | "QUEUED" | "COMPLETED" | "FAILED" | "STOPPED";
   completed?: number;
   total?: number | null;
   error?: string;
@@ -53,6 +53,8 @@ export type ExternalJob = {
   started?: number;
   finished?: number;
   elapsed_seconds?: number;
+  queued_seconds?: number;
+  execution_started?: number;
   live_children?: number;
   rss_mb?: number;
   script?: string;
@@ -63,9 +65,17 @@ export type ExternalJob = {
   summary_markdown?: string;
 };
 
-/** 判断外部脚本或训练任务是否仍处于运行中。 */
+/** 兼容 asus-server 尚未更新的任务：不能把等待前置任务的包装进程当作仿真。 */
+export function externalJobStatus(job: ExternalJob) {
+  const status = job.status ?? (job.pid ? "RUNNING" : "COMPLETED");
+  if (status === "RUNNING" && !job.execution_started && job.last_message?.startsWith("排队等待前置任务 ")) {
+    return "QUEUED";
+  }
+  return status;
+}
+
 export function isJobRunning(job: ExternalJob): boolean {
-  return (job.status ?? (job.pid ? "RUNNING" : "COMPLETED")) === "RUNNING";
+  return externalJobStatus(job) === "RUNNING";
 }
 
 /** 判断外部任务是否为带有训练曲线或训练配置的 RL 训练任务。 */
@@ -149,6 +159,9 @@ export function ExternalRuns({
       {error && <p role="alert">{error}</p>}
       {jobs.map((j) => {
         const m = j.metrics || {};
+        const status = externalJobStatus(j);
+        const elapsed = status === "QUEUED" ? (j.queued_seconds ?? j.elapsed_seconds) : j.elapsed_seconds;
+        const elapsedLabel = status === "QUEUED" ? "等待时长" : "执行耗时";
         const hasTrainingMetrics = Boolean(
           j.history?.length || j.total_updates || Object.keys(m).length,
         );
@@ -158,8 +171,8 @@ export function ExternalRuns({
             j.kind === "eval" ? "脚本评估" : "脚本仿真",
             j.script,
             j.workers ? `${j.workers} Workers` : null,
-            j.pid ? `PID ${j.pid}` : "最近已完成",
-            j.elapsed_seconds !== undefined ? `耗时 ${formatElapsed(j.elapsed_seconds)}` : null,
+            j.pid && status === "RUNNING" ? `PID ${j.pid}` : null,
+            elapsed !== undefined ? `${elapsedLabel} ${formatElapsed(elapsed)}` : null,
           ].filter(Boolean);
           const analysisRows = j.analysis_summary?.rows ?? [];
           const fmtNum = (v: unknown, digits = 2) =>
@@ -171,7 +184,7 @@ export function ExternalRuns({
                   <h2>{j.name}</h2>
                   <small>{metaParts.join(" · ")}</small>
                 </div>
-                <StatusBadge status={j.status ?? "RUNNING"} />
+                <StatusBadge status={status} />
               </div>
 
               <div className="cards" style={{ marginTop: 10 }}>
@@ -183,8 +196,8 @@ export function ExternalRuns({
                   </strong>
                 </div>
                 <div>
-                  <small>运行耗时</small>
-                  <strong>{formatElapsed(j.elapsed_seconds)}</strong>
+                  <small>{elapsedLabel}</small>
+                  <strong>{formatElapsed(elapsed)}</strong>
                 </div>
                 {j.rss_mb !== undefined ? (
                   <div>
@@ -199,7 +212,7 @@ export function ExternalRuns({
                   <div>
                     <small>任务进度</small>
                     <strong>
-                      {j.total ? `${j.completed ?? 0} / ${j.total}` : j.status ?? "RUNNING"}
+                      {j.total ? `${j.completed ?? 0} / ${j.total}` : status}
                     </strong>
                   </div>
                 )}
@@ -400,13 +413,13 @@ export function ExternalRuns({
                 <h2>{j.name} · 脚本训练（只读监控）</h2>
                 <small>
                   {j.method} · {j.device || "—"} · {j.workers ?? "—"} Workers ·{" "}
-                  {j.pid ? `PID ${j.pid}` : "最近已完成"}
-                  {j.elapsed_seconds !== undefined
-                    ? ` · 耗时 ${formatElapsed(j.elapsed_seconds)}`
+                  {j.pid && status === "RUNNING" ? `PID ${j.pid}` : null}
+                  {elapsed !== undefined
+                    ? ` · ${elapsedLabel} ${formatElapsed(elapsed)}`
                     : ""}
                 </small>
               </div>
-              <StatusBadge status={j.status ?? (j.pid ? "RUNNING" : "COMPLETED")} />
+              <StatusBadge status={status} />
             </div>
             {j.total_updates && (
               <progress value={m.update ?? 0} max={j.total_updates} />

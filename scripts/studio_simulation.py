@@ -130,9 +130,9 @@ def _wait_for_predecessor(project_root: Path, wait_job: str, folder: Path, publi
                 log_file.write(f"[studio_simulation] {done_msg}\n")
             publish(last_message=done_msg)
             return
-        if prev_status == "FAILED":
-            raise RuntimeError(f"前置任务 {wait_job} 失败，终止当前排队任务")
-        if prev_status == "RUNNING":
+        if prev_status in ("FAILED", "STOPPED"):
+            raise RuntimeError(f"前置任务 {wait_job} 未成功结束（{prev_status}），终止当前排队任务")
+        if prev_status in ("QUEUED", "RUNNING"):
             prev_pid = prev.get("pid")
             prev_started = prev.get("started")
             alive = False
@@ -159,7 +159,7 @@ def main():
     parser.add_argument("--workers", type=int)
     parser.add_argument(
         "--wait-job",
-        help="启动后先登记 RUNNING 状态，排队等待同一 project 下指定前置任务 COMPLETED 后再执行计算",
+        help="启动后先登记 QUEUED 状态，排队等待同一 project 下指定前置任务 COMPLETED 后再执行计算",
     )
     commands = parser.add_subparsers(dest="kind", required=True)
     shell = commands.add_parser("command")
@@ -258,7 +258,8 @@ def main():
         "pid": os.getpid(),
         "started": psutil.Process().create_time(),
         "workers": eval_workers if args.kind == "eval" else args.workers,
-        "status": "RUNNING",
+        "status": "QUEUED" if args.wait_job else "RUNNING",
+        "wait_job": args.wait_job,
         "completed": 0,
         "total": total_eval_runs,
     }
@@ -282,10 +283,12 @@ def main():
         temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
         temporary.replace(folder / "status.json")
 
-    publish()
     try:
         if args.wait_job:
+            publish(last_message=f"排队等待前置任务 {args.wait_job} 完成")
             _wait_for_predecessor(project_root, args.wait_job, folder, publish)
+        # started 用于校验包装进程的 PID；执行时间另记，避免将等待计入耗时。
+        publish(status="RUNNING", execution_started=time.time(), last_message="正在执行")
         if args.kind == "eval":
             from leo_routing.experiment.phase3 import _ensure_cpp_backend, _load_raw_config
             from leo_routing.learning.parallel import evaluate_methods_parallel, write_eval_outputs
@@ -307,6 +310,9 @@ def main():
         else:
             # 完整仿真脚本保留原生 CLI 终端输出，同时镜像到 output.log 并上报进度。
             _run_command_with_log(command, folder / "output.log", publish)
+    except KeyboardInterrupt:
+        publish(status="STOPPED", finished=time.time(), last_message="收到停止请求")
+        raise
     except BaseException as error:
         publish(status="FAILED", finished=time.time(), error=f"{type(error).__name__}: {error}")
         raise

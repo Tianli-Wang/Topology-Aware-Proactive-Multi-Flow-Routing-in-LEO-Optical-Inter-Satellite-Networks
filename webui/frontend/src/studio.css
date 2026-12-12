@@ -612,6 +612,9 @@ section,
   height: 7px;
   border-radius: 50%;
   background: currentColor;
+}
+
+.status-dot-pulse {
   animation: pulse 1.5s infinite;
 }
 
@@ -626,15 +629,15 @@ section,
 }
 
 .tone-running {
-  background: #112d3a;
-  border-color: #24687d;
-  color: #65e0e8;
+  background: #112c21;
+  border-color: #286e4f;
+  color: #79e0ac;
 }
 
 .tone-queued {
-  background: #1c283e;
-  border-color: #36507a;
-  color: #99c5ff;
+  background: #312613;
+  border-color: #705322;
+  color: #f8d26b;
 }
 
 .tone-paused {
@@ -644,9 +647,9 @@ section,
 }
 
 .tone-success {
-  background: #112c21;
-  border-color: #286e4f;
-  color: #79e0ac;
+  background: #1c283e;
+  border-color: #36507a;
+  color: #99c5ff;
 }
 
 .tone-danger {
@@ -658,7 +661,7 @@ section,
 .tone-neutral {
   background: #1b2431;
   border-color: #39485d;
-  color: #a9bad0;
+  color: #edf2f7;
 }
 
 .run-title-row,

@@ -96,16 +96,16 @@ export const STATUS_META: Record<
   string,
   { zh: string; tone: StatusTone; pulse?: boolean }
 > = {
-  QUEUED: { zh: "排队中", tone: "queued" },
+  QUEUED: { zh: "等待执行", tone: "queued" },
   STARTING: { zh: "启动中", tone: "running", pulse: true },
-  RUNNING: { zh: "运行中", tone: "running", pulse: true },
+  RUNNING: { zh: "正在执行", tone: "running", pulse: true },
   PAUSING: { zh: "暂停中", tone: "paused", pulse: true },
   PAUSED: { zh: "已暂停", tone: "paused" },
   STOPPING: { zh: "停止中", tone: "paused", pulse: true },
   FINALIZING: { zh: "收尾落盘", tone: "running", pulse: true },
   COMPLETED: { zh: "已完成", tone: "success" },
   STOPPED: { zh: "已停止", tone: "neutral" },
-  FAILED: { zh: "已失败", tone: "danger" },
+  FAILED: { zh: "执行失败", tone: "danger" },
 };
 
 /** 运行中相关活跃状态集合 */

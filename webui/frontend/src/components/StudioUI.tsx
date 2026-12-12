@@ -13,7 +13,7 @@ export function StatusBadge({
   const meta = STATUS_META[code] ?? { zh: code, tone: "neutral" as StatusTone };
   return (
     <span className={`status-badge tone-${meta.tone}`}>
-      {meta.pulse && <i className="status-dot" aria-hidden="true" />}
+      <i className={meta.pulse ? "status-dot status-dot-pulse" : "status-dot"} aria-hidden="true" />
       <span className="status-code">{code}</span>
       {showZh && status && <span className="status-zh">{meta.zh}</span>}
     </span>

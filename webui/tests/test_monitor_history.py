@@ -337,3 +337,74 @@ def test_studio_simulation_command_logs_progress_and_training_metadata(tmp_path,
     assert mod._detect_training_command(train_argv) is True
     assert mod._extract_script_label(train_argv) == "leo_routing.experiment.phase3"
     assert mod._extract_cli_option(train_argv, "--device") == "cuda:4"
+
+
+def test_external_queued_jobs_are_visible_but_not_running(tmp_path, monkeypatch):
+    """兼容新旧排队状态，执行耗时不把等待时间算进去。"""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(external_runs, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(external_runs.time, "time", lambda: 150.0)
+    monkeypatch.setattr(external_runs.psutil, "process_iter", lambda *_: [])
+    proc = SimpleNamespace(
+        create_time=lambda: 100.0,
+        status=lambda: external_runs.psutil.STATUS_RUNNING,
+        cmdline=lambda: [],
+        memory_info=lambda: SimpleNamespace(rss=0),
+    )
+    monkeypatch.setattr(external_runs.psutil, "Process", lambda _: proc)
+    for name, fields in {
+        "legacy": dict(status="RUNNING", last_message="排队等待前置任务 train 完成"),
+        "queued": dict(status="QUEUED", wait_job="train"),
+        "running": dict(status="RUNNING", execution_started=140.0),
+        "stopped": dict(status="STOPPED", finished=135.0, wait_job="train"),
+    }.items():
+        path = tmp_path / "outputs" / "studio_jobs" / name
+        path.mkdir(parents=True)
+        (path / "status.json").write_text(
+            json.dumps(dict(name=name, kind="command", pid=123, started=100.0, **fields)),
+            encoding="utf8",
+        )
+    active = external_runs.monitored_simulations(False)
+    assert active[0]["name"] == "running"
+    assert active[0]["elapsed_seconds"] == 10.0
+    queued = [item for item in active if item["status"] == "QUEUED"]
+    assert {item["name"] for item in queued} == {"legacy", "queued"}
+    assert all(item["queued_seconds"] == 50.0 and "elapsed_seconds" not in item for item in queued)
+    stopped = next(item for item in external_runs.monitored_simulations(True) if item["name"] == "stopped")
+    assert stopped["status"] == "STOPPED" and "elapsed_seconds" not in stopped
+
+
+def test_script_job_transitions_from_queued_to_running(tmp_path, monkeypatch):
+    """任务包装器存在不代表在计算，前置任务返回后才记执行起点。"""
+    import importlib.util
+    import sys
+
+    script = external_runs.Path(__file__).resolve().parents[2] / "scripts" / "studio_simulation.py"
+    spec = importlib.util.spec_from_file_location("studio_queue_test", script)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    manifest = tmp_path / "outputs" / "studio_jobs" / "child" / "status.json"
+
+    def read():
+        return json.loads(manifest.read_text(encoding="utf8"))
+
+    def wait(project, predecessor, folder, publish):
+        assert predecessor == "parent"
+        assert read()["status"] == "QUEUED"
+        assert "execution_started" not in read()
+
+    def run(command, log_path, publish):
+        running = read()
+        assert running["status"] == "RUNNING"
+        assert running["execution_started"] >= running["started"]
+
+    monkeypatch.setattr(module, "_wait_for_predecessor", wait)
+    monkeypatch.setattr(module, "_run_command_with_log", run)
+    monkeypatch.setattr(sys, "argv", [
+        str(script), "--project", str(tmp_path), "--job", "child", "--name", "Child",
+        "--wait-job", "parent", "command", "--", sys.executable, "-c", "pass",
+    ])
+    module.main()
+    assert read()["status"] == "COMPLETED"

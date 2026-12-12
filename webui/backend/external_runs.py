@@ -270,8 +270,12 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
                 if label:
                     state["name"] = label
             status = state["status"]
+            # 兼容尚未更新的脚本：旧包装器等待前置任务时也写 RUNNING。
+            if (status == "RUNNING" and not state.get("execution_started")
+                    and str(state.get("last_message") or "").startswith("排队等待前置任务 ")):
+                status = "QUEUED"
             live_proc = None
-            if status == "RUNNING":
+            if status in ("QUEUED", "RUNNING"):
                 try:
                     proc = psutil.Process(state["pid"])
                     if abs(proc.create_time() - state["started"]) > 0.5 or proc.status() == psutil.STATUS_ZOMBIE:
@@ -282,22 +286,27 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
                     status = "FAILED"
                 if status == "FAILED":
                     state["error"] = "任务进程已退出，未写入最终状态"
-            if status != "RUNNING" and not include_recent:
+            if status not in ("QUEUED", "RUNNING") and not include_recent:
                 continue
             direct = []
-            if live_proc is not None:
+            if live_proc is not None and status == "RUNNING":
                 if index is None:
                     index = {}
                     for child in psutil.process_iter(["ppid"]):
                         index.setdefault(child.info.get("ppid"), []).append(child)
                 direct = index.get(state["pid"], [])
-            training_output = _find_training_output(state, live_proc, roots, direct)
+            training_output = _find_training_output(state, live_proc, roots, direct) if status != "QUEUED" else None
             started = state.get("started")
             finished = state.get("finished")
             elapsed_seconds = None
-            if isinstance(started, (int, float)):
+            if status == "QUEUED" and isinstance(started, (int, float)):
+                state["queued_seconds"] = max(0.0, now - float(started))
+            # 新任务不计入排队耗时；历史任务没有 execution_started 则沿用旧口径。
+            execution_started = state.get("execution_started") or started
+            if status != "QUEUED" and isinstance(execution_started, (int, float)):
                 end_ts = finished if status != "RUNNING" and isinstance(finished, (int, float)) else now
-                elapsed_seconds = max(0.0, float(end_ts) - float(started))
+                if not (state.get("wait_job") and not state.get("execution_started")):
+                    elapsed_seconds = max(0.0, float(end_ts) - float(execution_started))
 
             job = dict(
                 state,
@@ -305,7 +314,7 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
                 output=str(manifest.parent),
                 method=state.get("method") or "Phase 3",
                 metrics={},
-                pid=state["pid"] if status == "RUNNING" else None,
+                pid=state["pid"] if status in ("QUEUED", "RUNNING") else None,
             )
             if elapsed_seconds is not None:
                 job["elapsed_seconds"] = elapsed_seconds
@@ -316,7 +325,7 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
             if training_output is not None:
                 candidate_dirs.insert(0, Path(training_output))
 
-            if live_proc is not None:
+            if live_proc is not None and status == "RUNNING":
                 telemetry = _collect_live_telemetry(live_proc, direct, list(_descendants(state["pid"], index)))
                 for key, val in telemetry.items():
                     if key not in job or job[key] is None or key in ("live_children", "rss_mb"):
@@ -350,11 +359,11 @@ def monitored_simulations(include_recent, roots: set[Path] | None = None):
                 if summary_markdown is not None:
                     job["summary_markdown"] = summary_markdown
 
-            (active_jobs if status == "RUNNING" else recent_jobs).append(job)
+            (active_jobs if status in ("QUEUED", "RUNNING") else recent_jobs).append(job)
         except (OSError, ValueError, TypeError, KeyError, psutil.Error):
             continue
-    # 前置任务未结束时包装进程也处于 RUNNING，优先展示已经开始计算的任务。
-    active_jobs.sort(key=lambda j: (bool(j.get("live_children")), j.get("started") or 0), reverse=True)
+    # 正在执行的任务在前；排队任务按登记顺序排列。
+    active_jobs.sort(key=lambda j: (j["status"] != "RUNNING", -(j.get("started") or 0) if j["status"] == "RUNNING" else (j.get("started") or 0)))
     if include_recent:
         # 一批排队任务可能同时失败，给已完成的评估和训练保留独立名额。
         recent_jobs.sort(key=lambda j: j.get("finished") or j.get("started") or 0, reverse=True)

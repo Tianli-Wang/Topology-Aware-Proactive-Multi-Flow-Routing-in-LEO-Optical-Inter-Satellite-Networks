@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import { RunHeader } from "./RunHeader";
 import { ExperimentsTable } from "./ExperimentsTable";
-import { ExternalRuns, isJobRunning, type ExternalJob } from "./ExternalRuns";
+import { ExternalRuns, externalJobStatus, isJobRunning, type ExternalJob } from "./ExternalRuns";
 import {
-  ACTIVE_STATUSES,
   api,
   formatNumber,
   METRIC_META,
@@ -67,11 +66,9 @@ export function DashboardView({
     };
   }, []);
 
-  const activeCount = runs.filter(
-    (r) => ACTIVE_STATUSES.has(r.status) || r.status === "QUEUED",
-  ).length;
-  const activeExternalCount = externalJobs.filter(isJobRunning).length;
-  const totalActiveCount = activeCount + activeExternalCount;
+  // 过渡和暂停状态仍保留在各自的任务卡，但不计为正在执行。
+  const runningCount = runs.filter((r) => r.status === "RUNNING").length + externalJobs.filter(isJobRunning).length;
+  const queuedCount = runs.filter((r) => r.status === "QUEUED").length + externalJobs.filter((j) => externalJobStatus(j) === "QUEUED").length;
   const completedCount = runs.filter((r) => r.status === "COMPLETED").length;
   const failedOrStoppedCount = runs.filter((r) =>
     ["FAILED", "STOPPED"].includes(r.status),
@@ -95,11 +92,12 @@ export function DashboardView({
           <strong>{runs.length}</strong>
         </div>
         <div>
-          <small>
-            运行 / 排队中
-            {activeExternalCount > 0 ? `（含 ${activeExternalCount} 个脚本任务）` : ""}
-          </small>
-          <strong>{totalActiveCount}</strong>
+          <small>正在执行</small>
+          <strong>{runningCount}</strong>
+        </div>
+        <div>
+          <small>等待执行</small>
+          <strong>{queuedCount}</strong>
         </div>
         <div>
           <small>已完成</small>
