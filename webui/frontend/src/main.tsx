@@ -2,6 +2,7 @@ import { Target, apiBase, socketBase, remote } from "./Target";
 import {
   ExternalRuns,
   externalJobStatus,
+  type ExternalJob,
   isJobRunning,
   isTrainingExternalJob,
   useExternalJobs,
@@ -35,6 +36,37 @@ import { Research } from "./Research";
 import { Resources, Diagnostics } from "./Resources";
 import "./studio.css";
 import { Button } from "./components/ui/button";
+
+/** 选择器按创建/登记时刻排整张列表，不使用会随状态变化的结束时间。旧记录没有时间时留空并沉底。 */
+function registeredAt(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 && value < 8.64e12
+    ? value
+    : 0;
+}
+
+const taskTimeFormatter = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+function taskOption(job: ExternalJob) {
+  const name = job.kind ? job.name : job.method + " · " + job.output.split("/").slice(-4).join("/");
+  const progress = isTrainingExternalJob(job) && job.history?.length
+    ? " · " + job.history.length + " 轮"
+    : job.total ? " · " + (job.completed ?? 0) + "/" + job.total : "";
+  return {
+    id: "cli:" + job.output,
+    date: registeredAt(job.started),
+    status: externalJobStatus(job),
+    label: name + progress,
+  };
+}
 
 const pages = {
   Dashboard: LayoutDashboard,
@@ -105,18 +137,10 @@ function App() {
   }, [cliOutput]);
 
   // 监控页与日志页均需展示近期 CLI 任务；其他页面仅拉取运行中外部任务。
-  const isMonitor = page === "Training Monitor";
-  const isMonitorOrLogs = isMonitor || page === "Logs";
+  const isMonitorOrLogs = page === "Training Monitor" || page === "Logs";
   const external = useExternalJobs(isMonitorOrLogs);
   const run = runs.find((r) => r.id === id);
-  // 区分 CLI 训练任务（含曲线）、脚本仿真/诊断任务、以及 600 s 对比评估任务。
-  const cliTrainJobs = external.jobs.filter(
-    (job) => job.kind !== "eval" && isTrainingExternalJob(job),
-  );
-  const cliSimJobs = external.jobs.filter(
-    (job) => job.kind === "command" && !isTrainingExternalJob(job),
-  );
-  const cliEvalJobs = external.jobs.filter((job) => job.kind === "eval");
+  const cliTrainJobs = external.jobs.filter(isTrainingExternalJob);
   // 默认优先选中正在运行的训练任务或正在运行的脚本任务，其次选最近带曲线的训练任务。
   const defaultCliJob =
     cliTrainJobs.find(isJobRunning) ??
@@ -130,6 +154,15 @@ function App() {
     ? external.jobs.find((job) => job.output === cliOutput) ??
       (run ? undefined : defaultCliJob)
     : undefined;
+  const taskOptions = [
+    ...runs.map((r) => ({
+      id: r.id,
+      date: registeredAt(r.created),
+      status: r.status,
+      label: r.name + " · " + r.id.slice(0, 8),
+    })),
+    ...(isMonitorOrLogs ? external.jobs.map(taskOption) : []),
+  ].sort((a, b) => b.date - a.date || a.id.localeCompare(b.id));
   const selectedStatus = cliJob
     ? externalJobStatus(cliJob)
     : run?.status;
@@ -358,6 +391,7 @@ function App() {
           )}
           <select
             aria-label="当前选择实验"
+            title="按登记时间从新到旧排列（北京时间）"
             value={cliJob ? "cli:" + cliJob.output : id}
             onChange={(e) => {
               const value = e.target.value;
@@ -369,54 +403,13 @@ function App() {
               }
             }}
           >
-            <option value="">选择实验</option>
-            {runs.map((r) => (
-              <option key={r.id} value={r.id}>
-                {statusOptionLabel(r.status)} · {r.name} · {isMonitor && "Studio · "}{r.id.slice(0, 8)}
+            <option value="">选择实验（按登记时间，北京时间）</option>
+            {taskOptions.map((task) => (
+              <option key={task.id} value={task.id}>
+                {task.date ? taskTimeFormatter.format(task.date * 1000) : "时间未记录"}
+                {" · "}{statusOptionLabel(task.status)}{" · "}{task.label}
               </option>
             ))}
-            {isMonitorOrLogs && cliTrainJobs.length > 0 && (
-              <optgroup label="CLI 训练任务（含曲线）">
-                {cliTrainJobs.map((job) => {
-                  const statusText = statusOptionLabel(externalJobStatus(job));
-                  const histCount = job.history?.length ?? 0;
-                  const label = job.kind
-                    ? job.name
-                    : job.method + " · " + job.output.split("/").slice(-4).join("/");
-                  return (
-                    <option key={job.output} value={"cli:" + job.output}>
-                      {statusText} · [训练{histCount ? `·${histCount}轮` : ""}] {label}
-                    </option>
-                  );
-                })}
-              </optgroup>
-            )}
-            {isMonitorOrLogs && cliSimJobs.length > 0 && (
-              <optgroup label="CLI 脚本仿真 / 诊断任务">
-                {cliSimJobs.map((job) => {
-                  const statusText = statusOptionLabel(externalJobStatus(job));
-                  const prog = job.total ? `·${job.completed ?? 0}/${job.total}` : "";
-                  return (
-                    <option key={job.output} value={"cli:" + job.output}>
-                      {statusText} · [仿真{prog}] {job.name}
-                    </option>
-                  );
-                })}
-              </optgroup>
-            )}
-            {isMonitorOrLogs && cliEvalJobs.length > 0 && (
-              <optgroup label="CLI 评估任务（600 s 对比评测）">
-                {cliEvalJobs.map((job) => {
-                  const statusText = statusOptionLabel(externalJobStatus(job));
-                  const prog = job.total ? `·${job.completed ?? 0}/${job.total}` : "";
-                  return (
-                    <option key={job.output} value={"cli:" + job.output}>
-                      {statusText} · [评估{prog}] {job.name}
-                    </option>
-                  );
-                })}
-              </optgroup>
-            )}
           </select>
           <b className="device-pill">
             {(cliJob ? cliJob.device : run?.config?.training?.device) || "—"}
