@@ -108,6 +108,19 @@ export const STATUS_META: Record<
   FAILED: { zh: "执行失败", tone: "danger" },
 };
 
+/** 原生下拉选项不支持徽章，用彩色圆点与中英文状态保证展开和折叠时都可辨认。 */
+export function statusOptionLabel(status: string): string {
+  const dotByTone: Record<StatusTone, string> = {
+    running: "🟢",
+    queued: "🟡",
+    paused: "🟡",
+    success: "🔵",
+    danger: "🔴",
+    neutral: "⚪",
+  };
+  const meta = STATUS_META[status];
+  return meta ? `${dotByTone[meta.tone]} ${status} ${meta.zh}` : status;
+}
 /** 运行中相关活跃状态集合 */
 export const ACTIVE_STATUSES = new Set([
   "STARTING",

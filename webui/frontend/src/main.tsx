@@ -15,8 +15,8 @@ import { DashboardView } from "./DashboardView";
 import { CheckpointsView } from "./CheckpointsView";
 import { LogsView } from "./LogsView";
 import { SettingsView } from "./SettingsView";
-import { ToastHost, type ToastItem } from "./components/StudioUI";
-import { ACTIVE_STATUSES, api, type Dict } from "./studioApi";
+import { StatusBadge, ToastHost, type ToastItem } from "./components/StudioUI";
+import { ACTIVE_STATUSES, api, statusOptionLabel, type Dict } from "./studioApi";
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -351,7 +351,11 @@ function App() {
       <main>
         <div className="top">
           <Activity size={15} />
-          <span className="top-status">{selectedStatus || "无活动任务"}</span>
+          {selectedStatus ? (
+            <StatusBadge status={selectedStatus} />
+          ) : (
+            <span className="top-status">无活动任务</span>
+          )}
           <select
             aria-label="当前选择实验"
             value={cliJob ? "cli:" + cliJob.output : id}
@@ -368,20 +372,20 @@ function App() {
             <option value="">选择实验</option>
             {runs.map((r) => (
               <option key={r.id} value={r.id}>
-                {r.name} · {isMonitor && "Studio · "}{r.id.slice(0, 8)} ({r.status})
+                {statusOptionLabel(r.status)} · {r.name} · {isMonitor && "Studio · "}{r.id.slice(0, 8)}
               </option>
             ))}
             {isMonitorOrLogs && cliTrainJobs.length > 0 && (
               <optgroup label="CLI 训练任务（含曲线）">
                 {cliTrainJobs.map((job) => {
-                  const statusText = externalJobStatus(job);
+                  const statusText = statusOptionLabel(externalJobStatus(job));
                   const histCount = job.history?.length ?? 0;
                   const label = job.kind
                     ? job.name
                     : job.method + " · " + job.output.split("/").slice(-4).join("/");
                   return (
                     <option key={job.output} value={"cli:" + job.output}>
-                      [训练{histCount ? `·${histCount}轮` : ""}] {label} ({statusText})
+                      {statusText} · [训练{histCount ? `·${histCount}轮` : ""}] {label}
                     </option>
                   );
                 })}
@@ -390,11 +394,11 @@ function App() {
             {isMonitorOrLogs && cliSimJobs.length > 0 && (
               <optgroup label="CLI 脚本仿真 / 诊断任务">
                 {cliSimJobs.map((job) => {
-                  const statusText = externalJobStatus(job);
+                  const statusText = statusOptionLabel(externalJobStatus(job));
                   const prog = job.total ? `·${job.completed ?? 0}/${job.total}` : "";
                   return (
                     <option key={job.output} value={"cli:" + job.output}>
-                      [仿真{prog}] {job.name} ({statusText})
+                      {statusText} · [仿真{prog}] {job.name}
                     </option>
                   );
                 })}
@@ -403,11 +407,11 @@ function App() {
             {isMonitorOrLogs && cliEvalJobs.length > 0 && (
               <optgroup label="CLI 评估任务（600 s 对比评测）">
                 {cliEvalJobs.map((job) => {
-                  const statusText = externalJobStatus(job);
+                  const statusText = statusOptionLabel(externalJobStatus(job));
                   const prog = job.total ? `·${job.completed ?? 0}/${job.total}` : "";
                   return (
                     <option key={job.output} value={"cli:" + job.output}>
-                      [评估{prog}] {job.name} ({statusText})
+                      {statusText} · [评估{prog}] {job.name}
                     </option>
                   );
                 })}
