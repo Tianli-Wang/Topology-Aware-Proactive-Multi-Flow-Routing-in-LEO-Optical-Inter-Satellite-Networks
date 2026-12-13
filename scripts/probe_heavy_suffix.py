@@ -76,6 +76,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--workers", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--remaining", action="store_true",
+                        help="补齐原独立复测的第 4、5 个未来，不重复前三个")
     args = parser.parse_args()
     states = json.loads(Path("outputs/studio_jobs/learn-key-1213/result.json").read_text())
     tasks = []
@@ -86,7 +88,9 @@ if __name__ == "__main__":
                 continue
             original = next(r for r in source["rows"] if r["time"] == row["time"])
             for key in ("slow7", "slow17"):
-                for j, future in enumerate(original["extra"][:3]):
+                for j, future in enumerate(original["extra"]):
+                    if (j >= 3) != args.remaining:
+                        continue
                     tasks.append((row["label"], key, j, future))
-    assert len(tasks) == 132
+    assert len(tasks) == (88 if args.remaining else 132)
     execute(args, run, tasks, full=False)

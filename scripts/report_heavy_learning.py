@@ -96,24 +96,40 @@ def signals(states, failed, rows):
         print(key, "原始、标准化、除以流数后的方向联合计数", dict(hist))
 
 
-def suffix(failed, rows):
+def suffix(failed, rows, windows):
     """同一状态同一未来下对比两条路径。对第三动作只计算相对两条已回放路径的可避免损失。"""
-    assert len(rows) == 132
+    assert len(rows) == 220
     for key in ("slow7", "slow17"):
         out = []
+        signal = Counter()
+        opportunities = []
         for r in failed:
             group = [x for x in rows if x["label"] == r["label"] and x["key"] == key]
-            assert sorted(x["trial"] for x in group) == [0,1,2]
+            assert sorted(x["trial"] for x in group) == list(range(5))
             assert len({x["actual"]["actual"] for x in group}) == 1
             a,b = map(mean, zip(*(x["costs"] for x in group)))
             real = mean(x["actual"]["cost"] for x in group)
             base = mean(x["baseline"] for x in group)
+            assert abs(base-r["gain"]) < 1e-6
             out.append((sign(r)*base, sign(r)*(a-b), max(0,real-min(a,b)), group[0]["actual"]["actual"]))
-            if r["label"].startswith("ref17-819-"):
-                print(key, "819", out[-1])
+            # RL 自己续跑也损失至少 20 流秒的状态，按该模型的五次均值重定方向。
+            # 第三动作无法从两分支的优势差归因，单列其代价，排除出方向统计。
+            if real-min(a,b) >= 20 and group[0]["actual"]["actual"] != -1:
+                direction = 1 if a > b else -1
+                opportunities.append(group[0]["actual"]["scores"][1+int(direction>0)])
+                trials = [x for x in windows if x["key"] == key and x["label"] == r["label"]]
+                for field in ("raw","norm"):
+                    margins = [direction*(x["branches"][1][field]-x["branches"][0][field]) for x in trials]
+                    signal[field] += int(mean(margins)>0)
+                    signal[field+"_all"] += int(min(margins)>0)
+            if r["label"].startswith(("ref17-819-", "ref17-846-")):
+                print(key, r["label"], "占用成本减绕路成本", base, a-b, "实际动作损失", out[-1][2])
         print(key, "原后缀同向数、RL后缀同向数、仍超20数、第三动作数、实际动作损失超20数",
               sum(x>0 for x,_,_,_ in out), sum(y>0 for _,y,_,_ in out), sum(y>=20 for _,y,_,_ in out),
               sum(a==-1 for *_,a in out), sum(z>=20 for _,_,z,_ in out))
+        if opportunities:
+            print(key, "实际二选一高损失数、较优动作概率中位数、方向支持数",
+                  len(opportunities), median(opportunities), dict(signal))
 
 
 if __name__ == "__main__":
@@ -122,7 +138,8 @@ if __name__ == "__main__":
     root = parser.parse_args().root
     states = [x for t in read(root, "key") for x in t["rows"]]
     failed = checkpoints(states)
-    signals(states, failed, read(root, "signal"))
+    windows = read(root, "signal")
+    signals(states, failed, windows)
     factorial(read(root, "cross"), range(901,913))
-    suffix(failed, read(root, "suffix"))
+    suffix(failed, read(root, "suffix")+read(root, "suffix2"), windows)
     factorial(read(root, "formal"), range(201,206), root)
