@@ -8,10 +8,18 @@ import torch
 from probe_heavy_learning import POL, EventOrder, cf, execute
 
 
-def continue_rl(fork, packet, pair, index, policy):
+def continue_rl(fork, packet, pair, index, policy, *, horizon=60.):
     """锁定出手前缀，按需替换当前流；同一模型负责余下顺位及后续所有事件。"""
     env = cf.clone_env_for_counterfactual(fork)
-    policy.order_rng = EventOrder(env)
+    class ReplayOrder(EventOrder):
+        """首轮复用保存的实际顺位，后续事件仍使用成对的无状态顺序。"""
+        def sample(self, ids, n):
+            if self.env.time == packet["time"]:
+                assert sorted(ids) == sorted(packet["order"])
+                return packet["order"]
+            return super().sample(ids, n)
+
+    policy.order_rng = ReplayOrder(env)
     model = policy.model
     original = model.masked_distribution
     fixed = dict(packet["prefix_actions"])
@@ -42,7 +50,7 @@ def continue_rl(fork, packet, pair, index, policy):
     assert all(actions[f] == act for f, act in fixed.items())
     act = actions[target]
     actual = pair.index(act) if act in pair else -1
-    end = env.time + 60.
+    end = env.time + horizon
     while True:
         snap = env.step(actions, order=order, until=end).snapshot
         if env.time >= end-1e-9:
