@@ -31,10 +31,13 @@ def _extract_cli_option(argv: list[str], flag: str) -> str | None:
 
 
 def _detect_training_command(argv: list[str]) -> bool:
-    """判断子命令是否为 Phase 3 训练调用，兼容在 -m 前携带 -u / -O 等解释器参数。"""
+    """判断子命令是否为训练调用（Phase 3 train 子命令或 *_train.py 训练启动脚本）。"""
     for idx, token in enumerate(argv):
         if token == "-m" and idx + 2 < len(argv):
             return argv[idx + 1 : idx + 3] == ["leo_routing.experiment.phase3", "train"]
+    for token in argv:
+        if token.endswith("_train.py"):
+            return True
     return False
 
 
@@ -211,10 +214,12 @@ def main():
     is_training_cmd = False
     command_total_updates = None
     if args.kind == "command":
-        # 在写入初始状态前解析子命令的 --output / --method / --device / --updates / --config，
+        # 在写入初始状态前解析子命令的 --output / --output-dir / --method / --device / --updates / --config，
         # 便于 WebUI 直接关联训练曲线、区分训练与分析仿真任务。
         command = args.argv[1:] if args.argv[0] == "--" else args.argv
-        out_val = _extract_cli_option(command, "--output")
+        out_val = _extract_cli_option(command, "--output") or _extract_cli_option(
+            command, "--output-dir"
+        )
         if out_val:
             resolved_out = (project_root / out_val).resolve()
             if resolved_out.is_relative_to(project_root / "outputs"):

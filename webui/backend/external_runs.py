@@ -71,7 +71,8 @@ def _find_training_output(state: dict, proc: psutil.Process | None, roots: set[P
         for p in [proc, *direct]:
             try:
                 argv = p.cmdline()
-                out_val = _cli_option(argv, "--output")
+                # 同时兼容 --output 与独立脚本使用的 --output-dir 参数
+                out_val = _cli_option(argv, "--output") or _cli_option(argv, "--output-dir")
                 if not out_val:
                     continue
                 valid = _valid_output_path(out_val, Path(p.cwd()).resolve(), roots)
