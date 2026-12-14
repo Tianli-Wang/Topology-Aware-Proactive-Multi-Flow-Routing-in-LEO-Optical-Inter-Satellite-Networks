@@ -19,6 +19,7 @@ from .hetero_model import (
     _distinct_port_competitor_counts,
     _scatter_mean,
 )
+from .peer_opp import PEER_OPP_DIM
 
 _BATCHED_ARCHES: tuple[str, ...] = ("r3_hetero", "r2_attention")
 
@@ -481,11 +482,13 @@ def _merge_actor_chunks(
     dst_slot_parts: list[torch.Tensor] = []
     src_idx_parts: list[torch.Tensor] = []
     ref_slot_parts: list[torch.Tensor] = []
+    peer_opp_raw: list[tuple[int, int, torch.Tensor | None]] = []
     s_off = 0
 
     for i, c in enumerate(chunks):
-        if len(c) == 11:
-            _, n_sub, m_act, gf_idx, hc_t, masks_pad, acts_t, dst_s, dst_slot, src_idx, ref_slots_t = c
+        peer_opp_t = c[11] if len(c) >= 12 else None
+        if len(c) >= 11:
+            _, n_sub, m_act, gf_idx, hc_t, masks_pad, acts_t, dst_s, dst_slot, src_idx, ref_slots_t = c[:11]
         else:
             _, n_sub, m_act, gf_idx, hc_t, masks_pad, acts_t, dst_s, dst_slot, src_idx = c
             ref_slots_t = acts_t.new_full((int(n_sub),), -1)
@@ -498,11 +501,33 @@ def _merge_actor_chunks(
         mask_parts.append(masks_pad)
         act_parts.append(acts_t)
         ref_slot_parts.append(ref_slots_t)
+        peer_opp_raw.append((int(n_sub), int(m_act), peer_opp_t))
         if src_idx.numel() > 0:
             dst_s_parts.append(dst_s + s_off)
             dst_slot_parts.append(dst_slot)
             src_idx_parts.append(src_idx + p_offs[i])
         s_off += int(n_sub)
+
+    first_non_null_peer = next((p for _, _, p in peer_opp_raw if p is not None), None)
+    if first_non_null_peer is not None:
+        peer_opp_parts: list[torch.Tensor] = []
+        for n_sub_i, m_act_i, p_t in peer_opp_raw:
+            if p_t is None:
+                peer_opp_parts.append(
+                    first_non_null_peer.new_zeros((n_sub_i, merged_max_actions, PEER_OPP_DIM))
+                )
+            elif m_act_i < merged_max_actions:
+                # 对 (n_sub, m_act, 5) 在动作槽维右补零：F.pad 从最后一维向前配对
+                peer_opp_parts.append(
+                    torch.nn.functional.pad(
+                        p_t, (0, 0, 0, merged_max_actions - m_act_i), value=0.0
+                    )
+                )
+            else:
+                peer_opp_parts.append(p_t)
+        merged_peer_opp: torch.Tensor | None = torch.cat(peer_opp_parts, dim=0)
+    else:
+        merged_peer_opp = None
 
     empty_long = chunks[0][7].new_zeros((0,))
     merged_chunk = (
@@ -517,6 +542,7 @@ def _merge_actor_chunks(
         torch.cat(dst_slot_parts, dim=0) if dst_slot_parts else empty_long,
         torch.cat(src_idx_parts, dim=0) if src_idx_parts else empty_long,
         torch.cat(ref_slot_parts, dim=0),
+        merged_peer_opp,
     )
 
     merged_meta: dict = {
@@ -644,6 +670,12 @@ def _prepare_actor_chunks_cpu(
         ref_slots_list: list[int] = []
         max_actions = max(int(s.mask.shape[0]) for s in sub)
         masks_pad = torch.zeros((n_sub, max_actions), dtype=torch.bool)
+        has_peer_opp = any(getattr(s, "peer_opp_features", None) is not None for s in sub)
+        peer_opp_pad = (
+            torch.zeros((n_sub, max_actions, PEER_OPP_DIM), dtype=torch.float32)
+            if has_peer_opp
+            else None
+        )
         path_dst_sample: list[int] = []
         path_dst_slot: list[int] = []
         path_src_idx: list[int] = []
@@ -657,6 +689,11 @@ def _prepare_actor_chunks_cpu(
             ref_slots_list.append(int(getattr(s, "btrdr_ref_slot", -1)))
             m_len = int(s.mask.shape[0])
             masks_pad[i, :m_len] = s.mask
+            if peer_opp_pad is not None:
+                p_feat = getattr(s, "peer_opp_features", None)
+                if p_feat is not None:
+                    f_len = min(m_len, int(p_feat.shape[0]))
+                    peer_opp_pad[i, :f_len] = p_feat[:f_len]
 
             pa, pb = p_slices[i]
             if pb > pa:
@@ -680,6 +717,7 @@ def _prepare_actor_chunks_cpu(
             torch.tensor(path_dst_slot, dtype=torch.long),
             torch.tensor(path_src_idx, dtype=torch.long),
             torch.tensor(ref_slots_list, dtype=torch.long),
+            peer_opp_pad,
         ))
     return chunks
 
@@ -691,7 +729,23 @@ def _move_actor_chunks(chunks_cpu: list[tuple], device: torch.device) -> list[tu
     nb = device.type == "cuda"
     moved = []
     for c in chunks_cpu:
-        if len(c) == 11:
+        if len(c) >= 12:
+            bg, n_sub, max_actions, gf_indices, has_cancel_t, masks_pad, acts_t, dst_s, dst_slot, src_idx, ref_slots_t, peer_opp_pad = c
+            moved.append((
+                _to_device_graph(bg, device),
+                n_sub,
+                max_actions,
+                gf_indices.to(device, non_blocking=nb),
+                has_cancel_t.to(device, non_blocking=nb),
+                masks_pad.to(device, non_blocking=nb),
+                acts_t.to(device, non_blocking=nb),
+                dst_s.to(device, non_blocking=nb),
+                dst_slot.to(device, non_blocking=nb),
+                src_idx.to(device, non_blocking=nb),
+                ref_slots_t.to(device, non_blocking=nb),
+                peer_opp_pad.to(device, non_blocking=nb) if peer_opp_pad is not None else None,
+            ))
+        elif len(c) == 11:
             bg, n_sub, max_actions, gf_indices, has_cancel_t, masks_pad, acts_t, dst_s, dst_slot, src_idx, ref_slots_t = c
             moved.append((
                 _to_device_graph(bg, device),
@@ -961,7 +1015,8 @@ def _forward_actor_chunk_masked_logits(
     prior_bonus: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """对单个预迁移 Actor 分块超图向量化前向计算 (masked_logits, acts_t, masks_pad)。"""
-    if len(chunk) == 11:
+    peer_opp_pad: torch.Tensor | None = chunk[11] if len(chunk) >= 12 else None
+    if len(chunk) >= 11:
         (
             bg,
             n_sub,
@@ -974,7 +1029,7 @@ def _forward_actor_chunk_masked_logits(
             path_dst_slot,
             path_src_idx,
             ref_slots_t,
-        ) = chunk
+        ) = chunk[:11]
     else:
         (
             bg,
@@ -1003,6 +1058,10 @@ def _forward_actor_chunk_masked_logits(
         if bool(valid_ref.any()):
             rows = valid_ref.nonzero(as_tuple=False).squeeze(-1)
             logits[rows, ref_slots_t[rows]] = logits[rows, ref_slots_t[rows]] + float(prior_bonus)
+    peer_head = getattr(model, "actor_peer_head", None)
+    if peer_head is not None and peer_opp_pad is not None:
+        # 仅在合法路由槽叠加残差（KEEP/CANCEL 及补零位全零输入严格产生 0.0 残差）
+        logits = logits + peer_head(peer_opp_pad.to(device=logits.device, dtype=logits.dtype))
 
     masked_logits = logits.masked_fill(~masks_pad, -torch.inf)
     return masked_logits, acts_t, masks_pad
@@ -1063,7 +1122,14 @@ def _batched_actor_logprobs_and_entropy(
     if model.arch not in _BATCHED_ARCHES:
         lps, ents = [], []
         for s in flat_samples:
-            dist = model.masked_distribution(s.graph, s.flow_index, s.mask)
+            peer_opp = getattr(s, "peer_opp_features", None)
+            dist = (
+                model.masked_distribution(
+                    s.graph, s.flow_index, s.mask, peer_opp_features=peer_opp
+                )
+                if peer_opp is not None
+                else model.masked_distribution(s.graph, s.flow_index, s.mask)
+            )
             lps.append(dist.log_prob(torch.tensor(s.action_index, device=device)))
             ents.append(dist.entropy())
         return torch.stack(lps), torch.stack(ents)

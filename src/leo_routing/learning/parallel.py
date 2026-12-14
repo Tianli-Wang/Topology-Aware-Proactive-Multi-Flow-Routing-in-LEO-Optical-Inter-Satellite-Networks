@@ -1264,9 +1264,12 @@ def _rollout_worker_loop(
             enable_bottleneck_pool=cfg.enable_bottleneck_pool,
             enable_unified_head=cfg.enable_unified_head,
             enable_critic_comp_readout=cfg.enable_critic_comp_readout,
+            enable_peer_opp_head=cfg.enable_peer_opp_head,
         ).to("cpu")
         model.eval()
         order_rng = random.Random(worker_order_seed)
+        worker_batch_idx = 0
+        reset_epoch = 0
         conn.send(("ready", worker_id))
 
         while True:
@@ -1313,6 +1316,26 @@ def _rollout_worker_loop(
                 state_dict_cpu = state_dict_cpu.unpack()
             received = perf_counter() if timing is not None else 0.0
             model.load_state_dict(state_dict_cpu)
+            if (
+                cfg.reset_env_every_updates is not None
+                and worker_batch_idx > 0
+                and worker_batch_idx % int(cfg.reset_env_every_updates) == 0
+            ):
+                # 周期性将并行环境重置回初始错峰稳态分布，消除早期随机探索造成的长期过载漂移
+                reset_epoch += 1
+                if env is not None and hasattr(env.geometry, "close"):
+                    env.geometry.close()
+                cur_seed = worker_seed + reset_epoch * 100_003
+                cur_order_seed = worker_order_seed + reset_epoch * 100_003
+                env = build_env_from_raw(
+                    cur_seed,
+                    raw_config,
+                    start_time_offset_s=worker_id * phase_stride_s,
+                    shared_table_spec=shared_table_spec,
+                )
+                _warmup_env_with_btrdr(env, cfg.warmup_seconds, cur_order_seed, cfg.use_lookahead)
+                order_rng = random.Random(cur_order_seed)
+            worker_batch_idx += 1
             collect_start = perf_counter()
             rollout = collect_rollout(
                 env, model, rollout_steps, worker_cfg, order_rng, timings=timing,
@@ -1525,6 +1548,8 @@ class ParallelRolloutPool:
         self.last_collect_profile: dict | None = None
         self._physical_rates: list[float] | None = None
         self._window_budget = None
+        self._single_batch_idx = 0
+        self._single_reset_epoch = 0
 
         if self.num_workers == 1:
             self._single_env = build_env_from_raw(config.seed, self.raw_config)
@@ -1718,6 +1743,7 @@ class ParallelRolloutPool:
                         enable_bottleneck_pool=self.config.enable_bottleneck_pool,
                         enable_unified_head=self.config.enable_unified_head,
                         enable_critic_comp_readout=self.config.enable_critic_comp_readout,
+                        enable_peer_opp_head=self.config.enable_peer_opp_head,
                     ).to("cpu")
                     self._single_model.eval()
                 self._single_model.load_state_dict(req.single_state_cpu)
@@ -1726,6 +1752,26 @@ class ParallelRolloutPool:
                 if sync_model is None:
                     raise RuntimeError("CPU 单进程模式缺少模型引用")
                 sample_model = sync_model
+            if (
+                self.config.reset_env_every_updates is not None
+                and self._single_batch_idx > 0
+                and self._single_batch_idx % int(self.config.reset_env_every_updates) == 0
+            ):
+                # 单进程模式同步执行周期环境重置与预热，确保与多进程语义一致
+                self._single_reset_epoch += 1
+                if hasattr(self._single_env.geometry, "close"):
+                    self._single_env.geometry.close()
+                cur_seed = self.config.seed + self._single_reset_epoch * 100_003
+                cur_order_seed = self.config.order_seed + self._single_reset_epoch * 100_003
+                self._single_env = build_env_from_raw(cur_seed, self.raw_config)
+                _warmup_env_with_btrdr(
+                    self._single_env,
+                    self.config.warmup_seconds,
+                    cur_order_seed,
+                    self.config.use_lookahead,
+                )
+                self._single_order_rng = random.Random(cur_order_seed)
+            self._single_batch_idx += 1
             collect_start = perf_counter()
             rollout = collect_rollout(
                 self._single_env,
@@ -1883,16 +1929,21 @@ def _partition_chunk_indices(n_chunks: int, num_minibatches: int) -> list[list[i
     return [perm[i::n_mb] for i in range(n_mb)]
 
 
-def _actor_groups(model, params, scale):
+def _actor_groups(model, params, scale, *, split_encoder: bool = False):
     """按原参数次序连续分组，确保检查点中优化器参数顺序和历史诊断工具一致。"""
-    if scale == 1:
+    if scale == 1 and not split_encoder:
         return params
     encoder = {id(p) for p in model.actor_encoder.parameters()}
     groups = []
     for param in params:
-        ratio = scale if id(param) in encoder else 1.0
-        if not groups or groups[-1]["lr_scale"] != ratio:
-            groups.append({"params": [], "lr_scale": ratio})
+        is_enc = id(param) in encoder
+        ratio = scale if is_enc else 1.0
+        if (
+            not groups
+            or groups[-1]["lr_scale"] != ratio
+            or groups[-1].get("is_encoder", False) != is_enc
+        ):
+            groups.append({"params": [], "lr_scale": ratio, "is_encoder": is_enc})
         groups[-1]["params"].append(param)
     return groups
 
@@ -1929,9 +1980,13 @@ def update_mappo_from_rollouts(
     bc_kl_coef: float = 0.0,
     ppo_profile: dict | None = None,
     is_stale_policy: bool = False,
+    entropy_coefficient: float | None = None,
 ) -> dict:
     """跨多条独立轨迹计算连续时间 GAE 并执行合批（GPU/CPU）Actor–Critic 解耦更新。"""
     t_update_start = perf_counter() if ppo_profile is not None else 0.0
+    eff_ent_coef = float(
+        config.entropy_coefficient if entropy_coefficient is None else entropy_coefficient
+    )
     device = next(model.parameters()).device
     if actor_cuda_events is not None and (
         device.type != "cuda" or model.arch not in _BATCHED_ARCHES or not update_actor
@@ -2526,7 +2581,7 @@ def update_mappo_from_rollouts(
                                     stale_init_clip_count += int(c_flags.sum())
                                     stale_init_clip_denom += int(c_flags.numel())
 
-                        mb_loss_term = -actor_obj - config.entropy_coefficient * ent_sum
+                        mb_loss_term = -actor_obj - eff_ent_coef * ent_sum
                         if chunk_bc_kl_sum is not None:
                             mb_loss_term = mb_loss_term + float(bc_kl_coef) * chunk_bc_kl_sum
                             bc_kl_terms.append(chunk_bc_kl_sum.detach())
@@ -2579,7 +2634,7 @@ def update_mappo_from_rollouts(
             loss_val = (
                 actor_loss_val
                 + config.value_coefficient * value_loss_val
-                - config.entropy_coefficient * entropy_val
+                - eff_ent_coef * entropy_val
             )
             if not math.isfinite(loss_val):
                 raise FloatingPointError("并行 MAPPO 损失出现非有限值")
@@ -2752,7 +2807,7 @@ def update_mappo_from_rollouts(
                 loss = (
                     actor_loss
                     + config.value_coefficient * value_loss
-                    - config.entropy_coefficient * entropy
+                    - eff_ent_coef * entropy
                 )
                 if not torch.isfinite(loss):
                     raise FloatingPointError("并行 MAPPO 损失出现非有限值")
@@ -2920,6 +2975,7 @@ def train_parallel_mappo(
             enable_bottleneck_pool=config.enable_bottleneck_pool,
             enable_unified_head=config.enable_unified_head,
             enable_critic_comp_readout=config.enable_critic_comp_readout,
+            enable_peer_opp_head=config.enable_peer_opp_head,
         ).to(device)
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (
@@ -2937,7 +2993,13 @@ def train_parallel_mappo(
             return torch.optim.Adam(params, lr=lr)
 
         actor_optimizer = _make_adam(
-            _actor_groups(model, actor_params, config.actor_encoder_lr_scale), config.learning_rate
+            _actor_groups(
+                model,
+                actor_params,
+                config.actor_encoder_lr_scale,
+                split_encoder=(config.actor_encoder_lr_scale_after is not None),
+            ),
+            config.learning_rate,
         )
         critic_optimizer = _make_adam(critic_params, critic_lr)
         algo_name = f"continuous_time_sequential_{config.arch}_mappo"
@@ -2978,6 +3040,16 @@ def train_parallel_mappo(
                     layer.weight.mul_(0.05)
                     if layer.bias is not None:
                         layer.bias.mul_(0.05)
+        if (
+            not is_resumed
+            and not has_pretrain_reuse
+            and config.bc_warmup_steps <= 0
+            and config.cf_dataset_path is None
+            and config.init_keep_logit_bias != 0.0
+        ):
+            # 纯 RL 随机起点注入可学习 KEEP 末层初始偏置，缓解无 BC 起点下的初期切换风暴
+            with torch.no_grad():
+                model.actor_keep_head[-1].bias.add_(float(config.init_keep_logit_bias))
         initial = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
         initial_actor = torch.cat([p.detach().flatten().clone() for p in actor_params])
         history: list[dict] = []
@@ -3032,7 +3104,20 @@ def train_parallel_mappo(
                             f"复用 {stage_label} 检查点 {ckpt_file} 与当前配置不匹配："
                             f"{field_name} 期望 {getattr(config, field_name)}，实际为 {loaded_cfg[field_name]}"
                         )
-                model.load_state_dict(loaded["model_state"])
+                if config.enable_peer_opp_head:
+                    incompat = model.load_state_dict(loaded["model_state"], strict=False)
+                    non_peer_missing = [
+                        k for k in incompat.missing_keys if not k.startswith("actor_peer_head.")
+                    ]
+                    if non_peer_missing or incompat.unexpected_keys:
+                        raise ValueError(
+                            f"复用 {stage_label} 检查点 {ckpt_file} 状态字典不匹配："
+                            f"missing={incompat.missing_keys}, unexpected={incompat.unexpected_keys}"
+                        )
+                    if model.actor_peer_head is not None and incompat.missing_keys:
+                        model.actor_peer_head.reset_output_zero()
+                else:
+                    model.load_state_dict(loaded["model_state"])
                 print(f"[{stage_label}_reuse] loaded checkpoint={ckpt_file}", flush=True)
 
             bc_warmup_stats: dict | None = None
@@ -3110,8 +3195,16 @@ def train_parallel_mappo(
                         p.requires_grad_(False)
                 if 0 in stages:
                     save_checkpoint(output_dir / "after_cf.pt", {"algorithm": algo_name, "update": 0})
-            # 在 BC 和反事实预训练结束后才冻结，避免影响预训练或独立 Critic 的更新。
-            if config.actor_encoder_lr_scale == 0:
+            # 在 BC 和反事实预训练结束后才冻结，避免影响预训练或独立 Critic 的更新；
+            # 若后续配置了解冻/切换编码器倍率，则保持可导由参数组 lr_scale 精确控制。
+            encoder_initially_frozen = (
+                config.actor_encoder_lr_scale == 0
+                and (
+                    config.actor_encoder_lr_scale_after is None
+                    or config.actor_encoder_lr_scale_after == 0
+                )
+            )
+            if encoder_initially_frozen:
                 model.actor_encoder.requires_grad_(False)
             for group in actor_optimizer.param_groups:
                 group["lr"] = config.learning_rate * group.get("lr_scale", 1.0)
@@ -3226,14 +3319,54 @@ def train_parallel_mappo(
                         prefetch_dispatch_s = perf_counter() - t_disp0
                         prefetched_for_update = update_index + 1
 
+                total_actor_updates = max(1, int(config.updates) - int(config.critic_warmup_updates))
+                cur_ent_coef = float(config.entropy_coefficient)
+                cur_actor_lr = float(config.learning_rate)
+                cur_encoder_lr = float(config.learning_rate) * float(config.actor_encoder_lr_scale)
                 cur_bc_kl_coef = 0.0
                 if update_actor:
                     actor_updates_done += 1
                     actor_step = actor_updates_done
-                    if config.actor_warmup_updates > 0:
-                        lr_scale = min(1.0, actor_step / float(config.actor_warmup_updates))
+                    enc_scale_now = float(config.actor_encoder_lr_scale)
+                    if (
+                        config.actor_encoder_lr_scale_after is not None
+                        and config.actor_encoder_lr_switch_actor_step is not None
+                        and actor_step >= int(config.actor_encoder_lr_switch_actor_step)
+                    ):
+                        enc_scale_now = float(config.actor_encoder_lr_scale_after)
                         for pg in actor_optimizer.param_groups:
-                            pg["lr"] = float(config.learning_rate) * lr_scale * pg.get("lr_scale", 1.0)
+                            if pg.get("is_encoder", False):
+                                pg["lr_scale"] = enc_scale_now
+
+                    if config.actor_warmup_updates > 0 and actor_step <= config.actor_warmup_updates:
+                        lr_mult = actor_step / float(config.actor_warmup_updates)
+                    elif config.lr_schedule == "cosine":
+                        decay_span = max(1, total_actor_updates - int(config.actor_warmup_updates))
+                        progress = min(
+                            1.0,
+                            max(
+                                0.0,
+                                float(actor_step - int(config.actor_warmup_updates)) / float(decay_span),
+                            ),
+                        )
+                        min_r = float(config.actor_lr_min_ratio)
+                        lr_mult = min_r + 0.5 * (1.0 - min_r) * (1.0 + math.cos(math.pi * progress))
+                    else:
+                        lr_mult = 1.0
+                    cur_actor_lr = float(config.learning_rate) * lr_mult
+                    cur_encoder_lr = cur_actor_lr * enc_scale_now
+                    for pg in actor_optimizer.param_groups:
+                        pg["lr"] = float(config.learning_rate) * lr_mult * pg.get("lr_scale", 1.0)
+
+                    if config.entropy_coefficient_final is not None:
+                        ent_frac = min(
+                            1.0, float(actor_step - 1) / float(max(1, total_actor_updates - 1))
+                        )
+                        cur_ent_coef = float(config.entropy_coefficient) + (
+                            float(config.entropy_coefficient_final)
+                            - float(config.entropy_coefficient)
+                        ) * ent_frac
+
                     if bc_ref_model is not None:
                         if config.bc_kl_coef > 0.0:
                             decay_steps = max(10, int(config.actor_warmup_updates) * 2)
@@ -3263,6 +3396,7 @@ def train_parallel_mappo(
                     bc_ref_model=bc_ref_model,
                     bc_kl_coef=cur_bc_kl_coef,
                     is_stale_policy=batch_is_stale,
+                    entropy_coefficient=cur_ent_coef,
                 )
                 t_update = perf_counter() - t1
                 batch_total_physical_s = sum(float(ws.get("batch_physical_s", 0.0)) for ws in worker_stats)
@@ -3293,8 +3427,36 @@ def train_parallel_mappo(
                         )
                     else:
                         gae_effective_tau_s = 1.0 / float(config.discount_rate)
+                peer_head = getattr(model, "actor_peer_head", None)
+                peer_head_l2_norm = (
+                    float(torch.cat([p.detach().flatten() for p in peer_head.parameters()]).norm().cpu())
+                    if peer_head is not None
+                    else 0.0
+                )
+                peer_head_out_l2_norm = (
+                    float(
+                        torch.cat(
+                            [
+                                peer_head.linear.weight.detach().flatten(),
+                                peer_head.mlp[2].weight.detach().flatten(),
+                            ]
+                        )
+                        .norm()
+                        .cpu()
+                    )
+                    if peer_head is not None
+                    else 0.0
+                )
                 metrics.update(
                     update=update_index + 1,
+                    reset_env_every_updates=config.reset_env_every_updates,
+                    init_keep_logit_bias=float(config.init_keep_logit_bias),
+                    cur_entropy_coef=cur_ent_coef,
+                    cur_actor_lr=cur_actor_lr,
+                    cur_actor_encoder_lr=cur_encoder_lr,
+                    cur_bc_kl_coef=cur_bc_kl_coef,
+                    peer_head_l2_norm=peer_head_l2_norm,
+                    peer_head_out_l2_norm=peer_head_out_l2_norm,
                     environment_time=worker_stats[0]["env_time"],
                     # 物理时长模式下各 worker 事件数可变，以真实交互数记账。
                     steps=(history[-1]["steps"] if history else 0) + batch_total_events,

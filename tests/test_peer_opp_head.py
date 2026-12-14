@@ -1,0 +1,577 @@
+"""Track A 单元测试：因果同伴机会成本残差头（actor_peer_head）与升级版 PPO 调度验证。"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import random
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from leo_routing.core.candidates import btrdr_candidate_snapshot
+from leo_routing.core.config import CostWeights, EnvConfig
+from leo_routing.core.environment import RoutingEnv
+from leo_routing.core.models import Action, ActionKind, Edge, Flow
+from leo_routing.learning.batching import (
+    _forward_actor_chunk_masked_logits,
+    _merge_actor_chunks,
+    _prepare_actor_chunks_cpu,
+    pack_rollout_for_ipc,
+)
+from leo_routing.learning.graph import build_hetero_graph
+from leo_routing.learning.hetero_model import build_actor_critic
+from leo_routing.learning.parallel import (
+    _actor_groups,
+    train_parallel_mappo,
+    update_mappo_from_rollouts,
+)
+from leo_routing.learning.peer_opp import PEER_OPP_DIM, compute_peer_opp_features
+from leo_routing.learning.trainer import (
+    FlowSample,
+    TrainConfig,
+    collect_rollout,
+    load_policy,
+    sample_round,
+    split_actor_critic_params,
+)
+from leo_routing.scenario.traffic import ScriptedTraffic
+from leo_routing.scenario.two_flow import make_two_flow_contention_scenario
+
+
+class _ContentionMiniGeometry:
+    """可构造多流端口竞争、同边最后槽位及无冲突绕行的可控迷你几何。"""
+
+    def __init__(self, edges: tuple[Edge, ...]):
+        self.edges = edges
+        self.nodes = tuple(sorted({v for e in edges for v in (e.i, e.j)}))
+        self.ground_nodes = frozenset()
+
+    def available(self, edge, time):
+        return True
+
+    def distance(self, edge, time):
+        return 2_997_924.58
+
+    def next_event(self, time):
+        return math.inf
+
+    def lifetime(self, edge, time, horizon):
+        return float(horizon)
+
+    def phase(self, time):
+        return 0.0
+
+
+def test_peer_opp_head_zero_init_equivalence_and_zero_input_invariance():
+    """验证零初始化等价旧模型、全零输入严格无偏置，且参数分组保持全速学习率。"""
+    base_model = build_actor_critic("r3_hetero", 32, enable_peer_opp_head=False).eval()
+    peer_model = build_actor_critic("r3_hetero", 32, enable_peer_opp_head=True).eval()
+
+    incompat = peer_model.load_state_dict(base_model.state_dict(), strict=False)
+    assert incompat.unexpected_keys == []
+    assert all(k.startswith("actor_peer_head.") for k in incompat.missing_keys)
+    assert peer_model.actor_peer_head is not None
+    peer_model.actor_peer_head.reset_output_zero()
+
+    default_env, geom, traffic, _ = make_two_flow_contention_scenario(
+        7, {"mode": "contention", "delta_s": 2.0, "backup_d_s": 5.0}
+    )
+    env = RoutingEnv(default_env, geom, traffic)
+    snap = btrdr_candidate_snapshot(env.observe(), use_lookahead=True)
+    graph = build_hetero_graph(snap, allow_cancel=True, use_lookahead=True, compact_edges=False)
+
+    idx = 0
+    fid = graph.flow_ids[idx]
+    opts = graph.actions[idx]
+    valid_flags = env.can_preview_actions(snap, fid, opts)
+    mask = torch.tensor(valid_flags, dtype=torch.bool)
+    peer_feats = compute_peer_opp_features(env, snap, fid, opts, valid_flags)
+    assert peer_feats.shape == (len(opts), PEER_OPP_DIM)
+
+    with torch.no_grad():
+        dist_base = base_model.masked_distribution(graph, idx, mask)
+        dist_peer = peer_model.masked_distribution(
+            graph, idx, mask, peer_opp_features=peer_feats
+        )
+    assert torch.allclose(dist_base.logits, dist_peer.logits, atol=1e-6)
+
+    # 即使在更新后权重非零，KEEP/CANCEL/补零槽位输入 0 向量也必须严格输出 0.0
+    with torch.no_grad():
+        for p in peer_model.actor_peer_head.parameters():
+            p.fill_(0.5)
+        zero_out = peer_model.actor_peer_head(torch.zeros((3, PEER_OPP_DIM), dtype=torch.float32))
+    assert torch.allclose(zero_out, torch.zeros((3,), dtype=torch.float32), atol=1e-7)
+
+    # 验证参数归入 actor_params 且不被 actor_encoder_lr_scale 降频
+    actor_params, _ = split_actor_critic_params(peer_model)
+    peer_param_ids = {id(p) for p in peer_model.actor_peer_head.parameters()}
+    assert peer_param_ids.issubset({id(p) for p in actor_params})
+    groups = _actor_groups(peer_model, actor_params, 0.1, split_encoder=True)
+    for g in groups:
+        if any(id(p) in peer_param_ids for p in g["params"]):
+            assert g["lr_scale"] == pytest.approx(1.0)
+            assert g["is_encoder"] is False
+
+
+def test_peer_opp_features_contention_vs_detour_and_preview_consistency():
+    """验证竞争路径与绕行路径特征显著区分，并与 env.preview_action 物理阻断逐项一致。"""
+    default_env, geom, traffic, _ = make_two_flow_contention_scenario(
+        7, {"mode": "contention", "primary_pat_s": 2.0, "delta_s": 2.0, "backup_d_s": 5.0}
+    )
+    env = RoutingEnv(default_env, geom, traffic)
+    snap = btrdr_candidate_snapshot(env.observe(), use_lookahead=True)
+
+    fid_a = sorted(snap.flows)[0]
+    fid_b = sorted(snap.flows)[1]
+    assert snap.flows[fid_a].source == 0
+    opts_a = (
+        Action.keep(),
+        *[Action.route(p) for p in snap.candidates[fid_a]],
+    )
+    valid_a = env.can_preview_actions(snap, fid_a, opts_a)
+    feats = compute_peer_opp_features(env, snap, fid_a, opts_a, valid_a)
+
+    # KEEP 严格全零
+    assert torch.allclose(feats[0], torch.zeros((PEER_OPP_DIM,)))
+
+    # 主路经过 (1,0) 会堵死同伴 B 的主路；备路经过卫星 5 与同伴无任何终端冲突
+    route_indices = [i for i, opt in enumerate(opts_a) if opt.kind == ActionKind.ROUTE and valid_a[i]]
+    assert len(route_indices) == 2
+    prim_idx = next(i for i in route_indices if any((1, 0) in e.endpoints for e in opts_a[i].path))
+    detour_idx = next(i for i in route_indices if i != prim_idx)
+
+    # 抢占共享终端的主路：own_delta=0，同伴延迟/丢路比例/受困均 > 0，hits_last_slot=1
+    assert feats[prim_idx, 0].item() == pytest.approx(0.0, abs=1e-6)
+    assert feats[prim_idx, 1].item() > 0.0
+    assert feats[prim_idx, 2].item() > 0.0
+    assert feats[prim_idx, 4].item() == pytest.approx(1.0)
+
+    # 无冲突绕行路：own_delta > 0，同伴惩罚全为 0
+    assert feats[detour_idx, 0].item() > 0.0
+    assert torch.allclose(feats[detour_idx, 1:], torch.zeros((4,)), atol=1e-6)
+
+    # 强迫样本（仅 KEEP 合法）必须直接返回全零
+    forced_feats = compute_peer_opp_features(env, snap, fid_a, opts_a, [True] + [False] * (len(opts_a) - 1))
+    assert torch.allclose(forced_feats, torch.zeros_like(forced_feats))
+
+    # 进一步测试同边满槽（channel_slots=1）+ 逐项与 env.preview_action 一致性
+    e_shared = Edge(0, 0, 1, 0)
+    e_detour_a = Edge(0, 1, 1, 1)
+    e_detour_b = Edge(0, 2, 1, 2)
+    geom_slot = _ContentionMiniGeometry((e_shared, e_detour_a, e_detour_b))
+    flows_slot = [
+        Flow(id=1, source=0, destination=1, arrival_time=0.0, total_data=10.0, remaining_data=10.0, rate=1.0),
+        Flow(id=2, source=0, destination=1, arrival_time=0.0, total_data=10.0, remaining_data=10.0, rate=1.0),
+    ]
+    env_slot = RoutingEnv(
+        EnvConfig(
+            event_driven=True,
+            delta_t=1.0,
+            channel_slots=1,
+            pat_duration=2.0,
+            lookahead=20.0,
+            weights=CostWeights(waiting=1.0, interruption=2.0, latency=0.1, rejection=0.0, switch=0.5),
+            max_paths=4,
+            max_hops=3,
+        ),
+        geom_slot,
+        ScriptedTraffic(flows_slot),
+    )
+    snap_s = btrdr_candidate_snapshot(env_slot.observe(), use_lookahead=True)
+    fid1, fid2 = sorted(snap_s.flows)
+    opts_1 = (Action.keep(), Action.route((e_shared,)), Action.route((e_detour_a,)))
+    valid_1 = env_slot.can_preview_actions(snap_s, fid1, opts_1)
+    feats_1 = compute_peer_opp_features(env_slot, snap_s, fid1, opts_1, valid_1)
+    # 占 e_shared 或 e_detour_a（二者均位列流 2 的 3 条候选）均须与 env.preview_action 一致
+    for opt_i, opt in enumerate(opts_1[1:], start=1):
+        after_i = env_slot.preview_action(snap_s, fid1, opt)
+        assert after_i is not None
+        b_opts = [Action.route(p) for p in snap_s.candidates[fid2]]
+        blocked_i = [not env_slot.can_preview_action(after_i, fid2, b_opt) for b_opt in b_opts]
+        expected_lost_i = sum(blocked_i) / len(b_opts)
+        assert feats_1[opt_i, 2].item() == pytest.approx(expected_lost_i, abs=1e-5)
+        assert feats_1[opt_i, 4].item() == pytest.approx(1.0 if any(blocked_i) else 0.0)
+    # 验证与同伴（3 -> 4）完全不交的独占绕行路径对同伴特征严格为 0
+    e_excl_a = Edge(0, 3, 2, 0)
+    e_excl_a2 = Edge(1, 3, 2, 1)
+    e_peer34 = Edge(3, 0, 4, 0)
+    geom_excl = _ContentionMiniGeometry((e_shared, e_detour_b, e_excl_a, e_excl_a2, e_peer34))
+    env_excl = RoutingEnv(
+        EnvConfig(
+            event_driven=True,
+            delta_t=1.0,
+            channel_slots=1,
+            pat_duration=2.0,
+            lookahead=20.0,
+            weights=CostWeights(waiting=1.0, interruption=2.0, latency=0.1, rejection=0.0, switch=0.5),
+            max_paths=2,
+            max_hops=2,
+        ),
+        geom_excl,
+        ScriptedTraffic(
+            [
+                Flow(id=1, source=0, destination=1, arrival_time=0.0, total_data=10.0, remaining_data=10.0, rate=1.0),
+                Flow(id=2, source=3, destination=4, arrival_time=0.0, total_data=10.0, remaining_data=10.0, rate=1.0),
+            ]
+        ),
+    )
+    snap_ex = btrdr_candidate_snapshot(env_excl.observe(), use_lookahead=True)
+    f_ex1 = next(f for f, fl in snap_ex.flows.items() if fl.source == 0)
+    opts_ex = (Action.keep(), Action.route((e_excl_a, e_excl_a2)))
+    feats_ex = compute_peer_opp_features(
+        env_excl, snap_ex, f_ex1, opts_ex, env_excl.can_preview_actions(snap_ex, f_ex1, opts_ex)
+    )
+    assert torch.allclose(feats_ex[1, 1:], torch.zeros((4,)), atol=1e-6)
+
+
+def test_peer_opp_batched_and_merged_chunk_equivalence():
+    """验证单样本 masked_distribution 与分块合批（含跨不同动作数 _merge_actor_chunks）数值严格一致。"""
+    default_env, geom, traffic, _ = make_two_flow_contention_scenario(
+        7,
+        {
+            "mode": "handover_contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "backup_d_s": 5.0,
+            "repeat_interval_s": 20.0,
+        },
+    )
+    env = RoutingEnv(default_env, geom, traffic)
+    model = build_actor_critic("r3_hetero", 32, enable_peer_opp_head=True).eval()
+    assert model.actor_peer_head is not None
+    with torch.no_grad():
+        model.actor_peer_head.linear.weight.copy_(torch.tensor([[0.4, -0.7, -0.5, -0.8, -0.3]]))
+        model.actor_peer_head.mlp[2].weight.fill_(0.15)
+
+    rollout = collect_rollout(
+        env, model, 6, TrainConfig(rollout_steps=6, hidden_dim=32, enable_peer_opp_head=True)
+    )
+    flat_samples = [
+        s for event_samples in rollout.flow_samples for s in event_samples if int(s.mask.sum()) > 1
+    ]
+    assert len(flat_samples) >= 2
+    assert all(s.peer_opp_features is not None for s in flat_samples)
+
+    # 从两个不同拓扑动作数的快照构造真实可变 max_actions 样本：3 动作流 vs 4 动作流
+    e_a = Edge(0, 0, 1, 0)
+    e_b = Edge(0, 1, 1, 1)
+    e_c = Edge(0, 2, 1, 2)
+    geom_wide = _ContentionMiniGeometry((e_a, e_b, e_c))
+    env_wide = RoutingEnv(
+        EnvConfig(
+            event_driven=True,
+            delta_t=1.0,
+            channel_slots=1,
+            pat_duration=2.0,
+            lookahead=20.0,
+            weights=CostWeights(waiting=1.0, interruption=2.0, latency=0.1, rejection=0.0, switch=0.5),
+            max_paths=4,
+            max_hops=3,
+        ),
+        geom_wide,
+        ScriptedTraffic(
+            [
+                Flow(id=1, source=0, destination=1, arrival_time=0.0, total_data=10.0, remaining_data=10.0, rate=1.0),
+                Flow(id=2, source=0, destination=1, arrival_time=0.0, total_data=10.0, remaining_data=10.0, rate=1.0),
+            ]
+        ),
+    )
+    snap_wide = btrdr_candidate_snapshot(env_wide.observe(), use_lookahead=True)
+    _, _, wide_samples = sample_round(
+        env_wide,
+        model,
+        snap_wide,
+        random.Random(3),
+        "arrival",
+        use_local_actor_graph=False,
+    )
+    s_wide = next(s for s in wide_samples if int(s.mask.sum()) > 1)
+    # 从一个仅 3 动作的快照中再采 1 条样本，确保跨不同 max_actions (4 vs 3) 触发 3D F.pad 对齐合并
+    c_env, c_geom, c_traffic, _ = make_two_flow_contention_scenario(
+        7, {"mode": "contention", "primary_pat_s": 2.0, "delta_s": 2.0, "backup_d_s": 5.0}
+    )
+    env_narrow = RoutingEnv(c_env, c_geom, c_traffic)
+    _, _, narrow_samples = sample_round(
+        env_narrow,
+        model,
+        btrdr_candidate_snapshot(env_narrow.observe(), use_lookahead=True),
+        random.Random(5),
+        "arrival",
+        use_local_actor_graph=False,
+    )
+    s_narrow = next(s for s in narrow_samples if int(s.mask.sum()) > 1)
+    assert s_wide.mask.shape[0] != s_narrow.mask.shape[0]
+
+    s_none = FlowSample(
+        flow_id=flat_samples[1].flow_id,
+        graph=flat_samples[1].graph,
+        flow_index=flat_samples[1].flow_index,
+        mask=flat_samples[1].mask,
+        action_index=flat_samples[1].action_index,
+        old_log_prob=flat_samples[1].old_log_prob,
+        peer_opp_features=None,
+    )
+    test_samples = [s_wide, s_narrow, s_none]
+
+    chunks = _prepare_actor_chunks_cpu(test_samples, chunk_size=1)
+    assert len(chunks) == 3 and chunks[2][11] is None
+    metas = [
+        {
+            "ev_idx": torch.tensor([i], dtype=torch.long),
+            "old_lp": torch.tensor([0.0]),
+            "adv": torch.tensor([1.0]),
+            "n_flows": 1,
+            "clip_k_labels": [1],
+        }
+        for i in range(len(test_samples))
+    ]
+    merged_chunk, _ = _merge_actor_chunks(chunks, metas, "per_flow")
+    with torch.no_grad():
+        merged_logits, _, _ = _forward_actor_chunk_masked_logits(model, merged_chunk)
+        merged_log_probs = merged_logits.log_softmax(dim=-1)
+        for row_i, s in enumerate(test_samples):
+            dist_single = model.masked_distribution(
+                s.graph, s.flow_index, s.mask, peer_opp_features=s.peer_opp_features
+            )
+            m_len = int(s.mask.shape[0])
+            assert torch.allclose(
+                merged_log_probs[row_i, :m_len][s.mask],
+                dist_single.logits[s.mask],
+                atol=1e-5,
+            )
+
+
+def test_peer_opp_e2e_backprop_bc_reuse_schedules_and_roundtrip(tmp_path: Path):
+    """端到端测试：旧 BC 检查点复用、残差头非零梯度更新、余弦/熵/编码器调度及检查点往返加载。"""
+    # 1) 保存不含 actor_peer_head 的旧 BC 检查点
+    bc_model = build_actor_critic("r3_hetero", 32, enable_peer_opp_head=False)
+    bc_ckpt_path = tmp_path / "after_bc.pt"
+    base_cfg = TrainConfig(
+        arch="r3_hetero",
+        hidden_dim=32,
+        updates=2,
+        rollout_steps=4,
+        enable_peer_opp_head=False,
+    )
+    torch.save(
+        {
+            "model_state": {k: v.detach().cpu() for k, v in bc_model.state_dict().items()},
+            "config": {
+                "arch": "r3_hetero",
+                "hidden_dim": 32,
+                "ablate_share": False,
+                "ablate_port": False,
+                "enable_alt_pool": True,
+                "enable_bottleneck_pool": True,
+                "enable_unified_head": True,
+                "enable_critic_comp_readout": True,
+            },
+        },
+        bc_ckpt_path,
+    )
+    del base_cfg
+
+    # 2) 使用该旧 BC 检查点启动 Track A 并行训练（num_workers=1）
+    raw_cfg = {
+        "scenario": {
+            "kind": "two_flow",
+            "mode": "handover_contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "backup_d_s": 5.0,
+            "repeat_interval_s": 20.0,
+        },
+        "environment": {
+            "event_driven": True,
+            "delta_t": 1.0,
+            "weights": {
+                "waiting": 1.0,
+                "interruption": 2.0,
+                "latency": 0.1,
+                "rejection": 0.0,
+                "switch": 0.5,
+                "pat_start": 0.0,
+                "invalid": 0.0,
+            },
+        },
+    }
+    cfg = TrainConfig(
+        arch="r3_hetero",
+        hidden_dim=32,
+        rollout_steps=16,
+        updates=6,
+        epochs=2,
+        learning_rate=1e-3,
+        critic_warmup_updates=1,
+        actor_warmup_updates=2,
+        advantage_mode="pooled",
+        bc_kl_coef=0.02,
+        init_bc_checkpoint=str(bc_ckpt_path),
+        enable_peer_opp_head=True,
+        entropy_coefficient=0.01,
+        entropy_coefficient_final=0.002,
+        lr_schedule="cosine",
+        actor_lr_min_ratio=0.1,
+        actor_encoder_lr_scale=0.1,
+        actor_encoder_lr_scale_after=0.3,
+        actor_encoder_lr_switch_actor_step=3,
+    )
+    out_dir = tmp_path / "run_tracka"
+    summary = train_parallel_mappo(raw_cfg, cfg, out_dir, num_workers=1, show_progress=False)
+    assert summary["config"]["enable_peer_opp_head"] is True
+
+    rows = [
+        json.loads(line)
+        for line in (out_dir / "training.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows) == 6
+    # update 1 为 critic warmup，不更新 actor；输出层范数保持精确 0.0
+    assert rows[0]["actor_updated"] is False
+    assert rows[0]["peer_head_out_l2_norm"] == pytest.approx(0.0)
+    # update 2..6 共 5 个 actor step：
+    # actor_step=1: ent=0.01, lr=0.5*1e-3, enc_scale=0.1
+    assert rows[1]["cur_entropy_coef"] == pytest.approx(0.01, abs=1e-7)
+    assert rows[1]["cur_actor_lr"] == pytest.approx(0.5e-3, abs=1e-8)
+    assert rows[1]["cur_actor_encoder_lr"] == pytest.approx(0.5e-4, abs=1e-9)
+    # actor_step=2 (upd=3): lr warmup 到顶 1e-3
+    assert rows[2]["cur_actor_lr"] == pytest.approx(1e-3, abs=1e-8)
+    assert rows[2]["cur_actor_encoder_lr"] == pytest.approx(1e-4, abs=1e-9)
+    # actor_step=3 (upd=4): 触发 actor_encoder_lr_scale_after=0.3 且进入余弦衰减
+    assert rows[3]["cur_actor_encoder_lr"] == pytest.approx(rows[3]["cur_actor_lr"] * 0.3, abs=1e-9)
+    # actor_step=5 (upd=6): ent_final=0.002, lr=0.1*1e-3
+    assert rows[5]["cur_entropy_coef"] == pytest.approx(0.002, abs=1e-7)
+    assert rows[5]["cur_actor_lr"] == pytest.approx(0.1e-3, abs=1e-8)
+    assert rows[5]["peer_head_out_l2_norm"] > 0.0
+
+    # 3) 验证检查点加载往返与 evaluate/decide 一致性
+    loaded_pol = load_policy(out_dir / "checkpoint.pt", deterministic=True, device="cpu")
+    assert loaded_pol.model.enable_peer_opp_head is True
+    assert loaded_pol.model.actor_peer_head is not None
+    default_env, geom, traffic, _ = make_two_flow_contention_scenario(
+        7, {"mode": "handover_contention", "primary_pat_s": 2.0, "delta_s": 2.0, "backup_d_s": 5.0}
+    )
+    eval_env = RoutingEnv(default_env, geom, traffic)
+    order, actions = loaded_pol.decide(eval_env, eval_env.observe())
+    assert set(actions) == set(order)
+
+
+def test_tracka_config_validation():
+    """验证新增 PPO 调度与残差头配置参数边界校验。"""
+    with pytest.raises(ValueError):
+        TrainConfig(entropy_coefficient_final=-0.01)
+    with pytest.raises(ValueError):
+        TrainConfig(lr_schedule="linear")
+    with pytest.raises(ValueError):
+        TrainConfig(actor_lr_min_ratio=0.0)
+    with pytest.raises(ValueError):
+        TrainConfig(actor_lr_min_ratio=1.2)
+    with pytest.raises(ValueError):
+        TrainConfig(actor_encoder_lr_scale_after=-0.1)
+    with pytest.raises(ValueError):
+        TrainConfig(actor_encoder_lr_switch_actor_step=0)
+    with pytest.raises(ValueError):
+        TrainConfig(enable_peer_opp_head="yes")  # type: ignore[arg-type]
+
+
+def test_pure_rl_periodic_env_reset_and_keep_bias(tmp_path: Path):
+    """验证周期性环境重置（reset_env_every_updates）与纯 RL KEEP 初始偏置生效边界。"""
+    raw_cfg = {
+        "scenario": {
+            "kind": "two_flow",
+            "mode": "handover_contention",
+            "primary_pat_s": 2.0,
+            "delta_s": 2.0,
+            "backup_d_s": 5.0,
+            "repeat_interval_s": 20.0,
+        },
+        "environment": {
+            "event_driven": True,
+            "delta_t": 1.0,
+            "weights": {
+                "waiting": 1.0,
+                "interruption": 2.0,
+                "latency": 0.1,
+                "rejection": 0.0,
+                "switch": 0.5,
+                "pat_start": 0.0,
+                "invalid": 0.0,
+            },
+        },
+    }
+    cfg = TrainConfig(
+        arch="r3_hetero",
+        hidden_dim=32,
+        rollout_steps=6,
+        updates=5,
+        epochs=1,
+        learning_rate=1e-3,
+        critic_warmup_updates=1,
+        bc_warmup_steps=0,
+        reset_env_every_updates=2,
+        init_keep_logit_bias=2.5,
+        advantage_mode="pooled",
+        seed=7,
+    )
+    out_dir = tmp_path / "purerl_reset"
+    train_parallel_mappo(raw_cfg, cfg, out_dir, num_workers=1, show_progress=False)
+
+    rows = [
+        json.loads(line)
+        for line in (out_dir / "training.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows) == 5
+    assert rows[0]["reset_env_every_updates"] == 2
+    assert rows[0]["init_keep_logit_bias"] == pytest.approx(2.5)
+    # 批 0,1 连续推进；批 2（upd=3）与批 4（upd=5）先重置再采样，因此环境时钟回落
+    assert rows[1]["environment_time"] > rows[0]["environment_time"]
+    assert rows[2]["environment_time"] < rows[1]["environment_time"]
+    assert rows[3]["environment_time"] > rows[2]["environment_time"]
+    assert rows[4]["environment_time"] < rows[3]["environment_time"]
+
+    # 校验同种子下 init_keep_logit_bias 确实写入 actor_keep_head 末层偏置并抬高 KEEP logit
+    ckpt_bias = torch.load(out_dir / "checkpoint.pt", map_location="cpu", weights_only=True)
+    assert abs(float(ckpt_bias["model_state"]["actor_keep_head.2.bias"].item())) > 1.5
+
+    # 若提供了 init_bc_checkpoint，则绝不应再叠加 init_keep_logit_bias（防污染 BC 起点）
+    bc_model = build_actor_critic("r3_hetero", 32, enable_peer_opp_head=False)
+    bc_path = tmp_path / "bc.pt"
+    torch.save(
+        {
+            "model_state": {k: v.detach().cpu() for k, v in bc_model.state_dict().items()},
+            "config": {"arch": "r3_hetero", "hidden_dim": 32},
+        },
+        bc_path,
+    )
+    cfg_with_bc = TrainConfig(
+        arch="r3_hetero",
+        hidden_dim=32,
+        rollout_steps=4,
+        updates=1,
+        epochs=1,
+        critic_warmup_updates=1,
+        init_bc_checkpoint=str(bc_path),
+        init_keep_logit_bias=2.5,
+    )
+    out_bc = tmp_path / "with_bc"
+    train_parallel_mappo(raw_cfg, cfg_with_bc, out_bc, num_workers=1, show_progress=False)
+    loaded_after = torch.load(out_bc / "checkpoint.pt", map_location="cpu", weights_only=True)
+    assert float(loaded_after["model_state"]["actor_keep_head.2.bias"].item()) == pytest.approx(
+        float(bc_model.state_dict()["actor_keep_head.2.bias"].item()), abs=1e-6
+    )
+
+
+def test_purerl_config_validation():
+    """验证周期环境重置与 KEEP 初始偏置参数的非法值校验。"""
+    with pytest.raises(ValueError):
+        TrainConfig(reset_env_every_updates=0)
+    with pytest.raises(ValueError):
+        TrainConfig(reset_env_every_updates=-3)
+    with pytest.raises(ValueError):
+        TrainConfig(reset_env_every_updates=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        TrainConfig(init_keep_logit_bias=math.nan)
+    with pytest.raises(ValueError):
+        TrainConfig(init_keep_logit_bias=True)  # type: ignore[arg-type]

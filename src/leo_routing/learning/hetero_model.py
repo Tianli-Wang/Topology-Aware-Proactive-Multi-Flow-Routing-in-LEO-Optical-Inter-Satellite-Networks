@@ -36,6 +36,35 @@ from .graph import (
     HETERO_TERMINAL_DIM,
     HeteroGraphInput,
 )
+from .peer_opp import PEER_OPP_DIM
+
+
+class PeerOppResidualHead(nn.Module):
+    """零初始化的因果同伴机会成本残差打分头（linear + 无偏置 2 层 MLP）。
+
+    设计约束：
+    1. 全部层禁用偏置（bias=False），确保 KEEP/CANCEL 与填充槽位全零输入在任意训练阶段输出恒为 0.0；
+    2. mlp[0] 保持 Kaiming 非零初始化，仅将输出层 linear.weight 与 mlp[2].weight 置零，
+       从而加载旧 BC 检查点时第 0 步与基线 logits 严格逐位等价，同时首步反传即可破除零梯度对称性。
+    """
+
+    def __init__(self, in_dim: int = PEER_OPP_DIM, hidden_dim: int = 16):
+        super().__init__()
+        self.linear = nn.Linear(in_dim, 1, bias=False)
+        hidden = nn.Linear(in_dim, hidden_dim, bias=False)
+        nn.init.kaiming_normal_(hidden.weight, a=0.1, nonlinearity="leaky_relu")
+        out = nn.Linear(hidden_dim, 1, bias=False)
+        self.mlp = nn.Sequential(hidden, nn.LeakyReLU(0.1), out)
+        self.reset_output_zero()
+
+    def reset_output_zero(self) -> None:
+        """将残差末层输出权重严格置零，保证初始等价于原始异构图策略。"""
+        with torch.no_grad():
+            self.linear.weight.zero_()
+            self.mlp[2].weight.zero_()
+
+    def forward(self, peer_opp_features: torch.Tensor) -> torch.Tensor:
+        return (self.linear(peer_opp_features) + self.mlp(peer_opp_features)).squeeze(-1)
 
 
 def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
@@ -824,6 +853,7 @@ class HeteroFlowActorCritic(nn.Module):
         enable_bottleneck_pool: bool = True,
         enable_unified_head: bool = True,
         enable_critic_comp_readout: bool = True,
+        enable_peer_opp_head: bool = False,
     ):
         super().__init__()
         if arch not in ("r3_hetero", "r2_attention"):
@@ -838,6 +868,7 @@ class HeteroFlowActorCritic(nn.Module):
         self.enable_bottleneck_pool = enable_bottleneck_pool
         self.enable_unified_head = enable_unified_head
         self.enable_critic_comp_readout = enable_critic_comp_readout
+        self.enable_peer_opp_head = bool(enable_peer_opp_head)
 
         if arch == "r3_hetero":
             self.actor_encoder = HeteroDualPathEncoder(
@@ -908,6 +939,13 @@ class HeteroFlowActorCritic(nn.Module):
             self.critic_flow_self_head[-1].bias.zero_()
             self.critic_flow_comp_head[-1].weight.mul_(0.05)
             self.critic_flow_comp_head[-1].bias.zero_()
+
+        # 因果同伴机会成本零初始化残差头（actor_ 前缀自动归入 Actor 参数组并获全速学习率）
+        self.actor_peer_head: PeerOppResidualHead | None = (
+            PeerOppResidualHead(PEER_OPP_DIM, hidden_dim=16)
+            if self.enable_peer_opp_head
+            else None
+        )
 
         # C++17 单流焦点推理权重句柄与版本缓存（权重任何变动自动重建，不影响 PyTorch 训练语义）
         self._cpp_actor_capsule = None
@@ -1208,6 +1246,7 @@ class HeteroFlowActorCritic(nn.Module):
         _is_local: bool = False,
         prior_slot: int = -1,
         prior_bonus: float = 0.0,
+        peer_opp_features: torch.Tensor | None = None,
     ) -> Categorical:
         """按式(31)–(32)为指定流计算带物理可行性掩码的条件动作概率分布。"""
         if (
@@ -1237,6 +1276,10 @@ class HeteroFlowActorCritic(nn.Module):
             # 在基线参考动作槽注入先验偏置 β0，实现基线引导的残差策略分布
             logits = logits.clone()
             logits[prior_slot] = logits[prior_slot] + float(prior_bonus)
+        if self.actor_peer_head is not None and peer_opp_features is not None:
+            logits = logits + self.actor_peer_head(
+                peer_opp_features.to(device=device, dtype=logits.dtype)
+            )
         return Categorical(logits=logits.masked_fill(~mask.to(device), -torch.inf))
 
 
@@ -1362,6 +1405,7 @@ def build_actor_critic(
     enable_bottleneck_pool: bool = True,
     enable_unified_head: bool = True,
     enable_critic_comp_readout: bool = True,
+    enable_peer_opp_head: bool = False,
 ) -> HeteroFlowActorCritic:
     """统一模型工厂：按架构名创建 R3 双通路异构图或 R2 无关系注意力图模型。"""
     if arch not in ("r3_hetero", "r2_attention"):
@@ -1375,4 +1419,5 @@ def build_actor_critic(
         enable_bottleneck_pool=enable_bottleneck_pool,
         enable_unified_head=enable_unified_head,
         enable_critic_comp_readout=enable_critic_comp_readout,
+        enable_peer_opp_head=enable_peer_opp_head,
     )

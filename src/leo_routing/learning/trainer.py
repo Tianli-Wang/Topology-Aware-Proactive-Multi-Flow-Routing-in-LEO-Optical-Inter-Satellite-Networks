@@ -48,6 +48,7 @@ from .local_credit import (
     compute_rollout_local_stats,
     extract_flow_state_flags,
 )
+from .peer_opp import compute_peer_opp_features
 from .rollout import Rollout, continuous_time_gae
 
 LEGACY_HETERO_FLOW_DIM = LEGACY_HETERO_FLOW_DIM_V1
@@ -173,6 +174,16 @@ class TrainConfig:
     local_credit_mode: str = "terminal_top3"
     local_credit_decay_rate: float = 0.05
     local_credit_min_horizon_s: float = 2.0
+    # Track A：零初始化因果同伴机会成本残差头与 PPO 配方调度开关
+    enable_peer_opp_head: bool = False
+    entropy_coefficient_final: float | None = None
+    lr_schedule: str = "constant"
+    actor_lr_min_ratio: float = 0.1
+    actor_encoder_lr_scale_after: float | None = None
+    actor_encoder_lr_switch_actor_step: int | None = None
+    # 纯 RL 防过载漂移与防初期切换风暴开关（默认关闭以保持完全向后兼容）
+    reset_env_every_updates: int | None = None
+    init_keep_logit_bias: float = 0.0
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -360,6 +371,49 @@ class TrainConfig:
             or float(self.local_credit_min_horizon_s) <= 0.0
         ):
             raise ValueError("local_credit_min_horizon_s 必须是有限正数")
+        if not isinstance(self.enable_peer_opp_head, bool):
+            raise ValueError("enable_peer_opp_head 必须是布尔值")
+        if self.entropy_coefficient_final is not None and (
+            isinstance(self.entropy_coefficient_final, bool)
+            or not isinstance(self.entropy_coefficient_final, (int, float))
+            or not math.isfinite(self.entropy_coefficient_final)
+            or float(self.entropy_coefficient_final) < 0.0
+        ):
+            raise ValueError("entropy_coefficient_final 必须是 None 或有限非负数")
+        if self.lr_schedule not in ("constant", "cosine"):
+            raise ValueError("lr_schedule 必须是 'constant' 或 'cosine'")
+        if (
+            isinstance(self.actor_lr_min_ratio, bool)
+            or not isinstance(self.actor_lr_min_ratio, (int, float))
+            or not math.isfinite(self.actor_lr_min_ratio)
+            or not (0.0 < float(self.actor_lr_min_ratio) <= 1.0)
+        ):
+            raise ValueError("actor_lr_min_ratio 必须在 (0, 1] 内")
+        if self.actor_encoder_lr_scale_after is not None and (
+            isinstance(self.actor_encoder_lr_scale_after, bool)
+            or not isinstance(self.actor_encoder_lr_scale_after, (int, float))
+            or not math.isfinite(self.actor_encoder_lr_scale_after)
+            or float(self.actor_encoder_lr_scale_after) < 0.0
+        ):
+            raise ValueError("actor_encoder_lr_scale_after 必须是 None 或有限非负数")
+        if self.actor_encoder_lr_switch_actor_step is not None and (
+            isinstance(self.actor_encoder_lr_switch_actor_step, bool)
+            or not isinstance(self.actor_encoder_lr_switch_actor_step, int)
+            or self.actor_encoder_lr_switch_actor_step <= 0
+        ):
+            raise ValueError("actor_encoder_lr_switch_actor_step 必须是 None 或正整数")
+        if self.reset_env_every_updates is not None and (
+            isinstance(self.reset_env_every_updates, bool)
+            or not isinstance(self.reset_env_every_updates, int)
+            or self.reset_env_every_updates <= 0
+        ):
+            raise ValueError("reset_env_every_updates 必须是 None 或正整数")
+        if (
+            isinstance(self.init_keep_logit_bias, bool)
+            or not isinstance(self.init_keep_logit_bias, (int, float))
+            or not math.isfinite(self.init_keep_logit_bias)
+        ):
+            raise ValueError("init_keep_logit_bias 必须是有限浮点数")
 
 
 def split_actor_critic_params(
@@ -399,6 +453,7 @@ class FlowSample:
     total_candidates: int = 0
     distinct_node_sequences: int = 0
     btrdr_ref_slot: int = -1
+    peer_opp_features: torch.Tensor | None = None
 
 
 def _resolve_device(device_spec: str) -> torch.device:
@@ -540,9 +595,23 @@ def sample_round(
         num_valid = sum(valid_flags)
         # 当唯一合法动作且处于确定性评估或无需保存强迫样本子图时，直接走无推理快路径
         forced = num_valid == 1 and (deterministic or not save_forced_graph)
+        peer_opp = (
+            compute_peer_opp_features(
+                env,
+                snapshot,
+                fid,
+                options,
+                valid_flags,
+                readiness_cache=local_readiness_cache,
+                use_lookahead=use_lookahead,
+                proactive_trigger_s=btrdr_proactive_trigger_s,
+            )
+            if (not forced and getattr(model, "enable_peer_opp_head", False))
+            else None
+        )
         graph = initial_graph
         sample_flow_index = index
-        # R3 在训练采样与评估阶段统一直出数学等价局部依赖子图（保留全图给轮首 Critic）
+        # R3 在训练采样与评估阶段统一直出数学等价局部依赖子图（保留全局图给轮首 Critic）
         use_direct_local = (
             use_local_actor_graph
             and not forced
@@ -577,12 +646,21 @@ def sample_round(
                 endpoint_avail_ratios=ep_ratios,
                 readiness_cache=local_readiness_cache,
             )
+            dist_kwargs = {"peer_opp_features": peer_opp} if peer_opp is not None else {}
             distribution = (
                 model.masked_distribution(
-                    graph, sample_flow_index, mask, _is_local=True, prior_slot=ref_slot, prior_bonus=btrdr_residual_prior
+                    graph,
+                    sample_flow_index,
+                    mask,
+                    _is_local=True,
+                    prior_slot=ref_slot,
+                    prior_bonus=btrdr_residual_prior,
+                    **dist_kwargs,
                 )
                 if btrdr_residual_prior != 0.0
-                else model.masked_distribution(graph, sample_flow_index, mask, _is_local=True)
+                else model.masked_distribution(
+                    graph, sample_flow_index, mask, _is_local=True, **dist_kwargs
+                )
             )
             choice = distribution.probs.argmax() if deterministic else distribution.sample()
             action_index = int(choice)
@@ -598,12 +676,18 @@ def sample_round(
                     readiness_cache=local_readiness_cache,
                 )
             # 随机采样保留原先的随机数消耗，包括只有一个合法动作的情况。
+            dist_kwargs = {"peer_opp_features": peer_opp} if peer_opp is not None else {}
             distribution = (
                 model.masked_distribution(
-                    graph, index, mask, prior_slot=ref_slot, prior_bonus=btrdr_residual_prior
+                    graph,
+                    index,
+                    mask,
+                    prior_slot=ref_slot,
+                    prior_bonus=btrdr_residual_prior,
+                    **dist_kwargs,
                 )
                 if btrdr_residual_prior != 0.0
-                else model.masked_distribution(graph, index, mask)
+                else model.masked_distribution(graph, index, mask, **dist_kwargs)
             )
             choice = distribution.probs.argmax() if deterministic else distribution.sample()
             action_index = int(choice)
@@ -648,6 +732,7 @@ def sample_round(
                 total_candidates=total_cand,
                 distinct_node_sequences=distinct_seqs,
                 btrdr_ref_slot=ref_slot,
+                peer_opp_features=peer_opp,
             )
         )
         actions[fid] = options[action_index]
@@ -933,7 +1018,14 @@ def _update(
                     l_adv = local_sample_advs[local_cursor]
                     sample_adv = (1.0 - eff_w) * adv + eff_w * adv.new_tensor(l_adv)
                     local_cursor += 1
-                dist = model.masked_distribution(sample.graph, sample.flow_index, sample.mask)
+                peer_opp = getattr(sample, "peer_opp_features", None)
+                dist = (
+                    model.masked_distribution(
+                        sample.graph, sample.flow_index, sample.mask, peer_opp_features=peer_opp
+                    )
+                    if peer_opp is not None
+                    else model.masked_distribution(sample.graph, sample.flow_index, sample.mask)
+                )
                 action = torch.tensor(sample.action_index, device=device)
                 new_lp = dist.log_prob(action)
                 log_diff = new_lp - sample.old_log_prob
@@ -1075,7 +1167,16 @@ def train(
             enable_bottleneck_pool=config.enable_bottleneck_pool,
             enable_unified_head=config.enable_unified_head,
             enable_critic_comp_readout=config.enable_critic_comp_readout,
+            enable_peer_opp_head=config.enable_peer_opp_head,
         ).to(device)
+        if (
+            config.init_keep_logit_bias != 0.0
+            and config.bc_warmup_steps <= 0
+            and config.cf_dataset_path is None
+        ):
+            # 纯 RL 随机起点注入可学习 KEEP 初始偏置，在不修改网络与 C++ 接口的前提下缓解初期切换风暴
+            with torch.no_grad():
+                model.actor_keep_head[-1].bias.add_(float(config.init_keep_logit_bias))
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (
             config.critic_learning_rate
@@ -1474,6 +1575,7 @@ def load_policy(
         enable_bottleneck_pool=config.enable_bottleneck_pool,
         enable_unified_head=config.enable_unified_head,
         enable_critic_comp_readout=config.enable_critic_comp_readout,
+        enable_peer_opp_head=config.enable_peer_opp_head,
     ).to(target_device)
     model.load_state_dict(state_dict)
     if allow_rejection is None:
