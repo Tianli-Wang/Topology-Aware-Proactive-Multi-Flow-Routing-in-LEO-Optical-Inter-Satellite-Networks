@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 290" width="960" height="290"><title>全网回报的留出集预测误差</title><rect width="960" height="290" fill="#f7fafc"/><g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<text x="30" y="38" fill="#193149" font-size="24" font-weight="700" text-anchor="start">全网回报的留出集预测误差</text>
+<text x="30" y="70" fill="#435c70" font-size="16" font-weight="400" text-anchor="start">192 个训练样本  /  96 个留出样本  /  三次初始化均值，越低越好</text>
+<text x="30" y="104" fill="#527196" font-size="16" font-weight="600" text-anchor="start">■  原价值网络</text>
+<text x="275" y="104" fill="#007b70" font-size="16" font-weight="600" text-anchor="start">■  竞争感知价值网络</text>
+<path d="M28 124H932" stroke="#d9e4ec"/>
+<text x="30" y="166" fill="#193149" font-size="18" font-weight="400" text-anchor="start">均方根误差</text>
+<rect x="270" y="138.0" width="520.7687090243581" height="18" rx="3" fill="#527196"/>
+<text x="800.7687090243581" y="153.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">74.40</text>
+<rect x="270" y="164.0" width="385.66939890623576" height="18" rx="3" fill="#007b70"/>
+<text x="665.6693989062358" y="179.0" fill="#007b70" font-size="17" font-weight="600" text-anchor="start">55.10</text>
+<path d="M28 196H932" stroke="#d9e4ec"/>
+<text x="30" y="238" fill="#193149" font-size="18" font-weight="400" text-anchor="start">平均绝对误差</text>
+<rect x="270" y="210.0" width="465.9874701423485" height="18" rx="3" fill="#527196"/>
+<text x="745.9874701423485" y="225.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">66.57</text>
+<rect x="270" y="236.0" width="318.08038361655696" height="18" rx="3" fill="#007b70"/>
+<text x="598.0803836165569" y="251.0" fill="#007b70" font-size="17" font-weight="600" text-anchor="start">45.44</text>
+<path d="M270 124V272" stroke="#8aa0b3"/></g></svg>

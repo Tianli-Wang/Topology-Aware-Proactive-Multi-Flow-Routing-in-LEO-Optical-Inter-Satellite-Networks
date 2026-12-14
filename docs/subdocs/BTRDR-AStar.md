@@ -1,6 +1,6 @@
 # 端口绑定图、BTRDR 混合 max–sum 代价与 Top-K 状态扩展 A* 搜索
 
-本文解析论文 [v12 大纲](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md) 第 II-A、II-C 与 VI-B 节中的候选路径生成引擎：为什么必须使用**端口绑定图**、**BTRDR 混合 max–sum 代价（式(11)）**的物理构造、标准 Dijkstra / A* 为何失效以及**Top-K 状态扩展 A*** 如何构建高质量候选池。
+本文解析论文 [v13 大纲](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md) 第 II-A、II-D 与 VI-B 节中的候选路径生成引擎：为什么必须使用**端口绑定图**、**BTRDR 混合 max–sum 代价（式(13)）**的物理构造、标准 Dijkstra / A* 为何失效以及**Top-K 状态扩展 A*** 如何构建高质量候选池。
 
 > [!NOTE]
 > **一句话理解 BTRDR 与候选池**
@@ -26,9 +26,9 @@ $$
 
 ---
 
-## 二、BTRDR 混合 max–sum 代价拆解（式(11)）
+## 二、BTRDR 混合 max–sum 代价拆解（式(13)）
 
-在大纲式(11)中，每条候选路径 $\widetilde P$ 的综合代价由“沿途累加项”与“路径瓶颈项”两部分组成：
+在大纲式(13)中，每条候选路径 $\widetilde P$ 的综合代价由“沿途累加项”与“路径瓶颈项”两部分组成：
 
 $$
 C^{\rm BTRDR}_n(\widetilde P) = \sum_{e \in \widetilde P} a_{e,n} + \max_{e \in \widetilde P} b_{e,n},
@@ -81,7 +81,7 @@ $$
 
 ## 四、Top-K 状态扩展 A* 搜索与“需求可见性”
 
-为精确求解式(11)并依次收集评分最低的前 $J_{\max} = 8$ 条不同物理边序列，第 II-C 节采用**状态扩展 A***：
+为精确求解式(13)并依次收集评分最低的前 $J_{\max} = 8$ 条不同物理边序列，第 II-D 节采用**状态扩展 A***：
 
 1. **扩展搜索状态**：状态不仅记录当前卫星节点，还显式跟踪**已访问节点集合**（防环）、**已占用的端口**（保证路径内部 $\sum_{e\in\mathcal L_{i,k}} u_e \le 1$）、**累计加和代价 $\sum a_e$** 以及**当前累计瓶颈 $\max b_e$**；
 2. **可采纳启发式下界**：以从宿节点反向计算的纯加和距离 $\sum a_e$ 作为剩余代价下界 $h(v)$（由于任意完整路径的瓶颈项只增不减且非负，加和下界严格不高估真实混合代价，从而保证依次弹出的目标状态严格按 $C^{\rm BTRDR}_n$ 升序排列）；

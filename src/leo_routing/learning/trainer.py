@@ -41,6 +41,13 @@ from .graph import (
     compute_endpoint_avail_ratios,
 )
 from .hetero_model import build_actor_critic
+from .local_credit import (
+    VALID_LOCAL_CREDIT_MODES,
+    compute_crossfitted_local_advantages,
+    compute_local_neighbors,
+    compute_rollout_local_stats,
+    extract_flow_state_flags,
+)
 from .rollout import Rollout, continuous_time_gae
 
 LEGACY_HETERO_FLOW_DIM = LEGACY_HETERO_FLOW_DIM_V1
@@ -161,6 +168,11 @@ class TrainConfig:
     # 共享窗口每次续领的物理秒数。默认沿用标称窗口的十分之一，旧配置行为不变。
     # 对具有整秒决策时钟的 Heavy 场景，可配合整数上下限设置为 1 秒，减少跨事件超采。
     shared_window_increment_s: float | None = None
+    # 方案 1：逐流局域子团队优势信用分配（0.0 表示关闭，保持纯团队优势）
+    local_credit_weight: float = 0.0
+    local_credit_mode: str = "terminal_top3"
+    local_credit_decay_rate: float = 0.05
+    local_credit_min_horizon_s: float = 2.0
 
     def __post_init__(self):
         if self.order_mode not in ("random", "arrival", "reverse"):
@@ -323,6 +335,31 @@ class TrainConfig:
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
                 raise ValueError(f"{name} 必须是有限非负数")
+        if (
+            isinstance(self.local_credit_weight, bool)
+            or not isinstance(self.local_credit_weight, (int, float))
+            or not math.isfinite(self.local_credit_weight)
+            or not 0.0 <= float(self.local_credit_weight) <= 1.0
+        ):
+            raise ValueError("local_credit_weight 必须是 [0, 1] 内的有限数值")
+        if self.local_credit_mode not in VALID_LOCAL_CREDIT_MODES:
+            raise ValueError(f"未知 local_credit_mode：{self.local_credit_mode}")
+        if float(self.local_credit_weight) > 0.0 and self.clip_mode != "per_flow":
+            raise ValueError("启用局域信用分配要求 clip_mode == 'per_flow'")
+        if (
+            isinstance(self.local_credit_decay_rate, bool)
+            or not isinstance(self.local_credit_decay_rate, (int, float))
+            or not math.isfinite(self.local_credit_decay_rate)
+            or float(self.local_credit_decay_rate) < 0.0
+        ):
+            raise ValueError("local_credit_decay_rate 必须是有限非负数")
+        if (
+            isinstance(self.local_credit_min_horizon_s, bool)
+            or not isinstance(self.local_credit_min_horizon_s, (int, float))
+            or not math.isfinite(self.local_credit_min_horizon_s)
+            or float(self.local_credit_min_horizon_s) <= 0.0
+        ):
+            raise ValueError("local_credit_min_horizon_s 必须是有限正数")
 
 
 def split_actor_critic_params(
@@ -680,6 +717,12 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
                 started = now
             # 集中 Critic 在抽取排列前读取轮首全网图，自然对均匀排列取期望。
             rollout.values.append(float(model.value(graph)))
+            if float(cfg.local_credit_weight) > 0.0:
+                # 严格在出手前记录轮首可观测直接竞争邻域与流状态标志
+                rollout.step_local_neighbors.append(
+                    compute_local_neighbors(snapshot, mode=cfg.local_credit_mode)
+                )
+                rollout.step_flow_states.append(extract_flow_state_flags(snapshot))
             t_start = perf_counter()
             if timings is not None:
                 timings["sample_critic_s"] += t_start - started
@@ -721,6 +764,12 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
             rollout.flow_samples.append(samples)
             rollout.rewards.append(result.discounted_reward)
             rollout.durations.append(result.duration_s)
+            if float(cfg.local_credit_weight) > 0.0:
+                flow_rew = getattr(result, "flow_discounted_rewards", None)
+                if flow_rew is None:
+                    flow_costs = getattr(result, "flow_costs", None)
+                    flow_rew = {fid: -float(c) for fid, c in flow_costs.items()} if flow_costs else {}
+                rollout.step_flow_rewards.append(dict(flow_rew))
             if result.terminated or result.truncated:
                 raise RuntimeError("持续运行训练器要求环境不在 rollout 内终止或截断")
             rollout.graphs.append(graph)
@@ -811,6 +860,39 @@ def _update(
     else:
         actor_advantages = raw_advantages
 
+    local_sample_advs: list[float] | None = None
+    local_sample_weights: list[float] | None = None
+    local_diag: dict[str, float] = {}
+    if (
+        float(config.local_credit_weight) > 0.0
+        and config.clip_mode == "per_flow"
+        and rollout.step_flow_rewards
+    ):
+        active_fids_per_step = [
+            [
+                int(s.flow_id)
+                for s in samples
+                if not (s.graph is None or int(s.mask.sum()) <= 1)
+            ]
+            for samples in rollout.flow_samples
+        ]
+        if any(active_fids_per_step):
+            rets, feats, horizons = compute_rollout_local_stats(
+                rollout.step_flow_rewards,
+                rollout.durations,
+                rollout.step_local_neighbors,
+                rollout.step_flow_states,
+                active_fids_per_step,
+                decay_rate=float(config.local_credit_decay_rate),
+            )
+            local_sample_advs, local_sample_weights, local_diag = compute_crossfitted_local_advantages(
+                [rets],
+                [feats],
+                [horizons],
+                min_horizon_s=float(config.local_credit_min_horizon_s),
+                local_weight=float(config.local_credit_weight),
+            )
+
     target_var = float(targets.var(unbiased=False)) if targets.numel() > 1 else 0.0
     explained_var = (
         1.0 - float((targets - old_values).var(unbiased=False)) / target_var
@@ -829,6 +911,7 @@ def _update(
         approx_kl_sum = 0.0
         joint_abs_log_ratio_sum = 0.0
         non_empty_events = 0
+        local_cursor = 0
 
         for samples, adv in zip(rollout.flow_samples, actor_advantages):
             k_flows = len(samples)
@@ -844,6 +927,12 @@ def _update(
                         clipped_by_k[str(k_flows)][1] += 1
                     total_flows += 1
                     continue
+                sample_adv = adv
+                if local_sample_advs is not None and local_sample_weights is not None:
+                    eff_w = local_sample_weights[local_cursor]
+                    l_adv = local_sample_advs[local_cursor]
+                    sample_adv = (1.0 - eff_w) * adv + eff_w * adv.new_tensor(l_adv)
+                    local_cursor += 1
                 dist = model.masked_distribution(sample.graph, sample.flow_index, sample.mask)
                 action = torch.tensor(sample.action_index, device=device)
                 new_lp = dist.log_prob(action)
@@ -854,7 +943,7 @@ def _update(
 
                 if config.clip_mode == "per_flow":
                     clipped = ratio.clamp(1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
-                    actor_sum = actor_sum + torch.minimum(ratio * adv, clipped * adv)
+                    actor_sum = actor_sum + torch.minimum(ratio * sample_adv, clipped * sample_adv)
                     is_clipped = int(abs(float(ratio.detach()) - 1.0) > config.clip_epsilon)
                     clipped_flows += is_clipped
                     clipped_by_k[str(k_flows)][0] += is_clipped
@@ -943,6 +1032,10 @@ def _update(
             if rollout.round_decode_ms
             else 0.0
         ),
+        local_credit_baseline_r2=float(local_diag.get("local_baseline_r2", 0.0)),
+        local_credit_adv_std=float(local_diag.get("local_adv_std", 0.0)),
+        local_credit_mean_nbr_size=float(local_diag.get("mean_nbr_size", 0.0)),
+        local_credit_mean_eff_weight=float(local_diag.get("mean_eff_local_weight", 0.0)),
     )
     return last_diag
 

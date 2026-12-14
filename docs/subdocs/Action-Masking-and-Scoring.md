@@ -1,6 +1,6 @@
 # 可变动作空间、加性注意力打分（式(31)）与物理动作掩码（式(32)）
 
-本文拆解论文 [v12 大纲](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md) 第 IV-E 节及第 V-C 节的动作生成细节：为什么不能用普通定长分类头选路、**加性注意力打分器（式(31)）**如何处理可变候选路径数、**物理动作掩码（式(32)）**如何实现零约束违例，以及**仅剩保持动作 $\mathsf h$ 与冻结掩码重算**的梯度避坑要点。
+本文拆解论文 [v13 大纲](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md) 第 IV-C 节及第 V-D 节的动作生成细节：为什么不能用普通定长分类头选路、**加性注意力打分器（式(31)）**如何处理可变候选路径数、**物理动作掩码（式(32)）**如何实现零约束违例，以及**仅剩保持动作 $\mathsf h$ 与冻结掩码重算**的梯度避坑要点。
 
 > [!NOTE]
 > **一句话理解本篇**

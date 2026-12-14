@@ -774,6 +774,10 @@ class PackedRollout:
     # 可训练（多于 1 个合法动作）Actor 样本数与逐事件原始流数 K_e，供跳过零梯度样本后严格还原统计口径
     active_flows: int = 0
     event_total_k: list[int] = field(default_factory=list)
+    # 方案 1 逐流局域子团队信用统计量（与 active_samples 一一对应，默认空列表兼容旧包）
+    sample_local_returns: list[float] = field(default_factory=list)
+    sample_local_features: list[tuple[float, ...]] = field(default_factory=list)
+    sample_local_horizons: list[float] = field(default_factory=list)
 
 
 def resolve_chunk_limits(
@@ -826,6 +830,7 @@ def pack_rollout_for_ipc(
     max_demands_per_chunk: int | None = None,
     skip_forced: bool = True,
     include_actor_chunks: bool = True,
+    local_credit_decay_rate: float = 0.05,
 ) -> PackedRollout:
     """在采样进程内完成 Critic/Actor 分块超图合并并剥离无用/零梯度样本，大幅降低 Pipe 反序列化与 GPU 算力开销。"""
     max_demands = (
@@ -839,6 +844,7 @@ def pack_rollout_for_ipc(
         max_demands_per_chunk=max_demands,
     )
     active_samples: list = []
+    active_flow_ids_per_step: list[list[int]] = []
     event_sample_ranges: list[tuple[int, int]] = []
     event_total_k: list[int] = []
     total_flows = 0
@@ -851,6 +857,7 @@ def pack_rollout_for_ipc(
         event_total_k.append(len(samples))
         total_flows += len(samples)
         s_start = len(active_samples)
+        step_active_fids: list[int] = []
         for s in samples:
             total_cand += s.total_candidates
             masked_cand += s.masked_candidates
@@ -861,7 +868,27 @@ def pack_rollout_for_ipc(
             seq_sum += s.distinct_node_sequences
             if not skip_forced or is_trainable_actor_sample(s):
                 active_samples.append(s)
+                step_active_fids.append(int(s.flow_id))
+        active_flow_ids_per_step.append(step_active_fids)
         event_sample_ranges.append((s_start, len(active_samples)))
+
+    sample_local_returns: list[float] = []
+    sample_local_features: list[tuple[float, ...]] = []
+    sample_local_horizons: list[float] = []
+    if getattr(rollout, "step_flow_rewards", None):
+        from .local_credit import compute_rollout_local_stats
+
+        sample_local_returns, sample_local_features, sample_local_horizons = (
+            compute_rollout_local_stats(
+                rollout.step_flow_rewards,
+                rollout.durations,
+                rollout.step_local_neighbors,
+                rollout.step_flow_states,
+                active_flow_ids_per_step,
+                decay_rate=float(local_credit_decay_rate),
+            )
+        )
+        assert len(sample_local_returns) == len(active_samples)
 
     if active_samples and include_actor_chunks:
         sample_graphs = [s.graph for s in active_samples]
@@ -912,6 +939,9 @@ def pack_rollout_for_ipc(
         round_decode_ms=list(rollout.round_decode_ms),
         active_flows=len(active_samples),
         event_total_k=event_total_k,
+        sample_local_returns=sample_local_returns,
+        sample_local_features=sample_local_features,
+        sample_local_horizons=sample_local_horizons,
     )
 
 

@@ -64,6 +64,7 @@ from .batching import (
 )
 from .graph import RoundGraphCache, build_hetero_graph, compute_endpoint_avail_ratios
 from .hetero_model import build_actor_critic, extract_local_actor_subgraph
+from .local_credit import compute_crossfitted_local_advantages, compute_rollout_local_stats
 from .rollout import Rollout, continuous_time_gae
 from .trainer import (
     FlowSample,
@@ -1329,6 +1330,7 @@ def _rollout_worker_loop(
                     max_demands_per_chunk=pack_max_demands,
                     skip_forced=cfg.skip_forced_actor_samples,
                     include_actor_chunks=bool(include_actor_chunks),
+                    local_credit_decay_rate=float(cfg.local_credit_decay_rate),
                 )
                 if cfg.arch in _BATCHED_ARCHES
                 else rollout
@@ -2053,12 +2055,81 @@ def update_mappo_from_rollouts(
     non_empty_ev_ids = [idx for idx, k in enumerate(event_total_k) if k > 0]
     non_empty_events = len(non_empty_ev_ids)
     active_non_empty_events = sum(1 for s, e in active_event_ranges if e > s)
+    base_event_advantages = actor_advantages
+    event_equal_scales: torch.Tensor | None = None
     if config.actor_equal_active_event_weight and active_non_empty_events:
         # 降低同一事件内大量有效流对共享优势的重复计权。保持有效样本总权重，
         # 从而与原配置使用相同量级的学习率；Critic 目标和优势归一化不变。
         multiplicity = actor_advantages.new_tensor([e - s for s, e in active_event_ranges])
         mean_count = active_flows / active_non_empty_events
-        actor_advantages = actor_advantages * (mean_count / multiplicity.clamp_min(1))
+        event_equal_scales = mean_count / multiplicity.clamp_min(1)
+        actor_advantages = actor_advantages * event_equal_scales
+
+    # 预先建立可训练样本到事件/原始轮流数 K_e 的映射，供局域优势混合与分块元信息复用
+    sample_event_idx = [0] * active_flows
+    sample_k_flows = [0] * active_flows
+    for ev_idx, (s_start, s_end) in enumerate(active_event_ranges):
+        k_f = event_total_k[ev_idx]
+        for idx in range(s_start, s_end):
+            sample_event_idx[idx] = ev_idx
+            sample_k_flows[idx] = k_f
+
+    # 方案 1：计算跨轨迹交叉拟合的逐流局域子团队优势，并与未等权团队优势按剩余窗口混合
+    sample_adv: torch.Tensor | None = None
+    local_diag: dict[str, float] = {}
+    if (
+        float(getattr(config, "local_credit_weight", 0.0)) > 0.0
+        and config.clip_mode == "per_flow"
+        and active_flows > 0
+        and update_actor
+    ):
+        if is_packed:
+            per_r_rets = [r.sample_local_returns for r in rollouts]  # type: ignore[union-attr]
+            per_r_feats = [r.sample_local_features for r in rollouts]  # type: ignore[union-attr]
+            per_r_hors = [r.sample_local_horizons for r in rollouts]  # type: ignore[union-attr]
+        else:
+            per_r_rets = []
+            per_r_feats = []
+            per_r_hors = []
+            for r in rollouts:
+                assert isinstance(r, Rollout)
+                if getattr(r, "step_flow_rewards", None):
+                    r_active_fids = [
+                        [
+                            int(s.flow_id)
+                            for s in ev_samples
+                            if (not skip_forced or is_trainable_actor_sample(s))
+                        ]
+                        for ev_samples in r.flow_samples
+                    ]
+                    r_rets, r_feats, r_hors = compute_rollout_local_stats(
+                        r.step_flow_rewards,
+                        r.durations,
+                        r.step_local_neighbors,
+                        r.step_flow_states,
+                        r_active_fids,
+                        decay_rate=float(config.local_credit_decay_rate),
+                    )
+                else:
+                    r_rets, r_feats, r_hors = [], [], []
+                per_r_rets.append(r_rets)
+                per_r_feats.append(r_feats)
+                per_r_hors.append(r_hors)
+        if sum(len(x) for x in per_r_rets) == active_flows:
+            local_advs, eff_weights, local_diag = compute_crossfitted_local_advantages(
+                per_r_rets,
+                per_r_feats,
+                per_r_hors,
+                min_horizon_s=float(config.local_credit_min_horizon_s),
+                local_weight=float(config.local_credit_weight),
+            )
+            sample_ev_t = torch.tensor(sample_event_idx, dtype=torch.long, device=device)
+            local_adv_t = torch.tensor(local_advs, dtype=torch.float32, device=device)
+            eff_w_t = torch.tensor(eff_weights, dtype=torch.float32, device=device)
+            # 先按未等权事件优势与逐流局域优势混合，再统一施加事件等权倍率
+            sample_adv = (1.0 - eff_w_t) * base_event_advantages[sample_ev_t] + eff_w_t * local_adv_t
+            if event_equal_scales is not None:
+                sample_adv = sample_adv * event_equal_scales[sample_ev_t]
 
     # 计算被跳过的唯一合法动作（零梯度）样本在 Actor 损失与按流数统计中的精确常数补偿
     forced_clip_k_counts: dict[str, int] = defaultdict(int)
@@ -2190,15 +2261,7 @@ def update_mappo_from_rollouts(
             critic_chunk_slices.append((ev_cursor, ev_cursor + n_sub))
             ev_cursor += n_sub
 
-        # 预先建立可训练样本到事件/原始轮流数 K_e/旧对数概率的映射，供分块梯度累积复用
-        sample_event_idx = [0] * active_flows
-        sample_k_flows = [0] * active_flows
-        for ev_idx, (s_start, s_end) in enumerate(active_event_ranges):
-            k_f = event_total_k[ev_idx]
-            for idx in range(s_start, s_end):
-                sample_event_idx[idx] = ev_idx
-                sample_k_flows[idx] = k_f
-
+        # 预先建立分块与旧对数概率的索引映射，供分块梯度累积复用
         actor_chunk_meta: list[dict] = []
         if update_actor and actor_chunks:
             for start, end in actor_spans:
@@ -2222,7 +2285,7 @@ def update_mappo_from_rollouts(
                     actor_chunk_meta.append({
                         "ev_idx": ev_idx_t,
                         "old_lp": old_lp_t,
-                        "adv": actor_advantages[ev_idx_t],
+                        "adv": (sample_adv[start:end] if sample_adv is not None else actor_advantages[ev_idx_t]),
                         "n_flows": n_flows_chunk,
                         "clip_k_labels": sample_k_flows[start:end],
                     })
@@ -2592,6 +2655,10 @@ def update_mappo_from_rollouts(
                     if active_non_empty_events > 0
                     else 0.0
                 ),
+                "local_credit_baseline_r2": float(local_diag.get("local_baseline_r2", 0.0)),
+                "local_credit_adv_std": float(local_diag.get("local_adv_std", 0.0)),
+                "local_credit_mean_nbr_size": float(local_diag.get("mean_nbr_size", 0.0)),
+                "local_credit_mean_eff_weight": float(local_diag.get("mean_eff_local_weight", 0.0)),
             }
             if epoch_callback:
                 epoch_callback(epoch_index + 1)
@@ -2748,6 +2815,10 @@ def update_mappo_from_rollouts(
                     if active_non_empty_events > 0
                     else 0.0
                 ),
+                "local_credit_baseline_r2": float(local_diag.get("local_baseline_r2", 0.0)),
+                "local_credit_adv_std": float(local_diag.get("local_adv_std", 0.0)),
+                "local_credit_mean_nbr_size": float(local_diag.get("mean_nbr_size", 0.0)),
+                "local_credit_mean_eff_weight": float(local_diag.get("mean_eff_local_weight", 0.0)),
             }
 
             if epoch_callback:

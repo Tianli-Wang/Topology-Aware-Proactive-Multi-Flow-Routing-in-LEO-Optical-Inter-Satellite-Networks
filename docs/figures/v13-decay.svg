@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 362" width="960" height="362"><title>同一物理时长下，事件数量如何影响权重？</title><rect width="960" height="362" fill="#f7fafc"/><g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<text x="30" y="38" fill="#193149" font-size="24" font-weight="700" text-anchor="start">同一物理时长下，事件数量如何影响权重？</text>
+<text x="30" y="70" fill="#435c70" font-size="16" font-weight="400" text-anchor="start">固定时长 10 s  /  折扣率 0.01 每秒  /  事件衰减 0.95 或时间衰减率 0.05 每秒</text>
+<text x="30" y="104" fill="#527196" font-size="16" font-weight="600" text-anchor="start">■  按事件衰减</text>
+<text x="275" y="104" fill="#007b70" font-size="16" font-weight="600" text-anchor="start">■  按秒衰减</text>
+<path d="M28 124H932" stroke="#d9e4ec"/>
+<text x="30" y="166" fill="#193149" font-size="18" font-weight="400" text-anchor="start">10 个间隔</text>
+<rect x="270" y="138.0" width="505.6422804376606" height="18" rx="3" fill="#527196"/>
+<text x="785.6422804376606" y="153.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">0.542</text>
+<rect x="270" y="164.0" width="512.2241936877581" height="18" rx="3" fill="#007b70"/>
+<text x="792.2241936877581" y="179.0" fill="#007b70" font-size="17" font-weight="600" text-anchor="start">0.549</text>
+<path d="M28 196H932" stroke="#d9e4ec"/>
+<text x="30" y="238" fill="#193149" font-size="18" font-weight="400" text-anchor="start">50 个间隔</text>
+<rect x="270" y="210.0" width="64.98117990954042" height="18" rx="3" fill="#527196"/>
+<text x="344.9811799095404" y="225.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">0.070</text>
+<rect x="270" y="236.0" width="512.2241936877581" height="18" rx="3" fill="#007b70"/>
+<text x="792.2241936877581" y="251.0" fill="#007b70" font-size="17" font-weight="600" text-anchor="start">0.549</text>
+<path d="M28 268H932" stroke="#d9e4ec"/>
+<text x="30" y="310" fill="#193149" font-size="18" font-weight="400" text-anchor="start">100 个间隔</text>
+<rect x="270" y="282.0" width="4.999975281591236" height="18" rx="3" fill="#527196"/>
+<text x="284.9999752815912" y="297.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">0.005</text>
+<rect x="270" y="308.0" width="512.2241936877581" height="18" rx="3" fill="#007b70"/>
+<text x="792.2241936877581" y="323.0" fill="#007b70" font-size="17" font-weight="600" text-anchor="start">0.549</text>
+<path d="M270 124V344" stroke="#8aa0b3"/></g></svg>

@@ -29,6 +29,9 @@ class StepResult:
     duration_s: float = 0.0
     decision_triggers: tuple[str, ...] = ()
     discounted_reward: float | None = None
+    # 逐流物理成本与连续时间折扣奖励（仅在 step() 局部变量内记账，不改变环境持久状态）
+    flow_costs: dict[int, float] | None = None
+    flow_discounted_rewards: dict[int, float] | None = None
 
 
 class RoutingEnv:
@@ -113,6 +116,7 @@ class RoutingEnv:
         self.capacity_slot_seconds = 0.0
         self._events = dict.fromkeys(self.totals, 0)
         self._unnecessary_switches = 0
+        self._step_flow_switches: Counter[int] = Counter()
         # 统计“确有切换需求时，在旧路失效前备路及时就绪 vs 旧路断时未就绪”次数（支撑机制三对比）
         self.handover_timely_ready = 0
         self.handover_missed_expiry = 0
@@ -508,6 +512,8 @@ class RoutingEnv:
         if flow.service_path is not None and path != flow.service_path:
             if not self._is_necessary_proactive_switch(flow):
                 self._unnecessary_switches += 1
+                if hasattr(self, "_step_flow_switches"):
+                    self._step_flow_switches[fid] += 1
             self._count("switches")
         flow.service_path = service
         flow.target_path = path
@@ -620,11 +626,17 @@ class RoutingEnv:
         released = self.config.event_driven and sum(self._slot_counts().values()) < slots_before
         return should_decide or bool(failed) or released
 
-    def _integrate(self, duration: float, integrals: dict[str, float]) -> None:
+    def _integrate(
+        self,
+        duration: float,
+        integrals: dict[str, float],
+        flow_costs: dict[int, float] | None = None,
+    ) -> None:
         """在没有离散事件的开区间内推进数据/PAT，并积分服务成本。
 
         内置 ContactPlan 距离分段常数，传播时延积分精确。自定义连续变化的
         distance 接口时采用区间中点求积，若要求更高精度需增加几何积分事件。
+        当传入 flow_costs 时，同步按全局成本权重累加每条流在本子区间的加权物理成本。
         """
         if self.integration_observer is not None and duration > 0:
             # 诊断只读取结算前的真实服务状态，与中断成本使用同一积分区间。
@@ -637,12 +649,16 @@ class RoutingEnv:
             if self.channel_slots is not None:
                 self.capacity_slot_seconds += duration * len(self._occupied) * self.channel_slots
         midpoint = self.time + duration / 2
+        weights = self.config.weights
         for flow in self.flows.values():
             if flow.service_path:
                 latency = sum(self.geometry.distance(e, midpoint) for e in flow.service_path) / self.config.light_speed
                 self.propagation_seconds_integral += duration * latency
                 latency += len(flow.service_path) * self.config.relay_processing_s
-                integrals["latency"] += duration * latency / self.config.latency_reference
+                lat_unit = duration * latency / self.config.latency_reference
+                integrals["latency"] += lat_unit
+                if flow_costs is not None and duration > 0:
+                    flow_costs[flow.id] = flow_costs.get(flow.id, 0.0) + lat_unit * weights.latency
                 self.service_seconds += duration
                 self.latency_seconds_integral += duration * latency
                 # 用事件时长判断恰好完成，避免大 bit 数与浮点时间相乘后
@@ -656,10 +672,14 @@ class RoutingEnv:
             elif flow.ever_served:
                 integrals["interruption"] += duration
                 self.interruption_seconds += duration
+                if flow_costs is not None and duration > 0:
+                    flow_costs[flow.id] = flow_costs.get(flow.id, 0.0) + duration * weights.interruption
             else:
                 integrals["waiting"] += duration
                 self.waiting_seconds += duration
                 self.flow_waiting_seconds[flow.id] += duration
+                if flow_costs is not None and duration > 0:
+                    flow_costs[flow.id] = flow_costs.get(flow.id, 0.0) + duration * weights.waiting
         for edge in self._occupied:
             link = self.links[edge]
             if link.status == LinkStatus.PAT:
@@ -986,6 +1006,8 @@ class RoutingEnv:
             ):
                 if not self._is_necessary_proactive_switch(old):
                     self._unnecessary_switches += 1
+                    if hasattr(self, "_step_flow_switches"):
+                        self._step_flow_switches[fid] += 1
                 self._count("switches")
             old.service_path, old.target_path = service, target
         self._cleanup()
@@ -1004,6 +1026,7 @@ class RoutingEnv:
         start = self.time
         self._events = dict.fromkeys(self.totals, 0)
         self._unnecessary_switches = 0
+        self._step_flow_switches = Counter()
         self._settle()
         if order is None:
             self._execute(actions)
@@ -1018,6 +1041,10 @@ class RoutingEnv:
             self._register_arrivals()
         integrals = dict.fromkeys(("waiting", "interruption", "latency"), 0.0)
         discounted_cost = 0.0
+        scale = 1.0 if event_mode else self.config.delta_t
+        inv_scale = 1.0 / scale
+        step_flow_costs: dict[int, float] = defaultdict(float)
+        step_flow_disc_costs: dict[int, float] = defaultdict(float)
         triggers: tuple[str, ...] = ()
         while not triggers:
             next_geometry = self.geometry.next_event(self.time)
@@ -1034,7 +1061,11 @@ class RoutingEnv:
             next_time = min(times)
             duration = next_time - self.time
             before = integrals.copy() if discount_rate is not None else None
-            self._integrate(duration, integrals)
+            sub_flow_costs: dict[int, float] = {}
+            self._integrate(duration, integrals, sub_flow_costs)
+            if duration > 0 and sub_flow_costs:
+                for fid, c in sub_flow_costs.items():
+                    step_flow_costs[fid] += c * inv_scale
             if before is not None and duration > 0:
                 # 在事件区间使用与服务积分同一中点成本率；分段常数时所得折扣积分精确。
                 x = discount_rate * duration
@@ -1043,6 +1074,8 @@ class RoutingEnv:
                     (integrals[name] - before[name]) * getattr(self.config.weights, name)
                     for name in integrals
                 )
+                for fid, c in sub_flow_costs.items():
+                    step_flow_disc_costs[fid] += factor * c
             self.time = next_time
 
             # 到边界时先结算半开区间中已经传完的流和同刻几何变化。随后
@@ -1063,7 +1096,6 @@ class RoutingEnv:
         self.step_index += 1
         weights = self.config.weights
         # v9 按真实物理秒累计成本。固定模式的等长区间沿用原有奖励尺度。
-        scale = 1.0 if event_mode else self.config.delta_t
         components = {name: value / scale * getattr(weights, name) for name, value in integrals.items()}
         for name, event in (("rejection", "rejections"), ("switch", "switches"), ("pat_start", "pat_starts"), ("invalid", "invalid")):
             count = (
@@ -1073,12 +1105,21 @@ class RoutingEnv:
             )
             components[name] = getattr(weights, name) * count
             discounted_cost += components[name]
+        if weights.switch != 0.0 and self._step_flow_switches:
+            for fid, cnt in self._step_flow_switches.items():
+                sw_cost = weights.switch * cnt
+                step_flow_costs[fid] += sw_cost
+                if discount_rate is not None:
+                    step_flow_disc_costs[fid] += sw_cost
         cost = sum(components.values())
         self.total_cost += cost
         self.assert_invariants()
         return StepResult(self.observe(), -cost, cost, components, self._events.copy(),
                           duration_s=self.time - start, decision_triggers=triggers,
-                          discounted_reward=-discounted_cost if discount_rate is not None else None)
+                          discounted_reward=-discounted_cost if discount_rate is not None else None,
+                          flow_costs=dict(step_flow_costs),
+                          flow_discounted_rewards=({fid: -c for fid, c in step_flow_disc_costs.items()}
+                                                   if discount_rate is not None else None))
 
     def advance_for_compute_delay(
         self,

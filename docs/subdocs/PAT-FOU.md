@@ -6,7 +6,7 @@
 > **一句话理解 PAT 与 FOU**
 > 卫星激光通信的波束极窄（微弧度量级，好比在数千公里外用手电筒照中一枚硬币）。建链前终端必须先在不确定区域（FOU）内逐点扫描捕获对端光束；**轨道位置误差、平台姿态抖动和星间高速相对转动**决定了不确定区域有多大，从而直接决定了建链耗时的随机分布与失败风险。
 >
-> **关联大纲**：[v12 论文大纲](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md) 第 II-A、II-C、VI-A 节。
+> **关联大纲**：[v13 论文大纲](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md) 第 II-A、II-C、VI-A 节。
 
 ---
 
@@ -28,9 +28,9 @@ $$
 
 ---
 
-## 二、视场不确定度（FOU）角方差模型（式(6)）
+## 二、视场不确定度（FOU）角方差模型（式(9)）
 
-大纲式(6)采用各向同性 FOU 模型，将初始指向误差的角方差建模为三项独立随机误差的方差叠加：
+大纲式(9)采用各向同性 FOU 模型，将初始指向误差的角方差建模为三项独立随机误差的方差叠加：
 
 $$
 \sigma^2_{{\rm FOU},e} = \sigma_{\rm att}^2 + \Big(\frac{\sigma_{\rm pos}}{d_e}\Big)^2 + (\tau_{\rm servo}\,\omega_e)^2.
@@ -95,17 +95,17 @@ $$
 
 ---
 
-## 五、多跳并行建链与路径窗口就绪概率（式(13)–(14)）
+## 五、多跳并行建链与路径窗口就绪概率（式(10)–(11)）
 
-对一条包含未激活物理边集合 $\mathcal B_P$ 的端口绑定候选路径 $\widetilde P$，各跳端到端位于不同物理边上，因此可**并行同时启动 PAT**。整条路径能否在断链前成功通车受限于两重约束：
+沿用第 II-C 节定义，令 $\mathcal B_P$ 为路径 $P$ 的未激活跳集合。单跳成功时 $T_e^{\rm ready}=T_e^{\rm rem}$，重试耗尽时取正无穷。并行建链的整路就绪时间为
 
 1. **木桶效应（最慢一跳决定就绪时刻）**：
-   $$T_P^{\rm ready} = \max_{e \in \mathcal B_P} T_e^{\rm rem}.$$
+   $$T_P^{\rm ready} = \max_{e \in \mathcal B_P} T_e^{\rm ready}.$$
 2. **窗口寿命上限（全跳必须在路径断链前捕获成功）**：
    路径最早几何失效时长为 $T_P^{\rm vis} = \min_{e \in \widetilde P} T_e^{\rm vis}$，窗口内成功就绪事件定义为：
    $$G_P = \{\forall e \in \mathcal B_P,\ J_e = \mathrm{succ}\} \cap \{T_P^{\rm ready} < T_P^{\rm vis}\}.$$
 
-在各跳捕获过程条件独立的设定下，最大值小于 $T_P^{\rm vis}$ 等价于所有未激活边均小于 $T_P^{\rm vis}$，因此路径级条件就绪概率可解析分解为各跳条件概率的乘积（大纲式(14)）：
+在各跳捕获过程条件独立的设定下，最大值小于 $T_P^{\rm vis}$ 等价于所有未激活边均小于 $T_P^{\rm vis}$，因此路径级条件就绪概率可解析分解为各跳条件概率的乘积（大纲式(11)）：
 
 $$
 p_P = \Pr(G_P \mid S_n, \widetilde P) = \prod_{e \in \mathcal B_P} \Pr\!\left(J_e = \mathrm{succ},\ T_e^{\rm rem} < T_P^{\rm vis} \mid \mathcal I_e^{\rm PAT}\right).

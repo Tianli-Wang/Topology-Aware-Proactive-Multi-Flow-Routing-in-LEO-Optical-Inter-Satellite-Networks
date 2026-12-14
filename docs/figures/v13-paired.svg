@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 578" width="960" height="578"><title>10 秒窗等权组合相对行为克隆的成本率差</title><rect width="960" height="578" fill="#f7fafc"/><g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<text x="30" y="38" fill="#193149" font-size="24" font-weight="700" text-anchor="start">10 秒窗等权组合相对行为克隆的成本率差</text>
+<text x="30" y="70" fill="#435c70" font-size="16" font-weight="400" text-anchor="start">每条轨迹 300 s  /  差值 = 10 秒窗等权组合 − 行为克隆  /  竖线为零点</text>
+<text x="30" y="104" fill="#007b70" font-size="16" font-weight="600" text-anchor="start">■  成本降低</text>
+<text x="275" y="104" fill="#bb5029" font-size="16" font-weight="600" text-anchor="start">■  成本升高</text>
+<path d="M28 124H932" stroke="#d9e4ec"/>
+<text x="30" y="166" fill="#193149" font-size="18" font-weight="400" text-anchor="start">业务种子  501</text>
+<rect x="250.6261575351112" y="151" width="417.3738424648888" height="18" rx="3" fill="#007b70"/>
+<text x="240.6261575351112" y="166" fill="#007b70" font-size="17" font-weight="600" text-anchor="end">-4.42</text>
+<path d="M28 196H932" stroke="#d9e4ec"/>
+<text x="30" y="238" fill="#193149" font-size="18" font-weight="400" text-anchor="start">业务种子  502</text>
+<rect x="668" y="223" width="78.97527857427954" height="18" rx="3" fill="#bb5029"/>
+<text x="756.9752785742795" y="238" fill="#bb5029" font-size="17" font-weight="600" text-anchor="start">+0.84</text>
+<path d="M28 268H932" stroke="#d9e4ec"/>
+<text x="30" y="310" fill="#193149" font-size="18" font-weight="400" text-anchor="start">业务种子  503</text>
+<rect x="592.1725427702515" y="295" width="75.82745722974848" height="18" rx="3" fill="#007b70"/>
+<text x="582.1725427702515" y="310" fill="#007b70" font-size="17" font-weight="600" text-anchor="end">-0.80</text>
+<path d="M28 340H932" stroke="#d9e4ec"/>
+<text x="30" y="382" fill="#193149" font-size="18" font-weight="400" text-anchor="start">业务种子  504</text>
+<rect x="547.8571449331578" y="367" width="120.14285506684226" height="18" rx="3" fill="#007b70"/>
+<text x="537.8571449331578" y="382" fill="#007b70" font-size="17" font-weight="600" text-anchor="end">-1.27</text>
+<path d="M28 412H932" stroke="#d9e4ec"/>
+<text x="30" y="454" fill="#193149" font-size="18" font-weight="400" text-anchor="start">业务种子  505</text>
+<rect x="350.42315549869085" y="439" width="317.57684450130915" height="18" rx="3" fill="#007b70"/>
+<text x="340.42315549869085" y="454" fill="#007b70" font-size="17" font-weight="600" text-anchor="end">-3.36</text>
+<path d="M28 484H932" stroke="#d9e4ec"/>
+<text x="30" y="526" fill="#193149" font-size="18" font-weight="400" text-anchor="start">业务种子  506</text>
+<rect x="651.8059671858422" y="511" width="16.194032814157868" height="18" rx="3" fill="#007b70"/>
+<text x="641.8059671858422" y="526" fill="#007b70" font-size="17" font-weight="600" text-anchor="end">-0.17</text>
+<path d="M668 124V560" stroke="#8aa0b3"/></g></svg>

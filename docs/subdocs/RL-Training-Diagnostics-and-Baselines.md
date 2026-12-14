@@ -1,6 +1,6 @@
 # MARL 训练实战避坑、诊断指标与架构对照（E4 / Gate 2 指南）
 
-本文面向准备动手实现或调试 **GNN–MAPPO（R3）** 的研究者，整理大纲 [v12](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md) 第 V-C 节与第 VI-D–E 节中最关键的**超参数词典**、**优势标准化经典陷阱**、**训练曲线排查清单**、**E4 四大决策架构对比**，以及 **Gate 2 两流玩具环境验收方法论**。
+本文面向准备动手实现或调试 **GNN–MAPPO（R3）** 的研究者，整理大纲 [v13](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md) 第 V-D–E 节与第 VI-G–H 节中最关键的**超参数词典**、**优势标准化经典陷阱**、**训练曲线排查清单**、**E4 四大决策架构对比**，以及 **Gate 2 两流玩具环境验收方法论**。
 
 > [!NOTE]
 > **一句话理解本篇**

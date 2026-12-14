@@ -6,7 +6,7 @@ Bellman 方程的核心思想，是将“从当前状态出发的长期价值”
 
 > [!NOTE]
 > **本文定位**
-> 本文为 [v12 大纲](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md) 的配套推导与阅读笔记，将全部关键公式直接展开说明（文中具体数值均为教学演算示例），涵盖三条主线：
+> 本文为 [v13 大纲](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md) 的配套推导与阅读笔记，将全部关键公式直接展开说明（文中具体数值均为教学演算示例），涵盖三条主线：
 > - **长期平均成本最优框架**：用于稳态理论分析与主动切换边界推导；
 > - **连续物理时间折扣框架**：用于主线 MAPPO 训练与 GAE 优势估计；
 > - **固定策略平均奖励框架**：用于 E6 平均奖励对照实验。

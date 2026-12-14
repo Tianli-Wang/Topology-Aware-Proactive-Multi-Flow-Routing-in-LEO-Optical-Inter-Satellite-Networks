@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 362" width="960" height="362"><title>每秒钟采集的有效决策数</title><rect width="960" height="362" fill="#f7fafc"/><g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<text x="30" y="38" fill="#193149" font-size="24" font-weight="700" text-anchor="start">每秒钟采集的有效决策数</text>
+<text x="30" y="70" fill="#435c70" font-size="16" font-weight="400" text-anchor="start">Heavy  /  固定策略  /  64 个并行环境  /  两个种子各三批</text>
+<text x="30" y="104" fill="#527196" font-size="16" font-weight="600" text-anchor="start">■  有效决策数 / 墙钟秒</text>
+<path d="M28 124H932" stroke="#d9e4ec"/>
+<text x="30" y="166" fill="#193149" font-size="18" font-weight="400" text-anchor="start">固定 10 秒窗</text>
+<rect x="270" y="138.0" width="359.68370488042524" height="18" rx="3" fill="#527196"/>
+<text x="639.6837048804252" y="153.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">10,277</text>
+<path d="M28 196H932" stroke="#d9e4ec"/>
+<text x="30" y="238" fill="#193149" font-size="18" font-weight="400" text-anchor="start">上一批预测</text>
+<rect x="270" y="210.0" width="338.91114029896477" height="18" rx="3" fill="#527196"/>
+<text x="618.9111402989647" y="225.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">9,683</text>
+<path d="M28 268H932" stroke="#d9e4ec"/>
+<text x="30" y="310" fill="#193149" font-size="18" font-weight="400" text-anchor="start">批内共享预算</text>
+<rect x="270" y="282.0" width="528.503208761116" height="18" rx="3" fill="#527196"/>
+<text x="808.503208761116" y="297.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">15,100</text>
+<path d="M270 124V344" stroke="#8aa0b3"/></g></svg>

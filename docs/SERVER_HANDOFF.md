@@ -82,7 +82,7 @@ GPU_ID=0 NUMA_NODE=0 WORKERS=24 bash scripts/run_phase3_server.sh medium
 ## 5. 关键文档与代码索引
 
 - 工作区全局约定与 Git/测试规范：`AGENTS.md`
-- 论文最新研究大纲与实验矩阵：`docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md`
+- 论文最新研究大纲与实验矩阵：`docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md`
 - C++17 BTRDR 核心：`setup.py`、`src/leo_routing/core/btrdr_search.cpp`、`src/leo_routing/core/candidates.py`
 - 星座共享内存表：`src/leo_routing/scenario/mega_constellation.py`（`SharedWalkerGeometryTable`）
 - 并行训练与 600s 评测汇总：`src/leo_routing/learning/parallel.py`

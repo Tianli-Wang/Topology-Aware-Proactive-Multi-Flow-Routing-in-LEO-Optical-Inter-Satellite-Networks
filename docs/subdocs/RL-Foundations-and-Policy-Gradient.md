@@ -6,7 +6,7 @@
 > **一句话理解强化学习**
 > 与有“标准答案标签”的监督学习不同，强化学习没有老师提前告诉你“每条流该走哪条路”；它让路由器先试着做决策、观察全网接下来几十秒发生的等待与中断成本，然后**把“让全网更省流秒”的决策概率调高，把“拖累全网拥堵”的决策概率调低**。
 >
-> **关联大纲**：[v12 论文大纲](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md) 第 III、IV、V 节。
+> **关联大纲**：[v13 论文大纲](../Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md) 第 III、IV、V 节。
 >
 > **RL / GNN 推荐学习路线图**：
 > 1. **零基础入门（本篇）** $\rightarrow$ [Actor–Critic 与策略梯度](RL-Foundations-and-Policy-Gradient.md)

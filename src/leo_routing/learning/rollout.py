@@ -29,6 +29,10 @@ class Rollout:
     interruption_cost_sum: float = 0.0
     latency_cost_sum: float = 0.0
     non_exempt_switch_penalty_sum: float = 0.0
+    # 方案 1 逐流局域子团队信用采样缓存（仅在 local_credit_weight > 0 时填充）
+    step_flow_rewards: list[dict[int, float]] = field(default_factory=list)
+    step_local_neighbors: list[dict[int, frozenset[int]]] = field(default_factory=list)
+    step_flow_states: list[dict[int, tuple[int, int, int, int]]] = field(default_factory=list)
 
 
 def continuous_time_gae(

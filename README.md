@@ -2,7 +2,7 @@
 
 [RL Training Studio](webui/README.md) 提供真实 MAPPO 训练控制、实验监控、检查点及配对评估，并包含本机与服务器启动说明。
 
-这是新论文的可运行研究框架，已对齐 [v12 研究大纲](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md) 完成连续时间 RL 训练环境与双通路异构图策略配置，提供“可预测几何（含可选 $J_2$ 摄动与大气余量）→ 随机到达 → BTRDR Top-8 候选 → FOU–PAT/终端/容量事件推进 → 双通路异构图 GNN–MAPPO 逐流选路 → 连续物理时间 GAE 与 PPO 更新”的完整闭环。
+这是新论文的可运行研究框架，已对齐 [v13 研究大纲](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md) 完成连续时间 RL 训练环境与双通路异构图策略配置，提供“可预测几何（含可选 $J_2$ 摄动与大气余量）→ 随机到达 → BTRDR Top-8 候选 → FOU–PAT/终端/容量事件推进 → 双通路异构图 GNN–MAPPO 逐流选路 → 连续物理时间 GAE 与 PPO 更新”的完整闭环。
 
 - **Gate 2 两流验收训练（$\delta=2\text{ s}, q=6\text{ s}, d=5\text{ s}$）**：
   ```powershell
@@ -132,7 +132,7 @@ python -m leo_routing build-constellation --output outputs/constellation_small
 
 ## 与论文模型的对应关系
 
-当前论文主稿为[研究大纲 v12](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v12.md)。v11 的固定到达顺序稿见 Git 提交 `db71731`，v10 集中式策略见 `21c1b0a`，v9 见 `93bf45d`。v8 可在 `6385117` 中查阅，v7、SCI v2 和合并稿可在 `2c63cd0` 中查阅。
+当前论文主稿为[研究大纲 v13](docs/Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md)。v11 的固定到达顺序稿见 Git 提交 `db71731`，v10 集中式策略见 `21c1b0a`，v9 见 `93bf45d`。v8 可在 `6385117` 中查阅，v7、SCI v2 和合并稿可在 `2c63cd0` 中查阅。
 
 事件模式下可用 `python -m leo_routing train --config <事件模式配置> --order-mode random --order-seed 17` 运行 v12 顺序原型。设置 `--order-mode arrival` 或 `reverse` 可做固定顺序对照。用 `evaluate --checkpoint <检查点> --order-seed <排列种子>` 可在同一业务种子下换用独立排列种子。原型实现逐流物理掩码、采样快照回放和物理时间折扣，图编码使用完整图重算。论文双通路局部观测和完整实验矩阵仍需验证。
 

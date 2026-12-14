@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 434" width="960" height="434"><title>哪些动作更容易选对？</title><rect width="960" height="434" fill="#f7fafc"/><g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<text x="30" y="38" fill="#193149" font-size="24" font-weight="700" text-anchor="start">哪些动作更容易选对？</text>
+<text x="30" y="70" fill="#435c70" font-size="16" font-weight="400" text-anchor="start">四项受控任务  /  正确率（%）  /  各行标明评估项数</text>
+<text x="30" y="104" fill="#527196" font-size="16" font-weight="600" text-anchor="start">■  基础结构</text>
+<text x="275" y="104" fill="#007b70" font-size="16" font-weight="600" text-anchor="start">■  完整结构</text>
+<path d="M28 124H932" stroke="#d9e4ec"/>
+<text x="30" y="166" fill="#193149" font-size="18" font-weight="400" text-anchor="start">替代路径  n=18</text>
+<rect x="270" y="138.0" width="560.0" height="18" rx="3" fill="#527196"/>
+<text x="840.0" y="153.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">100.0</text>
+<rect x="270" y="164.0" width="560.0" height="18" rx="3" fill="#007b70"/>
+<text x="840.0" y="179.0" fill="#007b70" font-size="17" font-weight="600" text-anchor="start">100.0</text>
+<path d="M28 196H932" stroke="#d9e4ec"/>
+<text x="30" y="238" fill="#193149" font-size="18" font-weight="400" text-anchor="start">长路径瓶颈  n=18</text>
+<rect x="270" y="210.0" width="466.66666666666674" height="18" rx="3" fill="#527196"/>
+<text x="746.6666666666667" y="225.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">83.3</text>
+<rect x="270" y="236.0" width="560.0" height="18" rx="3" fill="#007b70"/>
+<text x="840.0" y="251.0" fill="#007b70" font-size="17" font-weight="600" text-anchor="start">100.0</text>
+<path d="M28 268H932" stroke="#d9e4ec"/>
+<text x="30" y="310" fill="#193149" font-size="18" font-weight="400" text-anchor="start">保持或取消  n=15</text>
+<rect x="270" y="282.0" width="336.0" height="18" rx="3" fill="#527196"/>
+<text x="616.0" y="297.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">60.0</text>
+<rect x="270" y="308.0" width="560.0" height="18" rx="3" fill="#007b70"/>
+<text x="840.0" y="323.0" fill="#007b70" font-size="17" font-weight="600" text-anchor="start">100.0</text>
+<path d="M28 340H932" stroke="#d9e4ec"/>
+<text x="30" y="382" fill="#193149" font-size="18" font-weight="400" text-anchor="start">保持或改路  n=15</text>
+<rect x="270" y="354.0" width="560.0" height="18" rx="3" fill="#527196"/>
+<text x="840.0" y="369.0" fill="#527196" font-size="17" font-weight="600" text-anchor="start">100.0</text>
+<rect x="270" y="380.0" width="560.0" height="18" rx="3" fill="#007b70"/>
+<text x="840.0" y="395.0" fill="#007b70" font-size="17" font-weight="600" text-anchor="start">100.0</text>
+<path d="M270 124V416" stroke="#8aa0b3"/></g></svg>
