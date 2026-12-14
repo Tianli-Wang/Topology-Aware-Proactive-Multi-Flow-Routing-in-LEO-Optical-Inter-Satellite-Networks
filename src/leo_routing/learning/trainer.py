@@ -503,6 +503,38 @@ def _is_safe_stable_keep(
     return min_life > float(safe_keep_min_life_s) or rem_tx <= min_life
 
 
+def _select_action_index(
+    distribution,
+    *,
+    deterministic: bool,
+    enable_hierarchical_head: bool,
+    has_cancel: bool,
+) -> torch.Tensor:
+    """根据策略类别选择采样或确定性贪心动作；对分层动作头执行两阶段分层贪心解码。
+
+    分层策略将动作分解为“动作大类 (KEEP / CANCEL / ROUTE)”与“具体候选路径”；
+    若在确定性评估下直接对展平向量做 argmax，M 条候选路径会将 ROUTE 总概率均摊为 1/M，
+    致使 P(ROUTE)=70% 时单条路径概率仅 8.75% 而不敌 KEEP 的 30%。两阶段贪心先比
+    P(ROUTE)=sum_{p} P(p) 与 P(KEEP)/P(CANCEL)，确认切入 ROUTE 后再选路径内部最优槽位。
+    """
+    if not deterministic:
+        return distribution.sample()
+    if not enable_hierarchical_head:
+        return distribution.probs.argmax()
+
+    probs = distribution.probs
+    r_start = 2 if has_cancel else 1
+    p_keep = probs[0]
+    p_cancel = probs[1] if (has_cancel and probs.shape[0] > 1) else probs.new_tensor(-1.0)
+    has_routes = probs.shape[0] > r_start
+    p_route = probs[r_start:].sum() if has_routes else probs.new_tensor(-1.0)
+    if has_routes and float(p_route) > 0.0 and (p_route >= p_keep) and (p_route >= p_cancel):
+        return probs[r_start:].argmax() + r_start
+    if has_cancel and (p_cancel > p_keep):
+        return torch.tensor(1, device=probs.device, dtype=torch.long)
+    return torch.tensor(0, device=probs.device, dtype=torch.long)
+
+
 def _btrdr_ref_action_index(
     snapshot,
     fid: int,
@@ -692,7 +724,12 @@ def sample_round(
                     graph, sample_flow_index, mask, _is_local=True, **dist_kwargs
                 )
             )
-            choice = distribution.probs.argmax() if deterministic else distribution.sample()
+            choice = _select_action_index(
+                distribution,
+                deterministic=deterministic,
+                enable_hierarchical_head=bool(getattr(model, "enable_hierarchical_head", False)),
+                has_cancel=bool(initial_graph.has_cancel[index]),
+            )
             action_index = int(choice)
             old_log_prob = float(distribution.log_prob(choice).detach())
         else:
@@ -719,7 +756,12 @@ def sample_round(
                 if btrdr_residual_prior != 0.0
                 else model.masked_distribution(graph, index, mask, **dist_kwargs)
             )
-            choice = distribution.probs.argmax() if deterministic else distribution.sample()
+            choice = _select_action_index(
+                distribution,
+                deterministic=deterministic,
+                enable_hierarchical_head=bool(getattr(model, "enable_hierarchical_head", False)),
+                has_cancel=bool(initial_graph.has_cancel[index]),
+            )
             action_index = int(choice)
             old_log_prob = float(distribution.log_prob(choice).detach())
 

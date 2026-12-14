@@ -782,3 +782,29 @@ def test_hierarchical_head_invariance_equivalence_and_grad():
     assert model.actor_peer_head.linear.weight.grad is not None
     assert float(model.actor_peer_head.linear.weight.grad.abs().sum().item()) > 0.0
 
+
+def test_hierarchical_two_stage_greedy_decoding():
+    """验证分层动作头确定性评估执行两阶段分层贪心，消除 M 路均摊压死 ROUTE 的缺陷。"""
+    from torch.distributions import Categorical
+    from leo_routing.learning.trainer import _select_action_index
+
+    # 1) has_cancel=False: KEEP=0.30, 8 条 ROUTE 合计 0.70 (其中槽位 3 为 0.095 略高于其余 0.086428...)
+    probs_a = torch.tensor([0.30, 0.0864285, 0.0864285, 0.095, 0.0864285, 0.0864285, 0.0864285, 0.0864285, 0.086429])
+    dist_a = Categorical(probs=probs_a)
+    # 旧平面 argmax 会误选 KEEP (0)；新两阶段分层贪心先判 P(ROUTE)=0.70 > 0.30 再选最优 ROUTE 槽位 3
+    assert int(_select_action_index(dist_a, deterministic=True, enable_hierarchical_head=False, has_cancel=False)) == 0
+    assert int(_select_action_index(dist_a, deterministic=True, enable_hierarchical_head=True, has_cancel=False)) == 3
+
+    # 2) has_cancel=True: KEEP=0.25, CANCEL=0.35, 3 条 ROUTE 合计 0.40 -> 应选最高 ROUTE 槽位 4
+    dist_b = Categorical(probs=torch.tensor([0.25, 0.35, 0.12, 0.10, 0.18]))
+    assert int(_select_action_index(dist_b, deterministic=True, enable_hierarchical_head=True, has_cancel=True)) == 4
+
+    # 3) has_cancel=True 且 P(CANCEL)=0.55 最大 -> 应选 CANCEL (1)
+    dist_c = Categorical(probs=torch.tensor([0.20, 0.55, 0.10, 0.15]))
+    assert int(_select_action_index(dist_c, deterministic=True, enable_hierarchical_head=True, has_cancel=True)) == 1
+
+    # 4) P(KEEP)=0.80 > P(ROUTE)=0.20 -> 保持稳定不乱切，选 KEEP (0)
+    dist_d = Categorical(probs=torch.tensor([0.80, 0.12, 0.08]))
+    assert int(_select_action_index(dist_d, deterministic=True, enable_hierarchical_head=True, has_cancel=False)) == 0
+
+
