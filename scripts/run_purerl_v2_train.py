@@ -79,6 +79,11 @@ def build_purerl_v2_config(
                 "enable_hierarchical_head": True,
                 "train_switch_weight": float(switch_weight),
                 "train_switch_exempt_proactive_s": 10.0,
+                # 注意：无稳态掩码时每事件约 45 条非强迫流（轨道 1 仅 ~2–3 条），
+                # parallel.py 按事件对各流熵求和（ent ~ 8-10 nat），因此熵系数需按流数比例下调约 25 倍，
+                # 防止 0.01 * H (~0.10) 压过 PPO 策略梯度 (~0.008) 而反推模型走向全员乱切高熵态。
+                "entropy_coefficient": 0.0004,
+                "entropy_coefficient_final": 0.00005,
             }
         )
     else:
