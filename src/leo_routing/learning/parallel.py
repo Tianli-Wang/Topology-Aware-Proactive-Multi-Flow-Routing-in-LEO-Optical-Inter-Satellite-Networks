@@ -1265,6 +1265,9 @@ def _rollout_worker_loop(
             enable_unified_head=cfg.enable_unified_head,
             enable_critic_comp_readout=cfg.enable_critic_comp_readout,
             enable_peer_opp_head=cfg.enable_peer_opp_head,
+            peer_opp_dim=cfg.peer_opp_dim,
+            center_expiring_peer_opp=cfg.center_expiring_peer_opp,
+            enable_hierarchical_head=cfg.enable_hierarchical_head,
         ).to("cpu")
         model.eval()
         order_rng = random.Random(worker_order_seed)
@@ -1744,6 +1747,9 @@ class ParallelRolloutPool:
                         enable_unified_head=self.config.enable_unified_head,
                         enable_critic_comp_readout=self.config.enable_critic_comp_readout,
                         enable_peer_opp_head=self.config.enable_peer_opp_head,
+                        peer_opp_dim=self.config.peer_opp_dim,
+                        center_expiring_peer_opp=self.config.center_expiring_peer_opp,
+                        enable_hierarchical_head=self.config.enable_hierarchical_head,
                     ).to("cpu")
                     self._single_model.eval()
                 self._single_model.load_state_dict(req.single_state_cpu)
@@ -2976,6 +2982,9 @@ def train_parallel_mappo(
             enable_unified_head=config.enable_unified_head,
             enable_critic_comp_readout=config.enable_critic_comp_readout,
             enable_peer_opp_head=config.enable_peer_opp_head,
+            peer_opp_dim=config.peer_opp_dim,
+            center_expiring_peer_opp=config.center_expiring_peer_opp,
+            enable_hierarchical_head=config.enable_hierarchical_head,
         ).to(device)
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (
@@ -3447,10 +3456,17 @@ def train_parallel_mappo(
                     if peer_head is not None
                     else 0.0
                 )
+                hier_bias_param = getattr(model, "actor_hier_route_bias", None)
                 metrics.update(
                     update=update_index + 1,
                     reset_env_every_updates=config.reset_env_every_updates,
                     init_keep_logit_bias=float(config.init_keep_logit_bias),
+                    enable_hierarchical_head=bool(config.enable_hierarchical_head),
+                    hier_route_bias=(
+                        [float(x) for x in hier_bias_param.detach().cpu().tolist()]
+                        if hier_bias_param is not None
+                        else None
+                    ),
                     cur_entropy_coef=cur_ent_coef,
                     cur_actor_lr=cur_actor_lr,
                     cur_actor_encoder_lr=cur_encoder_lr,
@@ -3731,6 +3747,9 @@ def _eval_single_seed_with_env(
             order_seed=order_seed,
             device="cpu",
         )
+        # 允许统一对比口径在评估期显式覆写稳态保持掩码（不修改原始检查点文件）
+        if "safe_keep_min_life_s" in policy_spec and hasattr(policy, "safe_keep_min_life_s"):
+            policy.safe_keep_min_life_s = policy_spec["safe_keep_min_life_s"]
     else:
         raise ValueError(f"未知评测策略类型：{kind}")
 
@@ -3905,6 +3924,10 @@ def _eval_single_seed_with_env(
         "completion_rate": float(env_sum["completion_rate"]),
         "total_cost": float(total_cost),
         "cost_per_physical_second": float(total_cost / time_s) if time_s > 0.0 else 0.0,
+        "switch_cost": float(comp_totals.get("switch", 0.0)),
+        "qos_cost_per_physical_second": (
+            float((total_cost - comp_totals.get("switch", 0.0)) / time_s) if time_s > 0.0 else 0.0
+        ),
         "waiting_flow_seconds": float(env_sum["waiting_flow_seconds"]),
         "interruption_flow_seconds": float(env_sum["interruption_flow_seconds"]),
         "early_rank_wait_s": float(rank_wait_bins["early"]),
@@ -4105,6 +4128,8 @@ def evaluate_methods_parallel(
         "completion_rate",
         "total_cost",
         "cost_per_physical_second",
+        "switch_cost",
+        "qos_cost_per_physical_second",
         "waiting_flow_seconds",
         "interruption_flow_seconds",
         "early_rank_wait_s",

@@ -50,8 +50,9 @@ class PeerOppResidualHead(nn.Module):
 
     def __init__(self, in_dim: int = PEER_OPP_DIM, hidden_dim: int = 16):
         super().__init__()
-        self.linear = nn.Linear(in_dim, 1, bias=False)
-        hidden = nn.Linear(in_dim, hidden_dim, bias=False)
+        self.in_dim = int(in_dim)
+        self.linear = nn.Linear(self.in_dim, 1, bias=False)
+        hidden = nn.Linear(self.in_dim, hidden_dim, bias=False)
         nn.init.kaiming_normal_(hidden.weight, a=0.1, nonlinearity="leaky_relu")
         out = nn.Linear(hidden_dim, 1, bias=False)
         self.mlp = nn.Sequential(hidden, nn.LeakyReLU(0.1), out)
@@ -854,6 +855,10 @@ class HeteroFlowActorCritic(nn.Module):
         enable_unified_head: bool = True,
         enable_critic_comp_readout: bool = True,
         enable_peer_opp_head: bool = False,
+        peer_opp_dim: int = PEER_OPP_DIM,
+        center_expiring_peer_opp: bool = False,
+        enable_hierarchical_head: bool = False,
+        hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5),
     ):
         super().__init__()
         if arch not in ("r3_hetero", "r2_attention"):
@@ -869,6 +874,9 @@ class HeteroFlowActorCritic(nn.Module):
         self.enable_unified_head = enable_unified_head
         self.enable_critic_comp_readout = enable_critic_comp_readout
         self.enable_peer_opp_head = bool(enable_peer_opp_head)
+        self.peer_opp_dim = int(peer_opp_dim)
+        self.center_expiring_peer_opp = bool(center_expiring_peer_opp)
+        self.enable_hierarchical_head = bool(enable_hierarchical_head)
 
         if arch == "r3_hetero":
             self.actor_encoder = HeteroDualPathEncoder(
@@ -942,8 +950,15 @@ class HeteroFlowActorCritic(nn.Module):
 
         # 因果同伴机会成本零初始化残差头（actor_ 前缀自动归入 Actor 参数组并获全速学习率）
         self.actor_peer_head: PeerOppResidualHead | None = (
-            PeerOppResidualHead(PEER_OPP_DIM, hidden_dim=16)
+            PeerOppResidualHead(self.peer_opp_dim, hidden_dim=16)
             if self.enable_peer_opp_head
+            else None
+        )
+        # 分层动作概率分解头：以 4 维分状态可学习路由偏置 b_regime 配合 -log(|V_R|) 常数偏移，
+        # 使 P(ROUTE | s_i) = sigmoid(b_regime + delta_base) 与候选路径数量完全解耦，零改动复用 C++17 主干
+        self.actor_hier_route_bias: nn.Parameter | None = (
+            nn.Parameter(torch.tensor(hier_route_bias_init, dtype=torch.float32))
+            if self.enable_hierarchical_head
             else None
         )
 
@@ -1276,11 +1291,97 @@ class HeteroFlowActorCritic(nn.Module):
             # 在基线参考动作槽注入先验偏置 β0，实现基线引导的残差策略分布
             logits = logits.clone()
             logits[prior_slot] = logits[prior_slot] + float(prior_bonus)
-        if self.actor_peer_head is not None and peer_opp_features is not None:
-            logits = logits + self.actor_peer_head(
-                peer_opp_features.to(device=device, dtype=logits.dtype)
-            )
+        logits = apply_peer_and_hierarchical_logits(
+            self,
+            logits,
+            mask,
+            bool(graph.has_cancel[flow_index]),
+            graph.flow_features[flow_index],
+            peer_opp_features,
+        )
         return Categorical(logits=logits.masked_fill(~mask.to(device), -torch.inf))
+
+
+def apply_peer_and_hierarchical_logits(
+    model: HeteroFlowActorCritic,
+    logits: torch.Tensor,
+    mask: torch.Tensor,
+    has_cancel: bool | torch.Tensor,
+    flow_feat: torch.Tensor | None,
+    peer_opp_features: torch.Tensor | None,
+) -> torch.Tensor:
+    """在单流推理与合批前向间共享的残差修正入口：同伴机会成本临期去均值与分层动作偏置。"""
+    if model.actor_peer_head is None and not model.enable_hierarchical_head:
+        return logits
+    squeeze_out = logits.ndim == 1
+    logits_b = logits.unsqueeze(0) if squeeze_out else logits
+    dev = logits_b.device
+    dt = logits_b.dtype
+    batch_sz, num_acts = logits_b.shape
+
+    mask_b = (mask.unsqueeze(0) if mask.ndim == 1 else mask).to(dev)
+    if isinstance(has_cancel, bool):
+        has_cancel_b = torch.full((batch_sz,), has_cancel, dtype=torch.bool, device=dev)
+    else:
+        hc_t = has_cancel.to(dev, dtype=torch.bool)
+        has_cancel_b = hc_t.unsqueeze(0) if hc_t.ndim == 0 else hc_t
+
+    slot_idx = torch.arange(num_acts, device=dev).unsqueeze(0)
+    route_start = torch.where(has_cancel_b, 2, 1).unsqueeze(1)
+    valid_route_mask = mask_b & (slot_idx >= route_start)
+
+    peer_t: torch.Tensor | None = None
+    if peer_opp_features is not None:
+        peer_t = (
+            peer_opp_features.unsqueeze(0) if peer_opp_features.ndim == 2 else peer_opp_features
+        ).to(device=dev, dtype=dt)
+
+    if model.actor_peer_head is not None and peer_t is not None:
+        feat_in = peer_t[..., : model.actor_peer_head.in_dim]
+        peer_res = model.actor_peer_head(feat_in)
+        # 严格清零无效或填充槽位的残差，避免污染去均值统计或反向传播
+        peer_res = torch.where(mask_b, peer_res, peer_res.new_zeros(()))
+        if model.center_expiring_peer_opp and peer_t.shape[-1] >= 6:
+            # 仅对临期流的合法 ROUTE 候选减去均值：保留候选路径间的相对优劣，
+            # 同时恒保证均值归零，绝不整体压低预切换概率把临期流劝退回 KEEP。
+            exp_route_mask = (peer_t[..., 5] > 0.5) & valid_route_mask
+            exp_cnt = exp_route_mask.sum(dim=-1, keepdim=True)
+            exp_mean = (peer_res * exp_route_mask).sum(dim=-1, keepdim=True) / exp_cnt.clamp(min=1)
+            peer_res = torch.where(exp_route_mask, peer_res - exp_mean, peer_res)
+        logits_b = logits_b + peer_res
+
+    if model.enable_hierarchical_head and model.actor_hier_route_bias is not None:
+        if flow_feat is None:
+            raise ValueError("启用分层动作头时需要提供 flow_feat")
+        x_f = (flow_feat.unsqueeze(0) if flow_feat.ndim == 1 else flow_feat).to(device=dev)
+        has_srv = x_f[:, 5] > 0.5
+        has_tar = x_f[:, 7] > 0.5
+        if peer_t is not None and peer_t.shape[-1] >= 6:
+            is_expiring = ((peer_t[..., 5] > 0.5) & valid_route_mask).any(dim=-1)
+        else:
+            is_expiring = (x_f[:, 10] <= (10.0 / 300.0)) & (
+                torch.expm1(x_f[:, 2].clamp(min=0.0)) > x_f[:, 10] * 300.0
+            )
+        # 按当前业务流物理态划分为 4 类（0=稳态在服，1=临期预切，2=待接入/中断，3=已有目标在建）
+        regime = torch.where(
+            has_tar,
+            torch.full((batch_sz,), 3, dtype=torch.long, device=dev),
+            torch.where(
+                ~has_srv,
+                torch.full((batch_sz,), 2, dtype=torch.long, device=dev),
+                torch.where(
+                    is_expiring,
+                    torch.ones((batch_sz,), dtype=torch.long, device=dev),
+                    torch.zeros((batch_sz,), dtype=torch.long, device=dev),
+                ),
+            ),
+        )
+        n_valid_routes = valid_route_mask.sum(dim=-1, keepdim=True).clamp(min=1)
+        hier_bias = model.actor_hier_route_bias[regime].to(device=dev, dtype=dt).unsqueeze(1)
+        hier_shift = hier_bias - torch.log(n_valid_routes.to(dt))
+        logits_b = torch.where(valid_route_mask, logits_b + hier_shift, logits_b)
+
+    return logits_b.squeeze(0) if squeeze_out else logits_b
 
 
 def extract_local_actor_subgraph(
@@ -1406,6 +1507,10 @@ def build_actor_critic(
     enable_unified_head: bool = True,
     enable_critic_comp_readout: bool = True,
     enable_peer_opp_head: bool = False,
+    peer_opp_dim: int = PEER_OPP_DIM,
+    center_expiring_peer_opp: bool = False,
+    enable_hierarchical_head: bool = False,
+    hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5),
 ) -> HeteroFlowActorCritic:
     """统一模型工厂：按架构名创建 R3 双通路异构图或 R2 无关系注意力图模型。"""
     if arch not in ("r3_hetero", "r2_attention"):
@@ -1420,4 +1525,8 @@ def build_actor_critic(
         enable_unified_head=enable_unified_head,
         enable_critic_comp_readout=enable_critic_comp_readout,
         enable_peer_opp_head=enable_peer_opp_head,
+        peer_opp_dim=peer_opp_dim,
+        center_expiring_peer_opp=center_expiring_peer_opp,
+        enable_hierarchical_head=enable_hierarchical_head,
+        hier_route_bias_init=hier_route_bias_init,
     )

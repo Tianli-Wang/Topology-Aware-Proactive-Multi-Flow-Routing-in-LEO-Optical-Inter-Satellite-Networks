@@ -18,6 +18,7 @@ from .hetero_model import (
     HeteroFlowActorCritic,
     _distinct_port_competitor_counts,
     _scatter_mean,
+    apply_peer_and_hierarchical_logits,
 )
 from .peer_opp import PEER_OPP_DIM
 
@@ -510,14 +511,15 @@ def _merge_actor_chunks(
 
     first_non_null_peer = next((p for _, _, p in peer_opp_raw if p is not None), None)
     if first_non_null_peer is not None:
+        peer_dim = int(first_non_null_peer.shape[-1])
         peer_opp_parts: list[torch.Tensor] = []
         for n_sub_i, m_act_i, p_t in peer_opp_raw:
             if p_t is None:
                 peer_opp_parts.append(
-                    first_non_null_peer.new_zeros((n_sub_i, merged_max_actions, PEER_OPP_DIM))
+                    first_non_null_peer.new_zeros((n_sub_i, merged_max_actions, peer_dim))
                 )
             elif m_act_i < merged_max_actions:
-                # 对 (n_sub, m_act, 5) 在动作槽维右补零：F.pad 从最后一维向前配对
+                # 对 (n_sub, m_act, D) 在动作槽维右补零：F.pad 从最后一维向前配对
                 peer_opp_parts.append(
                     torch.nn.functional.pad(
                         p_t, (0, 0, 0, merged_max_actions - m_act_i), value=0.0
@@ -671,8 +673,16 @@ def _prepare_actor_chunks_cpu(
         max_actions = max(int(s.mask.shape[0]) for s in sub)
         masks_pad = torch.zeros((n_sub, max_actions), dtype=torch.bool)
         has_peer_opp = any(getattr(s, "peer_opp_features", None) is not None for s in sub)
+        peer_opp_dim = max(
+            (
+                int(s.peer_opp_features.shape[1])
+                for s in sub
+                if getattr(s, "peer_opp_features", None) is not None
+            ),
+            default=PEER_OPP_DIM,
+        )
         peer_opp_pad = (
-            torch.zeros((n_sub, max_actions, PEER_OPP_DIM), dtype=torch.float32)
+            torch.zeros((n_sub, max_actions, peer_opp_dim), dtype=torch.float32)
             if has_peer_opp
             else None
         )
@@ -693,7 +703,8 @@ def _prepare_actor_chunks_cpu(
                 p_feat = getattr(s, "peer_opp_features", None)
                 if p_feat is not None:
                     f_len = min(m_len, int(p_feat.shape[0]))
-                    peer_opp_pad[i, :f_len] = p_feat[:f_len]
+                    d_len = min(peer_opp_dim, int(p_feat.shape[1]))
+                    peer_opp_pad[i, :f_len, :d_len] = p_feat[:f_len, :d_len]
 
             pa, pb = p_slices[i]
             if pb > pa:
@@ -1058,10 +1069,14 @@ def _forward_actor_chunk_masked_logits(
         if bool(valid_ref.any()):
             rows = valid_ref.nonzero(as_tuple=False).squeeze(-1)
             logits[rows, ref_slots_t[rows]] = logits[rows, ref_slots_t[rows]] + float(prior_bonus)
-    peer_head = getattr(model, "actor_peer_head", None)
-    if peer_head is not None and peer_opp_pad is not None:
-        # 仅在合法路由槽叠加残差（KEEP/CANCEL 及补零位全零输入严格产生 0.0 残差）
-        logits = logits + peer_head(peer_opp_pad.to(device=logits.device, dtype=logits.dtype))
+    logits = apply_peer_and_hierarchical_logits(
+        model,
+        logits,
+        masks_pad,
+        has_cancel_t,
+        bg.flow_features[gf_indices.to(bg.flow_features.device)],
+        peer_opp_pad,
+    )
 
     masked_logits = logits.masked_fill(~masks_pad, -torch.inf)
     return masked_logits, acts_t, masks_pad

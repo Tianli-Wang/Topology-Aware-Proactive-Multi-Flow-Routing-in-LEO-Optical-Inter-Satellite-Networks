@@ -176,6 +176,11 @@ class TrainConfig:
     local_credit_min_horizon_s: float = 2.0
     # Track A：零初始化因果同伴机会成本残差头与 PPO 配方调度开关
     enable_peer_opp_head: bool = False
+    peer_opp_dim: int = 8
+    center_expiring_peer_opp: bool = False
+    peer_expiring_trigger_s: float = 10.0
+    # 分层动作概率分解头：保持大类探索概率与候选路径数量解耦，无硬掩码下消除初始切换风暴
+    enable_hierarchical_head: bool = False
     entropy_coefficient_final: float | None = None
     lr_schedule: str = "constant"
     actor_lr_min_ratio: float = 0.1
@@ -373,6 +378,19 @@ class TrainConfig:
             raise ValueError("local_credit_min_horizon_s 必须是有限正数")
         if not isinstance(self.enable_peer_opp_head, bool):
             raise ValueError("enable_peer_opp_head 必须是布尔值")
+        if isinstance(self.peer_opp_dim, bool) or not isinstance(self.peer_opp_dim, int) or self.peer_opp_dim <= 0:
+            raise ValueError("peer_opp_dim 必须是正整数")
+        if not isinstance(self.center_expiring_peer_opp, bool):
+            raise ValueError("center_expiring_peer_opp 必须是布尔值")
+        if (
+            isinstance(self.peer_expiring_trigger_s, bool)
+            or not isinstance(self.peer_expiring_trigger_s, (int, float))
+            or not math.isfinite(self.peer_expiring_trigger_s)
+            or float(self.peer_expiring_trigger_s) <= 0.0
+        ):
+            raise ValueError("peer_expiring_trigger_s 必须是有限正数")
+        if not isinstance(self.enable_hierarchical_head, bool):
+            raise ValueError("enable_hierarchical_head 必须是布尔值")
         if self.entropy_coefficient_final is not None and (
             isinstance(self.entropy_coefficient_final, bool)
             or not isinstance(self.entropy_coefficient_final, (int, float))
@@ -530,6 +548,7 @@ def sample_round(
     btrdr_residual_prior: float = 0.0,
     btrdr_proactive_trigger_s: float = 5.0,
     safe_keep_min_life_s: float | None = None,
+    peer_expiring_trigger_s: float = 10.0,
 ):
     """按给定轮内顺位逐流生成动作，每步后立即刷新临时资源记录与图消息。"""
     del arch
@@ -595,6 +614,15 @@ def sample_round(
         num_valid = sum(valid_flags)
         # 当唯一合法动作且处于确定性评估或无需保存强迫样本子图时，直接走无推理快路径
         forced = num_valid == 1 and (deterministic or not save_forced_graph)
+        need_peer_opp = (
+            getattr(model, "enable_peer_opp_head", False)
+            or getattr(model, "enable_hierarchical_head", False)
+        )
+        peer_in_dim = (
+            int(model.actor_peer_head.in_dim)
+            if getattr(model, "actor_peer_head", None) is not None
+            else 8
+        )
         peer_opp = (
             compute_peer_opp_features(
                 env,
@@ -605,8 +633,10 @@ def sample_round(
                 readiness_cache=local_readiness_cache,
                 use_lookahead=use_lookahead,
                 proactive_trigger_s=btrdr_proactive_trigger_s,
+                expiring_trigger_s=peer_expiring_trigger_s,
+                out_dim=peer_in_dim,
             )
-            if (not forced and getattr(model, "enable_peer_opp_head", False))
+            if (not forced and need_peer_opp)
             else None
         )
         graph = initial_graph
@@ -827,6 +857,7 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
                 btrdr_residual_prior=cfg.btrdr_residual_prior,
                 btrdr_proactive_trigger_s=cfg.btrdr_proactive_trigger_s,
                 safe_keep_min_life_s=cfg.safe_keep_min_life_s,
+                peer_expiring_trigger_s=cfg.peer_expiring_trigger_s,
             )
             rollout.round_decode_ms.append((perf_counter() - t_start) * 1000.0)
             started = perf_counter() if timings is not None else 0.0
@@ -1168,6 +1199,9 @@ def train(
             enable_unified_head=config.enable_unified_head,
             enable_critic_comp_readout=config.enable_critic_comp_readout,
             enable_peer_opp_head=config.enable_peer_opp_head,
+            peer_opp_dim=config.peer_opp_dim,
+            center_expiring_peer_opp=config.center_expiring_peer_opp,
+            enable_hierarchical_head=config.enable_hierarchical_head,
         ).to(device)
         if (
             config.init_keep_logit_bias != 0.0
@@ -1291,6 +1325,7 @@ class LoadedPolicy:
         btrdr_residual_prior: float = 0.0,
         btrdr_proactive_trigger_s: float = 5.0,
         safe_keep_min_life_s: float | None = None,
+        peer_expiring_trigger_s: float = 10.0,
     ):
         self.model = model.eval()
         self.allow_rejection = allow_rejection
@@ -1306,6 +1341,7 @@ class LoadedPolicy:
         self.btrdr_residual_prior = float(btrdr_residual_prior)
         self.btrdr_proactive_trigger_s = float(btrdr_proactive_trigger_s)
         self.safe_keep_min_life_s = safe_keep_min_life_s
+        self.peer_expiring_trigger_s = float(peer_expiring_trigger_s)
 
     def decide(self, env, snapshot):
         """生成当前轮的 (order, actions) 决策并更新轮内诊断，便于计入计算时延后校验提交。"""
@@ -1333,6 +1369,7 @@ class LoadedPolicy:
                 btrdr_residual_prior=self.btrdr_residual_prior,
                 btrdr_proactive_trigger_s=self.btrdr_proactive_trigger_s,
                 safe_keep_min_life_s=self.safe_keep_min_life_s,
+                peer_expiring_trigger_s=self.peer_expiring_trigger_s,
             )
         self.last_round_stats = {
             "k_flows": len(samples),
@@ -1565,6 +1602,9 @@ def load_policy(
     state_dict = _migrate_legacy_hetero_state(
         saved["model_state"], config.hidden_dim, arch=config.arch
     )
+    # 兼容历史 5 维同伴头检查点与当前 8 维检查点：从权重矩阵自动推断输入维度
+    peer_w = state_dict.get("actor_peer_head.linear.weight")
+    inferred_peer_dim = int(peer_w.shape[1]) if peer_w is not None else int(config.peer_opp_dim)
     target_device = _resolve_device(device)
     model = build_actor_critic(
         arch=config.arch,
@@ -1576,6 +1616,9 @@ def load_policy(
         enable_unified_head=config.enable_unified_head,
         enable_critic_comp_readout=config.enable_critic_comp_readout,
         enable_peer_opp_head=config.enable_peer_opp_head,
+        peer_opp_dim=inferred_peer_dim,
+        center_expiring_peer_opp=config.center_expiring_peer_opp,
+        enable_hierarchical_head=config.enable_hierarchical_head,
     ).to(target_device)
     model.load_state_dict(state_dict)
     if allow_rejection is None:
@@ -1594,4 +1637,5 @@ def load_policy(
         btrdr_residual_prior=config.btrdr_residual_prior,
         btrdr_proactive_trigger_s=config.btrdr_proactive_trigger_s,
         safe_keep_min_life_s=config.safe_keep_min_life_s,
+        peer_expiring_trigger_s=config.peer_expiring_trigger_s,
     )

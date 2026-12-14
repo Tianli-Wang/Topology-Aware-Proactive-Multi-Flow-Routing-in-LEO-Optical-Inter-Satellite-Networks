@@ -149,9 +149,9 @@ def test_peer_opp_features_contention_vs_detour_and_preview_consistency():
     assert feats[prim_idx, 2].item() > 0.0
     assert feats[prim_idx, 4].item() == pytest.approx(1.0)
 
-    # 无冲突绕行路：own_delta > 0，同伴惩罚全为 0
+    # 无冲突绕行路：own_delta > 0，其余同伴惩罚与临期/解堵特征全为 0
     assert feats[detour_idx, 0].item() > 0.0
-    assert torch.allclose(feats[detour_idx, 1:], torch.zeros((4,)), atol=1e-6)
+    assert torch.allclose(feats[detour_idx, 1:], torch.zeros((PEER_OPP_DIM - 1,)), atol=1e-6)
 
     # 强迫样本（仅 KEEP 合法）必须直接返回全零
     forced_feats = compute_peer_opp_features(env, snap, fid_a, opts_a, [True] + [False] * (len(opts_a) - 1))
@@ -224,7 +224,7 @@ def test_peer_opp_features_contention_vs_detour_and_preview_consistency():
     feats_ex = compute_peer_opp_features(
         env_excl, snap_ex, f_ex1, opts_ex, env_excl.can_preview_actions(snap_ex, f_ex1, opts_ex)
     )
-    assert torch.allclose(feats_ex[1, 1:], torch.zeros((4,)), atol=1e-6)
+    assert torch.allclose(feats_ex[1, 1:], torch.zeros((PEER_OPP_DIM - 1,)), atol=1e-6)
 
 
 def test_peer_opp_batched_and_merged_chunk_equivalence():
@@ -243,7 +243,9 @@ def test_peer_opp_batched_and_merged_chunk_equivalence():
     model = build_actor_critic("r3_hetero", 32, enable_peer_opp_head=True).eval()
     assert model.actor_peer_head is not None
     with torch.no_grad():
-        model.actor_peer_head.linear.weight.copy_(torch.tensor([[0.4, -0.7, -0.5, -0.8, -0.3]]))
+        model.actor_peer_head.linear.weight.copy_(
+            torch.tensor([[0.4, -0.7, -0.5, -0.8, -0.3, 0.25, 0.35, 0.6]])
+        )
         model.actor_peer_head.mlp[2].weight.fill_(0.15)
 
     rollout = collect_rollout(
@@ -575,3 +577,208 @@ def test_purerl_config_validation():
         TrainConfig(init_keep_logit_bias=math.nan)
     with pytest.raises(ValueError):
         TrainConfig(init_keep_logit_bias=True)  # type: ignore[arg-type]
+
+
+def test_peer_opp_8dim_expiring_unblock_and_within_route_centering(tmp_path: Path):
+    """验证 8 维临期紧迫度/让路解堵特征、临期路径内去均值门控与旧 5 维检查点兼容加载。"""
+    from leo_routing.learning.hetero_model import apply_peer_and_hierarchical_logits
+
+    # 1) 构造真实物理过程下的“在服老流让路可解锁受阻新流”场景：
+    # 流 1 于 t=0 走 e_busy (0:0 -> 1:0)，经 2s PAT 在 t=2 成为在服流；
+    # 此时 t=2 流 2 到达且仅有 e_busy 一条直连边，e_busy 仅 1 槽且剩余寿命 6s <= 10s。
+    e_busy = Edge(0, 0, 1, 0)
+    e_alt_a = Edge(0, 1, 1, 1)
+    geom = _ContentionMiniGeometry((e_busy, e_alt_a))
+    geom.lifetime = lambda e, t, h: max(0.0, 8.0 - float(t)) if e == e_busy else float(h)
+    cfg = EnvConfig(
+        event_driven=True,
+        delta_t=1.0,
+        channel_slots=1,
+        pat_duration=2.0,
+        lookahead=30.0,
+        weights=CostWeights(waiting=1.0, interruption=2.0, latency=0.1, rejection=0.0, switch=0.5),
+        max_paths=4,
+        max_hops=2,
+        switch_shaping_exempt_proactive_s=10.0,
+    )
+    flows = [
+        Flow(
+            id=1,
+            source=0,
+            destination=1,
+            arrival_time=0.0,
+            total_data=20.0,
+            remaining_data=20.0,
+            rate=1.0,
+        ),
+        Flow(
+            id=2,
+            source=0,
+            destination=1,
+            arrival_time=2.0,
+            total_data=10.0,
+            remaining_data=10.0,
+            rate=1.0,
+        ),
+    ]
+    env = RoutingEnv(cfg, geom, ScriptedTraffic(flows))
+    env.step({1: Action.route((e_busy,))})
+    res1 = env.step({1: Action.keep()})
+    assert env.time == pytest.approx(2.0, abs=1e-6)
+    snap = res1.snapshot
+    assert snap.flows[1].service_path == (e_busy,)
+    snap = snap.__class__(
+        **{
+            **snap.__dict__,
+            "candidates": {1: [(e_busy,), (e_alt_a,)], 2: [(e_busy,)]},
+        }
+    )
+    opts1 = (Action.keep(), Action.route((e_busy,)), Action.route((e_alt_a,)))
+    valid1 = env.can_preview_actions(snap, 1, opts1)
+    feats8 = compute_peer_opp_features(
+        env, snap, 1, opts1, valid1, proactive_trigger_s=5.0, expiring_trigger_s=10.0, out_dim=8
+    )
+    assert feats8.shape == (3, 8)
+    # KEEP 保持全 0
+    assert torch.allclose(feats8[0], torch.zeros((8,)))
+    # ROUTE 槽均被识别为临期流 (min_life=6 <= 10, rem_tx=20 > 6) -> urgency=0.4
+    assert feats8[1, 5].item() == pytest.approx(1.0)
+    assert feats8[2, 5].item() == pytest.approx(1.0)
+    assert feats8[1, 6].item() == pytest.approx(0.4, abs=1e-5)
+    # 留在 e_busy 解堵为 0；切换到 e_alt_a 释放 e_busy 可立即解锁流 2 -> relief = log1p(1)
+    assert feats8[1, 7].item() == pytest.approx(0.0, abs=1e-6)
+    assert feats8[2, 7].item() == pytest.approx(math.log1p(1.0), abs=1e-5)
+    # 验证 out_dim=5 向后切片截断
+    feats5 = compute_peer_opp_features(
+        env, snap, 1, opts1, valid1, expiring_trigger_s=10.0, out_dim=5
+    )
+    assert torch.allclose(feats5, feats8[:, :5])
+
+    # 2) 验证临期流路径内去均值门控：两合法路由残差均值归零且差值完全保留，KEEP 恒为 0
+    m = build_actor_critic(
+        "r3_hetero", 32, enable_peer_opp_head=True, peer_opp_dim=8, center_expiring_peer_opp=True
+    ).eval()
+    with torch.no_grad():
+        m.actor_peer_head.linear.weight.copy_(torch.tensor([[-1.0, -1.0, 0.0, 0.0, 0.0, -2.0, -1.0, 1.0]]))
+        base_logits = torch.tensor([0.0, 1.0, 1.2])
+        centered_logits = apply_peer_and_hierarchical_logits(
+            m,
+            base_logits,
+            torch.tensor([True, True, True]),
+            False,
+            torch.zeros((20,)),
+            feats8,
+        )
+        raw_res = m.actor_peer_head(feats8)
+    # KEEP 未受影响；两合法 ROUTE 修正后均值为 0（之和为 0），且差值等于 raw_res[2] - raw_res[1]
+    assert centered_logits[0].item() == pytest.approx(0.0, abs=1e-6)
+    delta_routes = centered_logits[1:] - base_logits[1:]
+    assert delta_routes.sum().item() == pytest.approx(0.0, abs=1e-5)
+    assert (delta_routes[1] - delta_routes[0]).item() == pytest.approx(
+        (raw_res[2] - raw_res[1]).item(), abs=1e-5
+    )
+
+    # 3) 验证仅 1 条合法预切换路由时去均值后残差严格归零（绝不拦阻唯一保命路）
+    single_mask = torch.tensor([True, False, True])
+    with torch.no_grad():
+        single_logits = apply_peer_and_hierarchical_logits(
+            m, base_logits, single_mask, False, torch.zeros((20,)), feats8
+        )
+    assert single_logits[2].item() == pytest.approx(base_logits[2].item(), abs=1e-6)
+
+    # 4) 验证旧 5 维 ActorPeerHead 检查点通过 load_policy 自动推断 in_dim=5 严格加载
+    legacy_m = build_actor_critic("r3_hetero", 32, enable_peer_opp_head=True, peer_opp_dim=5)
+    legacy_cfg = TrainConfig(arch="r3_hetero", hidden_dim=32, enable_peer_opp_head=True)
+    legacy_cfg_dict = {k: v for k, v in legacy_cfg.__dict__.items() if k != "peer_opp_dim"}
+    ckpt_p = tmp_path / "legacy_5d.pt"
+    torch.save(
+        {
+            "model_state": {k: v.detach().cpu() for k, v in legacy_m.state_dict().items()},
+            "config": legacy_cfg_dict,
+        },
+        ckpt_p,
+    )
+    pol_loaded = load_policy(ckpt_p, device="cpu")
+    assert pol_loaded.model.actor_peer_head is not None
+    assert pol_loaded.model.actor_peer_head.in_dim == 5
+
+
+def test_hierarchical_head_invariance_equivalence_and_grad():
+    """验证分层动作头大类概率与候选路径数 M 无关、单样本与合批计算等价且存在端到端梯度。"""
+    from leo_routing.learning.hetero_model import apply_peer_and_hierarchical_logits
+
+    model = build_actor_critic(
+        "r3_hetero",
+        32,
+        enable_peer_opp_head=True,
+        peer_opp_dim=8,
+        center_expiring_peer_opp=True,
+        enable_hierarchical_head=True,
+        hier_route_bias_init=(-3.5, 1.5, 2.0, -2.5),
+    ).eval()
+    assert model.actor_hier_route_bias is not None
+
+    # 对称基础 logits=0 下，无论 M=1 还是 M=7，稳态流 (regime=0) P(ROUTE) 均精确等于 sigmoid(-3.5)
+    expected_p_stable = 1.0 / (1.0 + math.exp(3.5))
+    x_f_stable = torch.zeros((20,), dtype=torch.float32)
+    x_f_stable[5] = 1.0
+    x_f_stable[10] = 0.5
+    with torch.no_grad():
+        for m_routes in (1, 3, 7):
+            a_len = 1 + m_routes
+            logits_0 = torch.zeros((a_len,), dtype=torch.float32)
+            mask = torch.ones((a_len,), dtype=torch.bool)
+            out = apply_peer_and_hierarchical_logits(
+                model, logits_0, mask, False, x_f_stable, torch.zeros((a_len, 8))
+            )
+            probs = out.softmax(dim=-1)
+            assert probs[1:].sum().item() == pytest.approx(expected_p_stable, abs=1e-5)
+
+    # 验证双边随机/真实拓扑上 sample_round + _forward_actor_chunk_masked_logits 严格数值一致且反传梯度非零
+    default_env, geom, traffic, _ = make_two_flow_contention_scenario(
+        7, {"mode": "handover_contention", "primary_pat_s": 2.0, "delta_s": 2.0, "backup_d_s": 5.0}
+    )
+    env = RoutingEnv(default_env, geom, traffic)
+    with torch.no_grad():
+        model.actor_peer_head.linear.weight.fill_(0.2)
+        model.actor_peer_head.mlp[2].weight.fill_(0.1)
+    rollout = collect_rollout(
+        env,
+        model,
+        6,
+        TrainConfig(
+            rollout_steps=6,
+            hidden_dim=32,
+            enable_peer_opp_head=True,
+            peer_opp_dim=8,
+            center_expiring_peer_opp=True,
+            enable_hierarchical_head=True,
+        ),
+    )
+    flat_samples = [
+        s for ev in rollout.flow_samples for s in ev if int(s.mask.sum()) > 1
+    ]
+    assert flat_samples
+    chunks = _prepare_actor_chunks_cpu(flat_samples, chunk_size=32)
+    with torch.no_grad():
+        merged_logits, _, _ = _forward_actor_chunk_masked_logits(model, chunks[0])
+        merged_lp = merged_logits.log_softmax(dim=-1)
+        for row_i, s in enumerate(flat_samples):
+            dist_s = model.masked_distribution(
+                s.graph, s.flow_index, s.mask, peer_opp_features=s.peer_opp_features
+            )
+            m_len = int(s.mask.shape[0])
+            assert torch.allclose(merged_lp[row_i, :m_len][s.mask], dist_s.logits[s.mask], atol=1e-5)
+
+    # 校验梯度能顺利回传到 actor_hier_route_bias 与 actor_peer_head
+    model.train()
+    actor_params, _ = split_actor_critic_params(model)
+    assert id(model.actor_hier_route_bias) in {id(p) for p in actor_params}
+    logits_tr, acts_t, _ = _forward_actor_chunk_masked_logits(model, chunks[0])
+    loss = -logits_tr.log_softmax(dim=-1).gather(1, acts_t.unsqueeze(1)).mean()
+    loss.backward()
+    assert model.actor_hier_route_bias.grad is not None
+    assert float(model.actor_hier_route_bias.grad.abs().sum().item()) > 0.0
+    assert model.actor_peer_head.linear.weight.grad is not None
+    assert float(model.actor_peer_head.linear.weight.grad.abs().sum().item()) > 0.0
+
