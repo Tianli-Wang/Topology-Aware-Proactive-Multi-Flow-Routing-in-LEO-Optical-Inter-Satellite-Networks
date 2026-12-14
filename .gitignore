@@ -19,3 +19,5 @@ myPapers/
 workingPaper/
 docs/figures/Gemini_Generated_Image_*.jpg
 node_modules/
+# WorkBuddy 本地状态（会话记忆、自动化执行记录等）仅供本机使用，不纳入版本库。
+.workbuddy/
