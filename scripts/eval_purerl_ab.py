@@ -40,6 +40,63 @@ def _ckpt_path(run_dir: Path, step: int, final_step: int) -> Path:
     return run_dir / ("checkpoint.pt" if step == final_step else f"update-{step:04d}.pt")
 
 
+def _summary_by_method(summary_rows) -> dict[str, dict]:
+    """将 evaluate_methods_parallel 返回的 summary 列表转为按方法名索引的字典。"""
+    if isinstance(summary_rows, dict):
+        return dict(summary_rows)
+    return {str(row["method"]): dict(row) for row in summary_rows}
+
+
+def _merge_eval_reports(base_rep: dict, new_rep: dict, method_order: list[str]) -> dict:
+    """合并复用报告与增量验证结果，并严格校验所有方法在每个种子上的到达指纹完全一致。"""
+    new_methods = {str(r["method"]) for r in new_rep.get("summary", ())}
+    merged_runs = [r for r in base_rep.get("runs", ()) if str(r["method"]) not in new_methods]
+    merged_runs.extend(new_rep.get("runs", ()))
+
+    merged_traj = [
+        r for r in base_rep.get("trajectory_means", ()) if str(r["method"]) not in new_methods
+    ]
+    merged_traj.extend(new_rep.get("trajectory_means", ()))
+
+    summary_map = _summary_by_method(base_rep.get("summary", ()))
+    summary_map.update(_summary_by_method(new_rep.get("summary", ())))
+    merged_summary = [summary_map[m] for m in method_order if m in summary_map]
+
+    # 按 (seed, order_seed) 校验所有方法的到达流 SHA256 与方法完整度，防止混用不同配置的旧报告
+    shas_by_key: dict[tuple[int, int], set[str]] = {}
+    methods_by_key: dict[tuple[int, int], set[str]] = {}
+    for r in merged_runs:
+        key = (int(r["seed"]), int(r["order_seed"]))
+        shas_by_key.setdefault(key, set()).add(str(r.get("actual_arrivals_sha256", "")))
+        methods_by_key.setdefault(key, set()).add(str(r["method"]))
+
+    paired_ok = (
+        bool(shas_by_key)
+        and all(len(v) == 1 and "" not in v for v in shas_by_key.values())
+        and all(len(mset) == len(method_order) for mset in methods_by_key.values())
+    )
+    total_invalid = sum(int(r.get("invalid", 0)) for r in merged_runs)
+    return {
+        "paired_arrivals_verified": paired_ok,
+        "strict_until_sha_match": bool(
+            base_rep.get("strict_until_sha_match", False)
+            and new_rep.get("strict_until_sha_match", False)
+        ),
+        "complete_paired_verified": paired_ok,
+        "complete_seeds": list(new_rep.get("complete_seeds") or base_rep.get("complete_seeds", ())),
+        "truncated_seeds": list(
+            new_rep.get("truncated_seeds") or base_rep.get("truncated_seeds", ())
+        ),
+        "needs_rerun_seeds": list(
+            new_rep.get("needs_rerun_seeds") or base_rep.get("needs_rerun_seeds", ())
+        ),
+        "total_invalid": total_invalid,
+        "runs": merged_runs,
+        "trajectory_means": merged_traj,
+        "summary": merged_summary,
+    }
+
+
 def _verify_eval_integrity(rep: dict, until_s: float) -> None:
     """严校验并行闭环评估：到达指纹严格配对、0 非法动作、全部运行足时完成。"""
     if not rep.get("paired_arrivals_verified", False):
@@ -97,28 +154,55 @@ def run_val_stage(args) -> dict:
             arm_tags[arm_name] = tags
             arm_final_paths[arm_name] = str(final_p)
 
-    rep = evaluate_methods_parallel(
-        raw,
-        methods,
-        args.val_seeds,
-        until_s=float(args.until),
-        max_steps=int(args.max_steps),
-        order_seeds=list(args.order_seeds),
-        num_workers=int(args.workers),
-        compute_delay_mode="none",
-        show_progress=True,
-    )
+    if args.reuse_val_report is not None:
+        reused = json.loads(args.reuse_val_report.read_text(encoding="utf-8"))
+        _verify_eval_integrity(reused, float(args.until))
+        reused_summary = _summary_by_method(reused.get("summary", ()))
+        missing_methods = {k: v for k, v in methods.items() if k not in reused_summary}
+        if missing_methods:
+            print(
+                f"[reuse_val] 复用已有 {len(reused_summary)} 个方法报告，仅补跑缺失方法 {list(missing_methods)}...",
+                flush=True,
+            )
+            new_rep = evaluate_methods_parallel(
+                raw,
+                missing_methods,
+                args.val_seeds,
+                until_s=float(args.until),
+                max_steps=int(args.max_steps),
+                order_seeds=list(args.order_seeds),
+                num_workers=int(args.workers),
+                compute_delay_mode="none",
+                show_progress=True,
+            )
+            _verify_eval_integrity(new_rep, float(args.until))
+            rep = _merge_eval_reports(reused, new_rep, list(methods.keys()))
+        else:
+            print(f"[reuse_val] 全部 {len(methods)} 个方法均已在复用报告中完成。", flush=True)
+            rep = reused
+    else:
+        rep = evaluate_methods_parallel(
+            raw,
+            methods,
+            args.val_seeds,
+            until_s=float(args.until),
+            max_steps=int(args.max_steps),
+            order_seeds=list(args.order_seeds),
+            num_workers=int(args.workers),
+            compute_delay_mode="none",
+            show_progress=True,
+        )
     _verify_eval_integrity(rep, float(args.until))
     write_eval_outputs(rep, args.output_dir / "val_eval")
 
-    summary = rep["summary"]
+    summary_map = _summary_by_method(rep["summary"])
     best_by_arm: dict[str, dict] = {}
     for arm_name, tags in arm_tags.items():
-        best_tag = min(tags, key=lambda t: summary[t]["cost_per_physical_second"]["mean"])
+        best_tag = min(tags, key=lambda t: float(summary_map[t]["cost_per_physical_second_mean"]))
         best_by_arm[arm_name] = {
             "best_tag": best_tag,
             "best_path": path_lookup[best_tag],
-            "best_val_cost": summary[best_tag]["cost_per_physical_second"]["mean"],
+            "best_val_cost": float(summary_map[best_tag]["cost_per_physical_second_mean"]),
             "final_path": arm_final_paths[arm_name],
             "all_tags": tags,
         }
@@ -129,7 +213,7 @@ def run_val_stage(args) -> dict:
         "until_s": float(args.until),
         "bc_path": str(args.bc),
         "best_by_arm": best_by_arm,
-        "val_summary": summary,
+        "val_summary": rep["summary"],
     }
     print("[2/2] 写入验证集挑点结果 val_selection.json...", flush=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -374,6 +458,12 @@ def main(argv: list[str] | None = None) -> None:
         "--purerl-checkpoints", type=int, nargs="+", default=[10, 20, 30, 40, 50, 60, 70, 80]
     )
     parser.add_argument("--val-seeds", type=int, nargs="+", default=[301, 302, 303, 304, 305])
+    parser.add_argument(
+        "--reuse-val-report",
+        type=Path,
+        default=None,
+        help="复用已有 main_perf_report.json，仅补跑缺失方法后合并（节省重复慢仿真耗时）",
+    )
     # test 参数
     parser.add_argument("--val-selection", type=Path, default=None)
     parser.add_argument("--test-seeds", type=int, nargs="+", default=list(range(1101, 1121)))

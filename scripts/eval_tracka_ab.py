@@ -43,6 +43,13 @@ def _ckpt_path(run_dir: Path, step: int, final_step: int = 50) -> Path:
     return run_dir / ("checkpoint.pt" if step == final_step else f"update-{step:04d}.pt")
 
 
+def _summary_by_method(summary_rows) -> dict[str, dict]:
+    """将 evaluate_methods_parallel 返回的 summary 列表转为按方法名索引的字典。"""
+    if isinstance(summary_rows, dict):
+        return dict(summary_rows)
+    return {str(row["method"]): dict(row) for row in summary_rows}
+
+
 def _verify_eval_integrity(rep: dict, until_s: float) -> None:
     """严校验并行闭环评估：到达指纹严格配对、0 非法动作、全部运行足时完成。"""
     if not rep.get("paired_arrivals_verified", False):
@@ -88,14 +95,14 @@ def run_val_stage(args) -> dict:
     _verify_eval_integrity(rep, float(args.until))
     write_eval_outputs(rep, args.output_dir / "val_eval")
 
-    summary = rep["summary"]
+    summary_map = _summary_by_method(rep["summary"])
     base_best = min(
         (f"base_{st}" for st in ckpts),
-        key=lambda tag: summary[tag]["cost_per_physical_second"]["mean"],
+        key=lambda tag: float(summary_map[tag]["cost_per_physical_second_mean"]),
     )
     tracka_best = min(
         (f"tracka_{st}" for st in ckpts),
-        key=lambda tag: summary[tag]["cost_per_physical_second"]["mean"],
+        key=lambda tag: float(summary_map[tag]["cost_per_physical_second_mean"]),
     )
     sel = {
         "val_seeds": list(args.val_seeds),
@@ -107,11 +114,11 @@ def run_val_stage(args) -> dict:
         "checkpoints": list(ckpts),
         "base_best_tag": base_best,
         "base_best_path": path_lookup[base_best],
-        "base_best_val_cost": summary[base_best]["cost_per_physical_second"]["mean"],
+        "base_best_val_cost": float(summary_map[base_best]["cost_per_physical_second_mean"]),
         "tracka_best_tag": tracka_best,
         "tracka_best_path": path_lookup[tracka_best],
-        "tracka_best_val_cost": summary[tracka_best]["cost_per_physical_second"]["mean"],
-        "val_summary": summary,
+        "tracka_best_val_cost": float(summary_map[tracka_best]["cost_per_physical_second_mean"]),
+        "val_summary": rep["summary"],
     }
     print("[2/2] 写入验证集挑点结果 val_selection.json...", flush=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
