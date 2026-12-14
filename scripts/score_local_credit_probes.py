@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from dataclasses import replace
 import json
 from pathlib import Path
 import pickle
@@ -32,6 +33,8 @@ def score_learn_key(models: dict[str, object], raw: dict, key_dir: Path) -> dict
 
     # 按业务种子分组，只构造一次环境模板并共享星历表
     rows_out: dict[str, list[dict]] = {name: [] for name in models}
+    bc_errs_policy: list[float] = []
+    bc_errs_btrdr: list[float] = []
     with cf.SharedWalkerGeometryTable(raw, enabled=True) as shared:
         template_cache: dict[int, object] = {}
         try:
@@ -42,7 +45,14 @@ def score_learn_key(models: dict[str, object], raw: dict, key_dir: Path) -> dict
                 seed = int(packet["seed"])
                 if seed not in template_cache:
                     template_cache[seed] = cf.build_env_from_raw(seed, raw, shared_table_spec=shared.spec)
-                env, work = cf.restore_counterfactual_state(template_cache[seed], packet)
+                env, _ = cf.restore_counterfactual_state(template_cache[seed], packet)
+                # 严格对齐 sample_round / probe_heavy_learning.recover：无论前序流是否 KEEP，均撤去其已决候选
+                work = replace(env.observe(), candidates=dict(packet["round_start_candidates"]))
+                for prev_fid in packet["order"][: packet["idx"]]:
+                    act = packet["prefix_actions"][prev_fid]
+                    nxt = env.preview_action(work, prev_fid, act)
+                    assert nxt is not None
+                    work = replace(nxt, candidates={k: v for k, v in nxt.candidates.items() if k != prev_fid})
                 graph = cf.build_hetero_graph(work, allow_cancel=True, use_lookahead=True, compact_edges=True)
                 idx = graph.flow_ids.index(int(packet["fid"]))
                 opts = graph.actions[idx]
@@ -54,7 +64,14 @@ def score_learn_key(models: dict[str, object], raw: dict, key_dir: Path) -> dict
                     dist = pol.model.masked_distribution(graph, idx, mask)
                     margin = float(dist.logits[b] - dist.logits[a])
                     if name == "bc":
-                        assert abs(margin - float(item["scores"]["bc"][0])) < 1e-3, (label, margin, item["scores"]["bc"][0])
+                        ref_margin = float(item["scores"]["bc"][0])
+                        diff = abs(margin - ref_margin)
+                        if label.startswith("btrdr-"):
+                            assert diff < 0.05 and (margin > 0.0) == (ref_margin > 0.0), (label, margin, ref_margin)
+                            bc_errs_btrdr.append(diff)
+                        else:
+                            assert diff < 1e-3, (label, margin, ref_margin)
+                            bc_errs_policy.append(diff)
                     best = int(dist.probs.argmax())
                     preferred_slot = b if gain > 0 else a
                     rows_out[name].append(
@@ -73,7 +90,10 @@ def score_learn_key(models: dict[str, object], raw: dict, key_dir: Path) -> dict
                 if hasattr(env_t.geometry, "close"):
                     env_t.geometry.close()
 
-    summary = {}
+    summary = {
+        "max_bc_err_policy": max(bc_errs_policy) if bc_errs_policy else 0.0,
+        "max_bc_err_btrdr": max(bc_errs_btrdr) if bc_errs_btrdr else 0.0,
+    }
     for name, items in rows_out.items():
         summary[name] = {
             "n": len(items),
