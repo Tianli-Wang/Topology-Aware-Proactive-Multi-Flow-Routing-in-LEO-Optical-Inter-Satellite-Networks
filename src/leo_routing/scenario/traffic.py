@@ -10,7 +10,7 @@ import copy
 import heapq
 import math
 import random
-from typing import Iterable, Protocol
+from typing import Iterable, Protocol, Sequence
 
 from leo_routing.core.models import Flow
 
@@ -40,6 +40,7 @@ class PoissonTraffic:
         data_range: tuple[float, float] = (4_000_000.0, 12_000_000.0),
         rate: float = 1_000_000.0,
         seed: int = 7,
+        flow_classes: Sequence[dict] | None = None,
     ) -> None:
         if any(s < 0 or d < 0 or s == d for s, d in rates):
             raise ValueError("到达源宿必须是不同的非负卫星编号")
@@ -50,6 +51,39 @@ class PoissonTraffic:
             raise ValueError("data_range 必须为正有限递增范围")
         if not math.isfinite(rate) or rate <= 0:
             raise ValueError("有效交付速率必须是正有限数")
+        self._flow_class_specs: tuple[tuple[float, float, float, float], ...] | None = None
+        if flow_classes is not None:
+            if isinstance(flow_classes, (str, bytes, dict)) or not flow_classes:
+                raise ValueError("flow_classes 必须是非空业务类别列表")
+            parsed: list[tuple[float, float, float, float]] = []
+            prob_sum = 0.0
+            for idx, cls in enumerate(flow_classes):
+                if not isinstance(cls, dict):
+                    raise ValueError(f"flow_classes[{idx}] 必须是字典")
+                prob = float(cls["prob"])
+                if not math.isfinite(prob) or prob <= 0.0:
+                    raise ValueError(f"flow_classes[{idx}].prob 必须是正有限数")
+                dr = cls["data_range_bits"]
+                if len(dr) != 2:
+                    raise ValueError(f"flow_classes[{idx}].data_range_bits 必须包含上下界两个数值")
+                cls_low, cls_high = float(dr[0]), float(dr[1])
+                if not (0.0 < cls_low <= cls_high and math.isfinite(cls_high)):
+                    raise ValueError(f"flow_classes[{idx}].data_range_bits 必须为正有限递增范围")
+                cls_rate = float(cls["rate_bps"])
+                if not math.isfinite(cls_rate) or cls_rate <= 0.0:
+                    raise ValueError(f"flow_classes[{idx}].rate_bps 必须是正有限数")
+                prob_sum += prob
+                parsed.append((prob, cls_low, cls_high, cls_rate))
+            if abs(prob_sum - 1.0) > 1e-6:
+                raise ValueError(f"flow_classes 概率之和必须为 1.0（当前为 {prob_sum}）")
+            # 预先归一化并构建累计概率表，确保抽样确定性与流切片无关性
+            cum = 0.0
+            specs: list[tuple[float, float, float, float]] = []
+            for idx, (prob, cls_low, cls_high, cls_rate) in enumerate(parsed):
+                cum = 1.0 if idx == len(parsed) - 1 else cum + (prob / prob_sum)
+                specs.append((cum, cls_low, cls_high, cls_rate))
+            self._flow_class_specs = tuple(specs)
+        self.flow_classes = tuple(dict(c) for c in flow_classes) if flow_classes is not None else None
         self.rates = dict(sorted(rates.items()))
         self.data_range = data_range
         self.rate = rate
@@ -79,8 +113,18 @@ class PoissonTraffic:
         result: list[Flow] = []
         while self._queue and self._queue[0][0] < end:
             arrival, source, destination = heapq.heappop(self._queue)
-            amount = self._random.uniform(*self.data_range)
-            task = Flow(self._next_id, source, destination, arrival, amount, amount, self.rate)
+            if self._flow_class_specs is None:
+                amount = self._random.uniform(*self.data_range)
+                flow_rate = self.rate
+            else:
+                u = self._random.random()
+                low_b, high_b, flow_rate = self._flow_class_specs[-1][1:]
+                for cum_p, lo_i, hi_i, rate_i in self._flow_class_specs:
+                    if u <= cum_p:
+                        low_b, high_b, flow_rate = lo_i, hi_i, rate_i
+                        break
+                amount = self._random.uniform(low_b, high_b)
+            task = Flow(self._next_id, source, destination, arrival, amount, amount, flow_rate)
             self._next_id += 1
             # 跳过调用者未读取的时间段仍消耗相同随机数，保证可复现。
             if arrival >= start:

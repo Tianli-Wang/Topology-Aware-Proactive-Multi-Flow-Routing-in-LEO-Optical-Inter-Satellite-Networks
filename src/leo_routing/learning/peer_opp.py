@@ -33,6 +33,25 @@ from .graph import _cached_path_readiness
 
 LEGACY_PEER_OPP_DIM: int = 5
 PEER_OPP_DIM: int = 8
+HETBW_PEER_OPP_DIM: int = 12
+
+
+def _effective_rate(env, flow, path) -> float:
+    """读取流在指定路径上的瓶颈受限有效速率；均质环境或无方法时回落到 flow.rate。"""
+    fn = getattr(env, "path_effective_rate", None)
+    if fn is not None:
+        return float(fn(flow, path))
+    return float(flow.rate)
+
+
+def _bottleneck_bw(env, flow, path) -> float:
+    """读取路径最小物理链路带宽；均质环境或无方法时回落到 flow.rate。"""
+    fn = getattr(env, "path_bottleneck_bandwidth", None)
+    if fn is not None:
+        bn = fn(path)
+        if bn is not None:
+            return float(bn)
+    return float(flow.rate)
 
 
 def _edge_endpoints(edge) -> tuple[tuple[int, int], tuple[int, int]]:
@@ -46,6 +65,7 @@ def _needs_proactive_routing(
     *,
     use_lookahead: bool,
     proactive_trigger_s: float,
+    env=None,
 ) -> bool:
     """判断尚未决策的同伴流在当前轮是否确有选路/主动重路由需求。"""
     if flow.target_path is not None:
@@ -58,7 +78,8 @@ def _needs_proactive_routing(
         (snapshot.future_lifetime.get(e, 0.0) for e in flow.service_path),
         default=0.0,
     )
-    rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+    eff_rate = _effective_rate(env, flow, flow.service_path)
+    rem_tx = flow.remaining_data / max(eff_rate, 1e-6)
     return min_life <= proactive_trigger_s and rem_tx > min_life
 
 
@@ -88,10 +109,13 @@ def compute_peer_opp_features(
 ) -> torch.Tensor:
     """提取流 `fid` 各动作槽位的因果同伴机会成本与自身紧迫度特征，返回 `(len(options), out_dim)` FP32 张量。"""
     feat_dim = int(out_dim)
+    if feat_dim <= 0 or feat_dim > HETBW_PEER_OPP_DIM:
+        raise ValueError(f"out_dim 必须位于 [1, {HETBW_PEER_OPP_DIM}]，当前为 {feat_dim}")
+    alloc_dim = max(PEER_OPP_DIM, feat_dim)
     num_opts = len(options)
-    full = torch.zeros((num_opts, PEER_OPP_DIM), dtype=torch.float32)
+    full = torch.zeros((num_opts, alloc_dim), dtype=torch.float32)
     if num_opts == 0 or sum(1 for ok in valid_flags if ok) <= 1:
-        return full[:, :feat_dim] if feat_dim < PEER_OPP_DIM else full
+        return full[:, :feat_dim]
 
     valid_routes: list[tuple[int, tuple]] = [
         (idx, opt.path)
@@ -99,10 +123,11 @@ def compute_peer_opp_features(
         if ok and opt.kind == ActionKind.ROUTE and opt.path
     ]
     if not valid_routes:
-        return full[:, :feat_dim] if feat_dim < PEER_OPP_DIM else full
+        return full[:, :feat_dim]
 
     flow_a = snapshot.flows[fid]
-    rem_tx_a = flow_a.remaining_data / max(flow_a.rate, 1e-6)
+    eff_srv_a = _effective_rate(env, flow_a, flow_a.service_path) if flow_a.service_path else float(flow_a.rate)
+    rem_tx_a = flow_a.remaining_data / max(eff_srv_a, 1e-6)
     srv_edges_a = set(flow_a.service_path or ())
     old_edges_a = set((flow_a.service_path or ()) + (flow_a.target_path or ()))
 
@@ -134,8 +159,14 @@ def compute_peer_opp_features(
 
     # 1) 复用轮内 FOU-PAT 就绪缓存，计算自身各合法候选路径期望就绪时间与最邻近基准
     own_ready_map: dict[int, float] = {}
+    own_eff_rate_map: dict[int, float] = {}
+    own_bn_bw_map: dict[int, float] = {}
+    own_tx_time_map: dict[int, float] = {}
     own_terms: set[tuple[int, int]] = set()
     min_own_ready = math.inf
+    min_own_tx_time = math.inf
+    max_own_bn_bw = float(flow_a.rate)
+    need_bw_dims = feat_dim > PEER_OPP_DIM
     for idx, path in valid_routes:
         ready_s = float(
             _cached_path_readiness(
@@ -148,12 +179,25 @@ def compute_peer_opp_features(
         own_ready_map[idx] = ready_s
         if ready_s < min_own_ready:
             min_own_ready = ready_s
+        if need_bw_dims:
+            eff_r = _effective_rate(env, flow_a, path)
+            bn_bw = _bottleneck_bw(env, flow_a, path)
+            tx_t = flow_a.remaining_data / max(eff_r, 1e-6)
+            own_eff_rate_map[idx] = eff_r
+            own_bn_bw_map[idx] = bn_bw
+            own_tx_time_map[idx] = tx_t
+            if tx_t < min_own_tx_time:
+                min_own_tx_time = tx_t
+            if bn_bw > max_own_bn_bw:
+                max_own_bn_bw = bn_bw
         for edge in path:
             t0, t1 = _edge_endpoints(edge)
             own_terms.add(t0)
             own_terms.add(t1)
     if not math.isfinite(min_own_ready):
         min_own_ready = 0.0
+    if not math.isfinite(min_own_tx_time):
+        min_own_tx_time = 0.0
 
     srv_terms_a: set[tuple[int, int]] = set()
     for edge in srv_edges_a:
@@ -165,7 +209,7 @@ def compute_peer_opp_features(
     # 2) 筛选尚未决策、确实需要路由且至少共用一个物理终端的直接竞争同伴
     # 说明：sample_round 每步决策后都会从 snapshot.candidates 删除已决流，
     # 因此当前 snapshot.candidates 中除 fid 外的条目均属于本轮后续未决流。
-    peer_infos: list[tuple[float, list[tuple[tuple, set, float]]]] = []
+    peer_infos: list[tuple[float, float, list[tuple[tuple, set, float, float]]]] = []
     # 记录“仅因占用了 flow_a 在服路径边/独享终端而暂时受阻、释放后即可恢复可用”的同伴候选
     # 元素为 list[list[tuple[new_edges_b, req_rel_edges, req_free_terms]]]
     releasable_peers: list[list[tuple[set, set, set[tuple[int, int]]]]] = []
@@ -178,6 +222,7 @@ def compute_peer_opp_features(
             flow_b,
             use_lookahead=use_lookahead,
             proactive_trigger_s=proactive_trigger_s,
+            env=env,
         ):
             continue
         # 粗筛：同伴候选至少经过本流候选或本流在服路径涉及的一个物理终端
@@ -195,9 +240,10 @@ def compute_peer_opp_features(
         peer_opts = [Action.route(q) for q in peer_paths]
         peer_valid = _can_preview_batch(env, snapshot, peer_fid, peer_opts)
         old_edges_b = set((flow_b.service_path or ()) + (flow_b.target_path or ()))
-        valid_q_entries: list[tuple[tuple, set, float]] = []
+        valid_q_entries: list[tuple[tuple, set, float, float]] = []
         blocked_q_entries: list[tuple[set, set, set[tuple[int, int]]]] = []
         before_ready_b = math.inf
+        before_tx_b = math.inf
         for q, q_ok in zip(peer_paths, peer_valid):
             if not q:
                 continue
@@ -213,8 +259,15 @@ def compute_peer_opp_features(
                 )
                 if q_ready < before_ready_b:
                     before_ready_b = q_ready
+                q_tx_time = (
+                    flow_b.remaining_data / max(_effective_rate(env, flow_b, q), 1e-6)
+                    if need_bw_dims
+                    else 0.0
+                )
+                if q_tx_time < before_tx_b:
+                    before_tx_b = q_tx_time
                 # 仅关注会新占用的边；同伴自身原持有边不会因本流新占而丢失
-                valid_q_entries.append((q, new_edges_b, q_ready))
+                valid_q_entries.append((q, new_edges_b, q_ready, q_tx_time))
             elif srv_edges_a and new_edges_b:
                 # 仅当本流存在可释放的在服路径时，分析受阻候选是否仅被本流资源卡住
                 if not all(snapshot.available.get(e, False) for e in q):
@@ -244,7 +297,7 @@ def compute_peer_opp_features(
                     blocked_q_entries.append((new_edges_b, req_rel_edges, req_free_terms))
 
         if valid_q_entries and math.isfinite(before_ready_b):
-            peer_infos.append((before_ready_b, valid_q_entries))
+            peer_infos.append((before_ready_b, before_tx_b if math.isfinite(before_tx_b) else 0.0, valid_q_entries))
         if blocked_q_entries:
             releasable_peers.append(blocked_q_entries)
 
@@ -255,6 +308,17 @@ def compute_peer_opp_features(
         full[idx, 0] = math.log1p(own_delta_s)
         full[idx, 5] = is_expiring_a
         full[idx, 6] = own_urgency_a
+        if need_bw_dims:
+            eff_rate_p = own_eff_rate_map[idx]
+            bn_bw_p = own_bn_bw_map[idx]
+            tx_time_p = own_tx_time_map[idx]
+            req_rate_a = max(float(flow_a.rate), 1e-6)
+            # [8] 自身带宽满足比 r_eff / r_flow ∈ (0, 1]
+            full[idx, 8] = min(1.0, eff_rate_p / req_rate_a)
+            # [9] 自身相对最快可用路由的传输耗时惩罚 log1p(Δτ_tx)
+            full[idx, 9] = math.log1p(max(0.0, tx_time_p - min_own_tx_time))
+            # [10] 过配高带宽浪费率（例如小老鼠流抢占远超其需求的 2Mbps 高速同轨链路）
+            full[idx, 10] = max(0.0, (bn_bw_p - float(flow_a.rate)) / max(max_own_bn_bw, req_rate_a))
 
         unchanged = path == flow_a.target_path or (
             path == flow_a.service_path and flow_a.target_path is None
@@ -311,25 +375,28 @@ def compute_peer_opp_features(
             continue
 
         # 因果持有释放代理时长：不超过窗口、自身就绪加传输余量与路径物理寿命下界
+        rem_tx_p = own_tx_time_map[idx] if need_bw_dims else (flow_a.remaining_data / max(_effective_rate(env, flow_a, path), 1e-6))
         if use_lookahead:
             min_life_p = min(
                 (snapshot.future_lifetime.get(e, 0.0) for e in path),
                 default=horizon,
             )
-            release_proxy_a = max(0.0, min(horizon, min_life_p, own_ready_p + rem_tx_a))
+            release_proxy_a = max(0.0, min(horizon, min_life_p, own_ready_p + rem_tx_p))
         else:
-            release_proxy_a = max(0.0, min(horizon, own_ready_p + rem_tx_a))
+            release_proxy_a = max(0.0, min(horizon, own_ready_p + rem_tx_p))
 
         peer_delay_s = 0.0
         peer_lost_frac = 0.0
         peer_stranded = 0.0
         hits_last_slot = 0.0
+        peer_bw_starve_s = 0.0
 
-        for before_ready_b, valid_q_entries in peer_infos:
+        for before_ready_b, before_tx_b, valid_q_entries in peer_infos:
             n_before = len(valid_q_entries)
             n_left = 0
             best_surviving_ready = math.inf
-            for _q, new_edges_b, q_ready in valid_q_entries:
+            best_surviving_tx = math.inf
+            for _q, new_edges_b, q_ready, q_tx_time in valid_q_entries:
                 blocked = False
                 for eq in new_edges_b:
                     # 条件 1：同边并发槽位被本流占满（占据该边最后可用槽位）
@@ -355,6 +422,8 @@ def compute_peer_opp_features(
                     n_left += 1
                     if q_ready < best_surviving_ready:
                         best_surviving_ready = q_ready
+                    if need_bw_dims and q_tx_time < best_surviving_tx:
+                        best_surviving_tx = q_tx_time
 
             if n_left < n_before:
                 # 若同伴有绕行路仍可就绪，对比绕行耗时与等待本流释放后再重连原最优路；
@@ -369,10 +438,15 @@ def compute_peer_opp_features(
                 peer_lost_frac += (n_before - n_left) / float(n_before)
                 if n_left == 0:
                     peer_stranded += 1.0
+                elif need_bw_dims and math.isfinite(best_surviving_tx):
+                    # [11] 堵掉同伴最快路使其被迫降级至窄瓶颈绕行所增加的传输时延
+                    peer_bw_starve_s += max(0.0, best_surviving_tx - before_tx_b)
 
         full[idx, 1] = math.log1p(peer_delay_s)
         full[idx, 2] = min(peer_lost_frac, 4.0)
         full[idx, 3] = min(peer_stranded, 4.0)
         full[idx, 4] = hits_last_slot
+        if need_bw_dims:
+            full[idx, 11] = math.log1p(peer_bw_starve_s)
 
-    return full[:, :feat_dim] if feat_dim < PEER_OPP_DIM else full
+    return full[:, :feat_dim]

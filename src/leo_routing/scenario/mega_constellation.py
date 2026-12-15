@@ -798,6 +798,9 @@ def make_mega_constellation(
         "initial_greenwich_angle_deg",
         "data_range_bits",
         "rate_bps",
+        "hotspot_pairs",
+        "hotspot_multiplier",
+        "flow_classes",
     }
     if set(parameters) - allowed:
         raise ValueError(f"未知 mega_constellation 场景参数：{sorted(set(parameters) - allowed)}")
@@ -850,24 +853,47 @@ def make_mega_constellation(
     if not math.isfinite(traffic_scale) or traffic_scale <= 0.0:
         raise ValueError("traffic_scale 必须是正有限数")
 
+    raw_hotspot_pairs = parameters.get("hotspot_pairs")
+    hotspot_names: set[str] = set()
+    hotspot_ids: set[int] = set()
+    if raw_hotspot_pairs is not None:
+        if isinstance(raw_hotspot_pairs, (str, bytes, dict)):
+            raise ValueError("hotspot_pairs 必须是 OD 名称或 pair_id 列表")
+        for item in raw_hotspot_pairs:
+            if isinstance(item, int) and not isinstance(item, bool):
+                hotspot_ids.add(int(item))
+            elif isinstance(item, str) and item.strip():
+                hotspot_names.add(item.strip())
+            else:
+                raise ValueError(f"hotspot_pairs 元素无效：{item!r}")
+
+    hotspot_multiplier = float(parameters.get("hotspot_multiplier", 1.0))
+    if not math.isfinite(hotspot_multiplier) or hotspot_multiplier <= 0.0:
+        raise ValueError("hotspot_multiplier 必须是正有限数")
+
     pair_rows = _load_rows(
         "pairs", "traffic_pairs_file", "configs/traffic_pairs_hot36.csv"
     )
     rates: dict[tuple[int, int], float] = {}
     pairs: list[dict] = []
     seen_names: set[str] = set()
-    for row in pair_rows:
+    seen_ids: set[int] = set()
+    for idx, row in enumerate(pair_rows):
         source, target = row["source_station"], row["destination_station"]
         if source not in by_name or target not in by_name or source == target:
             raise ValueError(f"源宿表引用了未定义或相同的站点：{row}")
         if row["pair_name"] in seen_names:
             raise ValueError(f"源宿对名称重复：{row['pair_name']}")
         seen_names.add(row["pair_name"])
+        pair_id = int(row.get("pair_id", idx))
+        seen_ids.add(pair_id)
         key = (by_name[source].node_id, by_name[target].node_id)
         if key in rates:
             raise ValueError(f"同一有向源宿对不能重复配置：{key}")
         base_rate = float(row["arrival_rate_per_second"])
-        scaled_rate = base_rate * traffic_scale
+        is_hotspot = (row["pair_name"] in hotspot_names) or (pair_id in hotspot_ids)
+        pair_mult = hotspot_multiplier if is_hotspot else 1.0
+        scaled_rate = base_rate * traffic_scale * pair_mult
         rates[key] = scaled_rate
         pairs.append(
             {
@@ -875,8 +901,15 @@ def make_mega_constellation(
                 "source_node": key[0],
                 "destination_node": key[1],
                 "base_arrival_rate_per_second": base_rate,
+                "hotspot_multiplier": pair_mult,
                 "arrival_rate_per_second": scaled_rate,
             }
+        )
+    missing_hotspot_names = sorted(hotspot_names - seen_names)
+    missing_hotspot_ids = sorted(hotspot_ids - seen_ids)
+    if missing_hotspot_names or missing_hotspot_ids:
+        raise ValueError(
+            f"hotspot_pairs 包含未定义的源宿对：names={missing_hotspot_names}, ids={missing_hotspot_ids}"
         )
     if not pairs:
         raise ValueError("热门 OD 源宿表不能为空")
@@ -897,7 +930,14 @@ def make_mega_constellation(
 
     data_range = tuple(float(x) for x in parameters.get("data_range_bits", [15_000_000.0, 45_000_000.0]))
     rate_bps = float(parameters.get("rate_bps", 1_000_000.0))
-    traffic = PoissonTraffic(rates, data_range=data_range, rate=rate_bps, seed=seed)
+    flow_classes = parameters.get("flow_classes")
+    traffic = PoissonTraffic(
+        rates,
+        data_range=data_range,
+        rate=rate_bps,
+        seed=seed,
+        flow_classes=flow_classes,
+    )
     geometry.traffic_pairs = pairs
 
     resolved = {
@@ -935,6 +975,11 @@ def make_mega_constellation(
         "earth_rotation_rate": geometry.earth_rotation_rate,
         "initial_greenwich_angle_deg": float(parameters.get("initial_greenwich_angle_deg", 0.0)),
     }
+    if raw_hotspot_pairs is not None:
+        resolved["hotspot_pairs"] = list(raw_hotspot_pairs)
+        resolved["hotspot_multiplier"] = hotspot_multiplier
+    if flow_classes is not None:
+        resolved["flow_classes"] = [dict(c) for c in flow_classes]
     default_env = EnvConfig(
         delta_t=1.0,
         pat_duration=2.0,

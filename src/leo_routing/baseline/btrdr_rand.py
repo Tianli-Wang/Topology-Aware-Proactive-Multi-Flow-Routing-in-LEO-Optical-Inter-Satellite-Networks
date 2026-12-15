@@ -14,7 +14,11 @@ from dataclasses import dataclass, field, replace
 import math
 import random
 
-from leo_routing.core.candidates import btrdr_candidate_snapshot, path_node_sequence
+from leo_routing.core.candidates import (
+    btrdr_candidate_snapshot,
+    path_node_sequence,
+    path_readiness_features,
+)
 from leo_routing.core.models import Action, Snapshot
 
 
@@ -27,6 +31,7 @@ class BTRDRRandPolicy:
     use_lookahead: bool = True
     max_paths: int = 8
     allow_rejection: bool = False
+    bw_greedy: bool = False
     _order_rng: random.Random = field(init=False, repr=False)
     last_round_stats: dict = field(default_factory=dict, init=False, repr=False)
 
@@ -41,6 +46,8 @@ class BTRDRRandPolicy:
             raise ValueError("max_paths 必须是正整数")
         if not isinstance(self.allow_rejection, bool):
             raise ValueError("allow_rejection 必须是布尔值")
+        if not isinstance(self.bw_greedy, bool):
+            raise ValueError("bw_greedy 必须是布尔值")
         self._order_rng = random.Random(int(self.order_seed))
 
     def select_ordered(
@@ -66,6 +73,7 @@ class BTRDRRandPolicy:
         only_keep_cnt = 0
         only_kc_cnt = 0
         seq_sum = 0
+        edge_cdf_cache: dict = {}
 
         for fid in order:
             flow = work_snap.flows[fid]
@@ -102,13 +110,43 @@ class BTRDRRandPolicy:
                     (work_snap.future_lifetime.get(e, 0.0) for e in flow.service_path),
                     default=0.0,
                 )
-                rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+                eff_rate_srv = (
+                    env.path_effective_rate(flow, flow.service_path)
+                    if hasattr(env, "path_effective_rate")
+                    else float(flow.rate)
+                )
+                rem_tx = flow.remaining_data / max(eff_rate_srv, 1e-6)
                 if min_life > self.proactive_trigger_s or rem_tx <= min_life:
                     actions[fid] = Action.keep()
                     continue
 
             if valid_cands:
-                chosen_path, next_snap = valid_cands[0]
+                if self.bw_greedy and len(valid_cands) > 1:
+                    # 带宽感知贪心基线：在满足物理可行性的 BTRDR 候选中，选择
+                    # E[ready_s] + remaining_data / r_eff(p) 最小的路径（同分保留 BTRDR 原排序）
+                    best_idx = 0
+                    best_score = math.inf
+                    for cand_idx, (cand_path, _) in enumerate(valid_cands):
+                        readiness = path_readiness_features(
+                            work_snap,
+                            cand_path,
+                            use_lookahead=self.use_lookahead,
+                            edge_cdf_cache=edge_cdf_cache,
+                        )
+                        eff_r = (
+                            env.path_effective_rate(flow, cand_path)
+                            if hasattr(env, "path_effective_rate")
+                            else float(flow.rate)
+                        )
+                        score = float(readiness["expected_ready_s"]) + (
+                            flow.remaining_data / max(eff_r, 1e-6)
+                        )
+                        if score < best_score - 1e-9:
+                            best_score = score
+                            best_idx = cand_idx
+                    chosen_path, next_snap = valid_cands[best_idx]
+                else:
+                    chosen_path, next_snap = valid_cands[0]
                 actions[fid] = Action.route(chosen_path)
                 work_snap = replace(
                     next_snap,

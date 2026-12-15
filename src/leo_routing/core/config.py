@@ -52,6 +52,8 @@ class EnvConfig:
     fou_pat: dict | None = None
     # 训练期可选：若设为非负秒数，则仅对无需主动预切的切换计入 switch 塑形惩罚，避免抑制濒断流前瞻预切
     switch_shaping_exempt_proactive_s: float | None = None
+    # 异构链路瓶颈带宽配置：None 时严格保持全网均质速率 fast-path，非空时按链路类型/覆盖项计算 min_e b_e
+    link_bandwidth_profile: dict | None = None
 
     def __post_init__(self) -> None:
         for name in ("delta_t", "lookahead", "latency_reference", "light_speed"):
@@ -91,3 +93,39 @@ class EnvConfig:
                 raise ValueError("fou_pat 必须是配置字典")
             from leo_routing.core.pat import FOUPATConfig
             FOUPATConfig(**self.fou_pat)
+        if self.link_bandwidth_profile is not None:
+            if not isinstance(self.link_bandwidth_profile, dict):
+                raise ValueError("link_bandwidth_profile 必须是配置字典")
+            allowed_bw_keys = {
+                "default_bps",
+                "intra_plane_bps",
+                "inter_plane_bps",
+                "inter_plane_wide_bps",
+                "gsl_bps",
+                "edge_overrides",
+            }
+            unknown_bw = set(self.link_bandwidth_profile) - allowed_bw_keys
+            if unknown_bw:
+                raise ValueError(f"link_bandwidth_profile 包含未知配置键：{sorted(unknown_bw)}")
+            for key, val in self.link_bandwidth_profile.items():
+                if key == "edge_overrides":
+                    if val is None:
+                        continue
+                    if not isinstance(val, dict):
+                        raise ValueError("link_bandwidth_profile.edge_overrides 必须是字典")
+                    for ov_k, ov_v in val.items():
+                        if (
+                            isinstance(ov_v, bool)
+                            or not isinstance(ov_v, (int, float))
+                            or not math.isfinite(float(ov_v))
+                            or float(ov_v) <= 0.0
+                        ):
+                            raise ValueError(f"edge_overrides[{ov_k!r}] 必须是正有限数")
+                else:
+                    if (
+                        isinstance(val, bool)
+                        or not isinstance(val, (int, float))
+                        or not math.isfinite(float(val))
+                        or float(val) <= 0.0
+                    ):
+                        raise ValueError(f"link_bandwidth_profile.{key} 必须是正有限数")

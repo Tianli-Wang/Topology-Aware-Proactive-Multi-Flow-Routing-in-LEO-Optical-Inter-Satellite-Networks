@@ -1,0 +1,220 @@
+"""配置驱动的双态场景（均质重负载场景 A / 热点突发与异构瓶颈带宽场景 B）纯 RL 训练脚本。
+
+核心特性：
+1. 完全由 `--base-config` 决定运行哪种场景：
+   - `configs/v12_phase3_mega_heavy.json` -> 均质重负载场景 A（默认 8 维同伴特征）；
+   - `configs/v12_phase3_mega_hotspot_hetbw.json` -> 北大西洋热点突发走廊 + 异构瓶颈带宽 + 大象/老鼠混流场景 B（自动启用 12 维瓶颈与业务分级同伴特征）；
+2. 吸收 v4 经验，冷建链 PAT 权重默认退火至温和下限 `0.15 -> 0.05`（防止退火至 0.0 后策略后期漂移）；
+3. 原生支持 `t1_anneal`（10s 稳态保持掩码）与 `t2_hier_anneal`（无稳态硬掩码 + 分层动作头），
+   并通过 `--no-peer-opp-head --ablate-share --ablate-port` 支持三层同伴信息消融对照。
+"""
+
+from __future__ import annotations
+
+import argparse
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+
+from leo_routing.learning.peer_opp import HETBW_PEER_OPP_DIM, PEER_OPP_DIM
+
+
+def infer_default_peer_opp_dim(base_raw: dict) -> int:
+    """根据基础配置是否启用异构瓶颈带宽自动选择 12 维或 8 维同伴机会成本特征。"""
+    env_cfg = base_raw.get("environment") or {}
+    if env_cfg.get("link_bandwidth_profile") is not None:
+        return HETBW_PEER_OPP_DIM
+    return PEER_OPP_DIM
+
+
+def build_hetbw_train_config(
+    base_raw: dict,
+    arm: str,
+    *,
+    updates: int | None = None,
+    seed: int = 7,
+    switch_weight: float = 0.5,
+    pat_start_weight: float = 0.15,
+    pat_start_weight_final: float = 0.05,
+    pat_anneal_start_ratio: float = 0.5,
+    hier_expiring_bias: float = 2.5,
+    peer_opp_dim: int | None = None,
+    enable_peer_opp_head: bool = True,
+    ablate_share: bool = False,
+    ablate_port: bool = False,
+) -> dict:
+    """构造同时兼容场景 A 与场景 B 的纯 RL 双轨训练配置字典。"""
+    cfg_raw = deepcopy(base_raw)
+    cfg_raw.pop("num_workers", None)
+    tr = cfg_raw.setdefault("training", {})
+
+    if updates is None:
+        updates = 180 if arm == "t1_anneal" else 160
+
+    resolved_peer_dim = (
+        int(peer_opp_dim) if peer_opp_dim is not None else infer_default_peer_opp_dim(cfg_raw)
+    )
+
+    tr.update(
+        {
+            "updates": int(updates),
+            "seed": int(seed),
+            "device": "cuda",
+            "bc_warmup_steps": 0,
+            "init_bc_checkpoint": None,
+            "init_cf_checkpoint": None,
+            "bc_kl_coef": 0.0,
+            "cf_kl_coef": 0.0,
+            "actor_encoder_lr_scale": 1.0,
+            "actor_encoder_lr_scale_after": None,
+            "actor_encoder_lr_switch_actor_step": None,
+            "advantage_mode": "pooled",
+            "lr_schedule": "cosine",
+            "learning_rate": 3e-4,
+            "actor_lr_min_ratio": 0.1,
+            "critic_warmup_updates": 4,
+            "actor_warmup_updates": 3,
+            "reset_env_every_updates": 10,
+            "enable_peer_opp_head": bool(enable_peer_opp_head),
+            "peer_opp_dim": resolved_peer_dim,
+            "center_expiring_peer_opp": True,
+            "peer_expiring_trigger_s": 10.0,
+            "ablate_share": bool(ablate_share),
+            "ablate_port": bool(ablate_port),
+            "init_keep_logit_bias": 0.0,
+            "train_pat_start_weight": float(pat_start_weight),
+            "train_pat_start_weight_final": float(pat_start_weight_final),
+            "train_pat_start_anneal_start_ratio": float(pat_anneal_start_ratio),
+        }
+    )
+
+    if arm == "t1_anneal":
+        tr.update(
+            {
+                "safe_keep_min_life_s": 10.0,
+                "enable_hierarchical_head": False,
+                "train_switch_weight": None,
+                "train_switch_exempt_proactive_s": None,
+                "entropy_coefficient": 0.01,
+                "entropy_coefficient_final": 0.001,
+            }
+        )
+    elif arm == "t2_hier_anneal":
+        tr.update(
+            {
+                "safe_keep_min_life_s": None,
+                "enable_hierarchical_head": True,
+                "hier_route_bias_init": [-3.5, float(hier_expiring_bias), 2.0, -2.5],
+                "train_switch_weight": float(switch_weight),
+                "train_switch_exempt_proactive_s": 10.0,
+                # 按每事件活跃流数自适应缩放熵系数，防止高熵正则压过协作梯度
+                "entropy_coefficient": 0.0004,
+                "entropy_coefficient_final": 0.00005,
+            }
+        )
+    else:
+        raise ValueError(f"未知训练实验臂：{arm}")
+
+    return cfg_raw
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="生成或启动配置驱动的双态场景纯 RL 训练实验")
+    parser.add_argument("--base-config", type=Path, required=True)
+    parser.add_argument("--arm", choices=("t1_anneal", "t2_hier_anneal"), required=True)
+    parser.add_argument("--output-config", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument("--workers", type=int, default=64)
+    parser.add_argument("--updates", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--switch-weight", type=float, default=0.5)
+    parser.add_argument("--pat-start-weight", type=float, default=0.15)
+    parser.add_argument("--pat-start-weight-final", type=float, default=0.05)
+    parser.add_argument("--pat-anneal-start-ratio", type=float, default=0.5)
+    parser.add_argument("--hier-expiring-bias", type=float, default=2.5)
+    parser.add_argument("--peer-opp-dim", type=int, default=None, help="覆写同伴特征维度（均质=8，异构=12）")
+    parser.add_argument("--no-peer-opp-head", action="store_true", help="关闭顶层同伴机会成本残差头")
+    parser.add_argument("--ablate-share", action="store_true", help="关闭底层同边共享消息 m^share")
+    parser.add_argument("--ablate-port", action="store_true", help="关闭底层异向端口争用消息 m^port")
+    parser.add_argument("--checkpoint-updates", type=int, nargs="*", default=None)
+    parser.add_argument("--prepare-only", action="store_true")
+    args = parser.parse_args(argv)
+
+    default_updates = 180 if args.arm == "t1_anneal" else 160
+    updates = int(args.updates) if args.updates is not None else default_updates
+    if args.checkpoint_updates is not None:
+        ckpts = tuple(int(x) for x in args.checkpoint_updates)
+    elif args.arm == "t1_anneal":
+        ckpts = tuple(u for u in (100, 140) if u < updates)
+    else:
+        ckpts = tuple(u for u in (80, 120) if u < updates)
+
+    base_raw = json.loads(args.base_config.read_text(encoding="utf-8-sig"))
+    enable_peer_head = not bool(args.no_peer_opp_head)
+    ablate_share = bool(args.ablate_share)
+    ablate_port = bool(args.ablate_port)
+    if ablate_share and ablate_port:
+        train_method = "wo_peer_msg"
+    elif ablate_share:
+        train_method = "wo_share"
+    elif ablate_port:
+        train_method = "wo_port"
+    else:
+        train_method = "hetero_mappo"
+
+    patched = build_hetbw_train_config(
+        base_raw,
+        args.arm,
+        updates=updates,
+        seed=args.seed,
+        switch_weight=args.switch_weight,
+        pat_start_weight=args.pat_start_weight,
+        pat_start_weight_final=args.pat_start_weight_final,
+        pat_anneal_start_ratio=args.pat_anneal_start_ratio,
+        hier_expiring_bias=args.hier_expiring_bias,
+        peer_opp_dim=args.peer_opp_dim,
+        enable_peer_opp_head=enable_peer_head,
+        ablate_share=ablate_share,
+        ablate_port=ablate_port,
+    )
+    args.output_config.parent.mkdir(parents=True, exist_ok=True)
+    args.output_config.write_text(
+        json.dumps(patched, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    eff_peer_dim = patched["training"]["peer_opp_dim"]
+    has_hetbw = patched.get("environment", {}).get("link_bandwidth_profile") is not None
+    print(
+        f"[hetbw_prepare] scenario={'B_hetbw_hotspot' if has_hetbw else 'A_uniform'} "
+        f"arm={args.arm} method={train_method} seed={args.seed} updates={updates} peer_dim={eff_peer_dim} "
+        f"pat={args.pat_start_weight}->{args.pat_start_weight_final}@{args.pat_anneal_start_ratio} "
+        f"peer_head={enable_peer_head} ablate_share={ablate_share} ablate_port={ablate_port} "
+        f"ckpts={ckpts} config={args.output_config}",
+        flush=True,
+    )
+
+    if args.prepare_only:
+        return
+    if args.output_dir is None:
+        raise ValueError("非 --prepare-only 模式必须指定 --output-dir")
+
+    from leo_routing.experiment import phase3
+
+    phase3._ensure_cpp_backend(True)
+    res = phase3.run_train_method(
+        args.output_config,
+        train_method,
+        args.output_dir,
+        workers=args.workers,
+        seed=args.seed,
+        updates=updates,
+        device="cuda",
+        phase_stride_s=30.0,
+        show_progress=True,
+        checkpoint_updates=ckpts,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

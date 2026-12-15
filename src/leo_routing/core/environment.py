@@ -61,6 +61,23 @@ class RoutingEnv:
         # 缓存只读几何辅助属性，避免热循环逐跳重复 getattr 查询
         self._ground_nodes = getattr(self.geometry, "ground_nodes", frozenset())
         self._has_edge = getattr(self.geometry, "has_edge", None)
+        # 解析异构链路瓶颈带宽配置：未配置时保持 None 以走零开销均质 fast-path
+        self._bw_profile = (
+            dict(config.link_bandwidth_profile)
+            if config.link_bandwidth_profile is not None
+            else None
+        )
+        self._edge_bw_overrides: dict = (
+            dict(self._bw_profile.get("edge_overrides") or {})
+            if self._bw_profile is not None
+            else {}
+        )
+        constellation = getattr(self.geometry, "constellation", None) or getattr(
+            self.geometry, "config", None
+        )
+        self._planes = int(getattr(constellation, "planes", 0) or 0)
+        self._sats_per_plane = int(getattr(constellation, "satellites_per_plane", 0) or 0)
+        self._edge_bw_cache: dict[Edge, float] = {}
         # 帧级可见边排序缓存：同一几何帧内 frame_data["edges"] 身份不变时避免每步重排上万条链路
         self._cached_frame_edges_ref: object | None = None
         self._cached_frame_edges_set: set[Edge] = set()
@@ -110,6 +127,11 @@ class RoutingEnv:
         # 逐流累计初次等待物理流秒，确保 Proto-Order 顺位等待归因与环境总等待完全守恒。
         self.flow_waiting_seconds: dict[int, float] = defaultdict(float)
         self.interruption_seconds = 0.0
+        # 异构瓶颈带宽与业务分级（大象流 vs 老鼠流）遥测累计器
+        self.effective_rate_seconds_integral = 0.0
+        self.active_tx_flow_seconds = 0.0
+        self.elephant_completion_times: list[float] = []
+        self.mice_completion_times: list[float] = []
         self.integration_observer = None
         self.active_slot_seconds = 0.0
         self.used_slot_seconds = 0.0
@@ -462,6 +484,75 @@ class RoutingEnv:
         self._pat_success[edge] = success
         self._occupied.add(edge)
 
+    def edge_bandwidth(self, edge: Edge) -> float | None:
+        """返回物理边 `edge` 的信道额定带宽上限（bit/s）；未启用异构带宽时返回 None。
+
+        链路分类规则严格对齐 WalkerMegaGeometry 四端口拓扑约定：
+        - 含地面节点的边归为星地链路（gsl_bps）；
+        - 两端使用端口 {0, 1} 的边归为同轨道面高稳定高速光 ISL（intra_plane_bps）；
+        - 跨轨道面 ISL 依最小轨道面跨距 dp 区分邻轨（dp <= 1 -> inter_plane_bps）与远跨距跨轨（dp >= 2 -> inter_plane_wide_bps）。
+        """
+        if self._bw_profile is None:
+            return None
+        cached = self._edge_bw_cache.get(edge)
+        if cached is not None:
+            return cached
+
+        bw: float | None = None
+        if self._edge_bw_overrides:
+            # 依次兼容 Edge 对象、四元组 (i, k, j, m)、两端点元组与字符串键（JSON 配置友好的 "i:k-j:m"）
+            for key in (
+                edge,
+                (edge.i, edge.k, edge.j, edge.m),
+                edge.endpoints,
+                f"{edge.i}:{edge.k}-{edge.j}:{edge.m}",
+            ):
+                if key in self._edge_bw_overrides:
+                    bw = float(self._edge_bw_overrides[key])
+                    break
+
+        if bw is None:
+            default_bw = float(self._bw_profile.get("default_bps", 1_000_000.0))
+            if edge.i in self._ground_nodes or edge.j in self._ground_nodes:
+                bw = float(self._bw_profile.get("gsl_bps", default_bw))
+            elif edge.k in (0, 1) and edge.m in (0, 1):
+                bw = float(self._bw_profile.get("intra_plane_bps", default_bw))
+            elif self._planes > 0 and self._sats_per_plane > 0 and "inter_plane_wide_bps" in self._bw_profile:
+                n_sat = self._planes * self._sats_per_plane
+                if edge.i < n_sat and edge.j < n_sat:
+                    p_i = edge.i // self._sats_per_plane
+                    p_j = edge.j // self._sats_per_plane
+                    dp = min((p_j - p_i) % self._planes, (p_i - p_j) % self._planes)
+                    if dp >= 2:
+                        bw = float(self._bw_profile["inter_plane_wide_bps"])
+                    else:
+                        bw = float(self._bw_profile.get("inter_plane_bps", default_bw))
+                else:
+                    bw = float(self._bw_profile.get("inter_plane_bps", default_bw))
+            else:
+                bw = float(self._bw_profile.get("inter_plane_bps", default_bw))
+
+        self._edge_bw_cache[edge] = bw
+        return bw
+
+    def path_bottleneck_bandwidth(self, path: tuple[Edge, ...] | None) -> float | None:
+        """计算路径上的最小链路物理带宽（即瓶颈带宽）；未启用异构带宽或空路径返回 None。"""
+        if self._bw_profile is None or not path:
+            return None
+        return min(self.edge_bandwidth(e) for e in path)
+
+    def path_effective_rate(self, flow: Flow, path: tuple[Edge, ...] | None) -> float:
+        """计算业务流在给定路径上的真实有效交付速率 r_eff = min(flow.rate, min_e b_e)。
+
+        均质带宽模式下直接 O(1) 返回 float(flow.rate)，保证与历史场景逐位一致。
+        """
+        if self._bw_profile is None or not path:
+            return float(flow.rate)
+        bn = self.path_bottleneck_bandwidth(path)
+        if bn is None:
+            return float(flow.rate)
+        return min(float(flow.rate), float(bn))
+
     def _is_necessary_proactive_switch(self, flow: Flow) -> bool:
         """判定当前在服流是否因服务路径濒临几何失效且余量不足而必须主动预切。"""
         thresh = self.config.switch_shaping_exempt_proactive_s
@@ -471,7 +562,8 @@ class RoutingEnv:
             (self.geometry.lifetime(e, self.time, self.config.lookahead) for e in flow.service_path),
             default=0.0,
         )
-        rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+        eff_rate = self.path_effective_rate(flow, flow.service_path)
+        rem_tx = flow.remaining_data / max(eff_rate, 1e-6)
         return (min_life <= thresh) and (rem_tx > min_life)
 
     def _try_action(self, flow: Flow, action: Action) -> bool:
@@ -573,10 +665,16 @@ class RoutingEnv:
             if flow.remaining_data <= EPS:
                 should_decide = True
                 self._count("completions")
-                self.completion_time_sum += self.time - flow.arrival_time
+                comp_dur = self.time - flow.arrival_time
+                self.completion_time_sum += comp_dur
+                # 按业务额定速率区分大象流 (>=1.5 Mbps) 与老鼠流 (<1.5 Mbps) 完成耗时
+                if flow.rate >= 1_500_000.0:
+                    self.elephant_completion_times.append(comp_dur)
+                else:
+                    self.mice_completion_times.append(comp_dur)
                 pair = self._pair_record(flow)
                 pair['completions'] += 1
-                pair['completion_time_sum'] += self.time - flow.arrival_time
+                pair['completion_time_sum'] += comp_dur
                 del self.flows[fid]
         failed: set[Edge] = set()
         for edge in self._occupied:
@@ -604,7 +702,8 @@ class RoutingEnv:
                     (self.geometry.lifetime(e, self.time, self.config.lookahead) for e in flow.service_path),
                     default=0.0,
                 )
-                old_rem_tx = flow.remaining_data / max(flow.rate, 1e-6)
+                eff_rate = self.path_effective_rate(flow, flow.service_path)
+                old_rem_tx = flow.remaining_data / max(eff_rate, 1e-6)
             if old_broke:
                 flow.service_path = None
                 should_decide = True
@@ -661,14 +760,18 @@ class RoutingEnv:
                     flow_costs[flow.id] = flow_costs.get(flow.id, 0.0) + lat_unit * weights.latency
                 self.service_seconds += duration
                 self.latency_seconds_integral += duration * latency
+                eff_rate = self.path_effective_rate(flow, flow.service_path)
                 # 用事件时长判断恰好完成，避免大 bit 数与浮点时间相乘后
                 # 留下极小残量，导致下一完成事件舍入回当前时刻而陷入死循环。
                 # 这里仅容许 1e-10 秒的数值误差，不是把任务提前一整步结束。
-                completes = math.isclose(flow.remaining_data / flow.rate, duration,
+                completes = math.isclose(flow.remaining_data / eff_rate, duration,
                                          rel_tol=1e-12, abs_tol=1e-10)
-                delivered = flow.remaining_data if completes else min(flow.remaining_data, flow.rate * duration)
+                delivered = flow.remaining_data if completes else min(flow.remaining_data, eff_rate * duration)
                 flow.remaining_data = max(0.0, flow.remaining_data - delivered)
                 self.delivered_data += delivered
+                if duration > 0.0:
+                    self.effective_rate_seconds_integral += eff_rate * duration
+                    self.active_tx_flow_seconds += duration
             elif flow.ever_served:
                 integrals["interruption"] += duration
                 self.interruption_seconds += duration
@@ -1057,7 +1160,11 @@ class RoutingEnv:
                 times.append(self._arrivals[0].arrival_time)
             times.extend(self.time + self.links[e].remaining_pat for e in self._occupied
                          if self.links[e].status == LinkStatus.PAT)
-            times.extend(self.time + f.remaining_data / f.rate for f in self.flows.values() if f.service_path)
+            times.extend(
+                self.time + f.remaining_data / max(self.path_effective_rate(f, f.service_path), 1e-6)
+                for f in self.flows.values()
+                if f.service_path
+            )
             next_time = min(times)
             duration = next_time - self.time
             before = integrals.copy() if discount_rate is not None else None
@@ -1158,7 +1265,7 @@ class RoutingEnv:
                 if self.links[e].status == LinkStatus.PAT
             )
             times.extend(
-                self.time + f.remaining_data / f.rate
+                self.time + f.remaining_data / max(self.path_effective_rate(f, f.service_path), 1e-6)
                 for f in self.flows.values()
                 if f.service_path
             )
@@ -1267,6 +1374,23 @@ class RoutingEnv:
             "proactive_timely_ready_rate": (
                 self.handover_timely_ready / (self.handover_timely_ready + self.handover_missed_expiry)
                 if (self.handover_timely_ready + self.handover_missed_expiry) > 0
+                else None
+            ),
+            "mean_effective_rate_bps": (
+                self.effective_rate_seconds_integral / self.active_tx_flow_seconds
+                if self.active_tx_flow_seconds > 0.0
+                else None
+            ),
+            "elephant_completions": len(self.elephant_completion_times),
+            "mice_completions": len(self.mice_completion_times),
+            "elephant_mean_completion_seconds": (
+                sum(self.elephant_completion_times) / len(self.elephant_completion_times)
+                if self.elephant_completion_times
+                else None
+            ),
+            "mice_mean_completion_seconds": (
+                sum(self.mice_completion_times) / len(self.mice_completion_times)
+                if self.mice_completion_times
                 else None
             ),
             'per_pair': per_pair,

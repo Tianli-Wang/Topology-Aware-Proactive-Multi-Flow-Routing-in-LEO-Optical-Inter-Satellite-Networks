@@ -3781,6 +3781,7 @@ def _eval_single_seed_with_env(
             proactive_trigger_s=float(policy_spec.get("proactive_trigger_s", 5.0)),
             use_lookahead=bool(policy_spec.get("use_lookahead", True)),
             max_paths=env.config.max_paths,
+            bw_greedy=bool(policy_spec.get("bw_greedy", False)),
         )
     elif kind == "checkpoint":
         policy = load_any_policy(
@@ -3988,6 +3989,11 @@ def _eval_single_seed_with_env(
         "mean_completion_seconds": env_sum["mean_completion_seconds"],
         "mean_propagation_seconds": env_sum["mean_propagation_seconds"],
         "mean_end_to_end_seconds": env_sum["mean_end_to_end_seconds"],
+        "mean_effective_rate_bps": env_sum.get("mean_effective_rate_bps"),
+        "elephant_completions": int(env_sum.get("elephant_completions", 0)),
+        "mice_completions": int(env_sum.get("mice_completions", 0)),
+        "elephant_mean_completion_seconds": env_sum.get("elephant_mean_completion_seconds"),
+        "mice_mean_completion_seconds": env_sum.get("mice_mean_completion_seconds"),
         "tx_utilization": env_sum["tx_utilization"],
         "used_utilization": env_sum["used_utilization"],
         "switches": int(env_sum["switches"]),
@@ -4184,6 +4190,11 @@ def evaluate_methods_parallel(
         "mean_completion_seconds",
         "mean_propagation_seconds",
         "mean_end_to_end_seconds",
+        "mean_effective_rate_bps",
+        "elephant_completions",
+        "mice_completions",
+        "elephant_mean_completion_seconds",
+        "mice_mean_completion_seconds",
         "tx_utilization",
         "used_utilization",
         "switches",
