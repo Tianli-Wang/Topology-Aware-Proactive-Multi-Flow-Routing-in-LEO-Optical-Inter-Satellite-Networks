@@ -808,3 +808,43 @@ def test_hierarchical_two_stage_greedy_decoding():
     assert int(_select_action_index(dist_d, deterministic=True, enable_hierarchical_head=True, has_cancel=False)) == 0
 
 
+def test_pat_annealing_schedule_and_hier_bias_init_passthrough():
+    """验证冷建链 PAT 退火调度边界值，以及 TrainConfig 列表形 hier_route_bias_init 透传到模型。"""
+    from leo_routing.learning.hetero_model import build_actor_critic
+    from leo_routing.learning.parallel import scheduled_pat_start_weight
+    from leo_routing.learning.trainer import TrainConfig
+
+    cfg_none = TrainConfig(updates=10, train_pat_start_weight=None, train_pat_start_weight_final=0.0)
+    assert scheduled_pat_start_weight(cfg_none, 0) is None
+
+    cfg_const = TrainConfig(updates=10, train_pat_start_weight=0.15, train_pat_start_weight_final=None)
+    assert scheduled_pat_start_weight(cfg_const, 0) == pytest.approx(0.15)
+    assert scheduled_pat_start_weight(cfg_const, 9) == pytest.approx(0.15)
+
+    # 11 轮更新 (idx 0..10)，前半程 0..5 维持 0.15，后半程 5..10 线性退火到 0.0
+    cfg_anneal = TrainConfig(
+        updates=11,
+        train_pat_start_weight=0.15,
+        train_pat_start_weight_final=0.0,
+        train_pat_start_anneal_start_ratio=0.5,
+    )
+    assert scheduled_pat_start_weight(cfg_anneal, 0) == pytest.approx(0.15)
+    assert scheduled_pat_start_weight(cfg_anneal, 5) == pytest.approx(0.15)
+    assert scheduled_pat_start_weight(cfg_anneal, 7) == pytest.approx(0.09)
+    assert scheduled_pat_start_weight(cfg_anneal, 10) == pytest.approx(0.0)
+
+    # 模拟 JSON 反序列化传入 list，TrainConfig 应规范化为 tuple 且透传给分层偏置参数
+    cfg_hier = TrainConfig(
+        enable_hierarchical_head=True,
+        hier_route_bias_init=[-3.5, 2.5, 2.0, -2.5],  # type: ignore[arg-type]
+    )
+    assert cfg_hier.hier_route_bias_init == (-3.5, 2.5, 2.0, -2.5)
+    model = build_actor_critic(
+        hidden_dim=32,
+        enable_hierarchical_head=cfg_hier.enable_hierarchical_head,
+        hier_route_bias_init=cfg_hier.hier_route_bias_init,
+    )
+    assert model.actor_hier_route_bias is not None
+    assert model.actor_hier_route_bias.detach().tolist() == pytest.approx([-3.5, 2.5, 2.0, -2.5])
+
+

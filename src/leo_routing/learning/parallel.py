@@ -91,6 +91,30 @@ def _configured_chunk_limits(
     return graph_limit, demand_limit
 
 
+def scheduled_pat_start_weight(cfg: TrainConfig, batch_idx: int) -> float | None:
+    """计算第 batch_idx 轮（0-indexed）生效的冷建链 PAT 塑形权重。
+
+    未设置 ``train_pat_start_weight`` 时返回 ``None``；未设置 ``train_pat_start_weight_final`` 时
+    全程保持常量；否则在进度超过 ``train_pat_start_anneal_start_ratio`` 后线性退火至目标终值。
+    """
+    if cfg.train_pat_start_weight is None:
+        return None
+    w0 = float(cfg.train_pat_start_weight)
+    if cfg.train_pat_start_weight_final is None:
+        return w0
+    w1 = float(cfg.train_pat_start_weight_final)
+    total = max(1, int(cfg.updates) - 1)
+    idx = max(0, int(batch_idx))
+    if idx >= total:
+        return w1
+    start_ratio = float(cfg.train_pat_start_anneal_start_ratio)
+    start_idx = start_ratio * float(total)
+    if float(idx) <= start_ratio * float(total) or start_idx >= float(total):
+        return w0
+    frac = min(1.0, max(0.0, (float(idx) - start_idx) / max(1e-12, float(total) - start_idx)))
+    return w0 + frac * (w1 - w0)
+
+
 def apply_training_shaping_weights(
     raw_config: dict,
     *,
@@ -1268,6 +1292,7 @@ def _rollout_worker_loop(
             peer_opp_dim=cfg.peer_opp_dim,
             center_expiring_peer_opp=cfg.center_expiring_peer_opp,
             enable_hierarchical_head=cfg.enable_hierarchical_head,
+            hier_route_bias_init=cfg.hier_route_bias_init,
         ).to("cpu")
         model.eval()
         order_rng = random.Random(worker_order_seed)
@@ -1338,6 +1363,13 @@ def _rollout_worker_loop(
                 )
                 _warmup_env_with_btrdr(env, cfg.warmup_seconds, cur_order_seed, cfg.use_lookahead)
                 order_rng = random.Random(cur_order_seed)
+            # 动态同步当前轮次的冷建链 PAT 退火权重到 worker 环境配置，仅作用于训练期奖励
+            cur_pat_w = scheduled_pat_start_weight(cfg, worker_batch_idx)
+            if cur_pat_w is not None and env.config.weights.pat_start != cur_pat_w:
+                env.config = replace(
+                    env.config,
+                    weights=replace(env.config.weights, pat_start=cur_pat_w),
+                )
             worker_batch_idx += 1
             collect_start = perf_counter()
             rollout = collect_rollout(
@@ -1750,6 +1782,7 @@ class ParallelRolloutPool:
                         peer_opp_dim=self.config.peer_opp_dim,
                         center_expiring_peer_opp=self.config.center_expiring_peer_opp,
                         enable_hierarchical_head=self.config.enable_hierarchical_head,
+                        hier_route_bias_init=self.config.hier_route_bias_init,
                     ).to("cpu")
                     self._single_model.eval()
                 self._single_model.load_state_dict(req.single_state_cpu)
@@ -1777,6 +1810,13 @@ class ParallelRolloutPool:
                     self.config.use_lookahead,
                 )
                 self._single_order_rng = random.Random(cur_order_seed)
+            # 单进程模式同步更新当前轮次的冷建链 PAT 退火权重
+            cur_pat_w = scheduled_pat_start_weight(self.config, self._single_batch_idx)
+            if cur_pat_w is not None and self._single_env.config.weights.pat_start != cur_pat_w:
+                self._single_env.config = replace(
+                    self._single_env.config,
+                    weights=replace(self._single_env.config.weights, pat_start=cur_pat_w),
+                )
             self._single_batch_idx += 1
             collect_start = perf_counter()
             rollout = collect_rollout(
@@ -2985,6 +3025,7 @@ def train_parallel_mappo(
             peer_opp_dim=config.peer_opp_dim,
             center_expiring_peer_opp=config.center_expiring_peer_opp,
             enable_hierarchical_head=config.enable_hierarchical_head,
+            hier_route_bias_init=config.hier_route_bias_init,
         ).to(device)
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (
@@ -3468,6 +3509,7 @@ def train_parallel_mappo(
                         else None
                     ),
                     cur_entropy_coef=cur_ent_coef,
+                    cur_pat_start_weight=scheduled_pat_start_weight(config, update_index),
                     cur_actor_lr=cur_actor_lr,
                     cur_actor_encoder_lr=cur_encoder_lr,
                     cur_bc_kl_coef=cur_bc_kl_coef,

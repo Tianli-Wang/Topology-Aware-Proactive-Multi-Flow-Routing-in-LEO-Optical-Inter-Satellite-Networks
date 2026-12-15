@@ -62,3 +62,33 @@ def test_btrdr_no_lookahead_does_not_read_future_lifetime():
     assert cand_snap.candidates[0]
     order, actions = BTRDRRandPolicy(use_lookahead=False).decide(env, cand_snap)
     assert order == (0,) and 0 in actions
+    # 在服路径未断开时，无前瞻反应式基线严守当前路径不发生无意义重选
+    assert actions[0] == Action.keep()
+
+
+def test_btrdr_reactive_holds_until_break_then_reroutes():
+    """验证 use_lookahead=False 在服保持、断链后反应式重选的完整语义。"""
+    old, backup = Edge(0, 0, 1, 0), Edge(0, 1, 1, 1)
+    geometry = ContactPlan((0, 1), (Contact(old, 1.5, windows=((0.0, 1.5),)), Contact(backup, 10.0)))
+    env = RoutingEnv(
+        EnvConfig(delta_t=1.0, pat_duration=1.0, light_speed=1.0, event_driven=True, channel_slots=4),
+        geometry,
+        ScriptedTraffic(),
+    )
+    env.add_flow(Flow(0, 0, 1, 0.0, 20.0, 20.0, 1.0))
+    policy = BTRDRRandPolicy(use_lookahead=False, proactive_trigger_s=0.0)
+    # 建链并用完 old 接触窗口前，保持旧路径；t=1.5 old 断开后转入中断，下一步反应式切到 backup
+    saw_keep_on_service = False
+    saw_reroute_after_break = False
+    for _ in range(5):
+        snap = env.observe()
+        flow = snap.flows[0]
+        _, acts = policy.decide(env, snap)
+        if flow.service_path == (old,):
+            assert acts[0] == Action.keep()
+            saw_keep_on_service = True
+        elif env.time >= 1.5 and flow.service_path is None and flow.target_path is None:
+            assert acts[0] == Action.route((backup,))
+            saw_reroute_after_break = True
+        env.step(acts)
+    assert saw_keep_on_service and saw_reroute_after_break

@@ -116,6 +116,10 @@ class TrainConfig:
     # 仅训练期生效的奖励塑形权重覆写（None 表示沿用环境原始 weights）；评估与落盘检查点始终保留纯净原始权重
     train_switch_weight: float | None = None
     train_pat_start_weight: float | None = None
+    # 训练期冷建链塑形末轮退火目标权重（None 表示全程保持 train_pat_start_weight 常量）
+    train_pat_start_weight_final: float | None = None
+    # 冷建链塑形权重开始线性退火的训练进度比例（0.5 表示前半程维持初值、后半程线性退火至 final）
+    train_pat_start_anneal_start_ratio: float = 0.5
     # 训练期切换塑形豁免阈值（秒）：对服务路径剩余寿命 ≤ 该阈值且未传完的流免除 switch 惩罚
     train_switch_exempt_proactive_s: float | None = None
     # Actor 解冻后线性学习率预热轮数与逐步衰减的 BC 锚定 KL 正则系数
@@ -181,6 +185,8 @@ class TrainConfig:
     peer_expiring_trigger_s: float = 10.0
     # 分层动作概率分解头：保持大类探索概率与候选路径数量解耦，无硬掩码下消除初始切换风暴
     enable_hierarchical_head: bool = False
+    # 分层动作类别偏置初值，依次对应：稳态留守、临期切换、待接入建链、其余备用状态
+    hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5)
     entropy_coefficient_final: float | None = None
     lr_schedule: str = "constant"
     actor_lr_min_ratio: float = 0.1
@@ -265,7 +271,13 @@ class TrainConfig:
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
                 raise ValueError(f"{name} 必须是有限非负数")
-        for name in ("train_switch_weight", "train_pat_start_weight", "train_switch_exempt_proactive_s", "safe_keep_min_life_s"):
+        for name in (
+            "train_switch_weight",
+            "train_pat_start_weight",
+            "train_pat_start_weight_final",
+            "train_switch_exempt_proactive_s",
+            "safe_keep_min_life_s",
+        ):
             value = getattr(self, name)
             if value is not None and (
                 isinstance(value, bool)
@@ -274,6 +286,13 @@ class TrainConfig:
                 or value < 0.0
             ):
                 raise ValueError(f"{name} 必须是 None 或有限非负数")
+        if (
+            isinstance(self.train_pat_start_anneal_start_ratio, bool)
+            or not isinstance(self.train_pat_start_anneal_start_ratio, (int, float))
+            or not math.isfinite(self.train_pat_start_anneal_start_ratio)
+            or not (0.0 <= float(self.train_pat_start_anneal_start_ratio) <= 1.0)
+        ):
+            raise ValueError("train_pat_start_anneal_start_ratio 必须在 [0.0, 1.0] 内")
         if (
             isinstance(self.actor_warmup_updates, bool)
             or not isinstance(self.actor_warmup_updates, int)
@@ -391,6 +410,16 @@ class TrainConfig:
             raise ValueError("peer_expiring_trigger_s 必须是有限正数")
         if not isinstance(self.enable_hierarchical_head, bool):
             raise ValueError("enable_hierarchical_head 必须是布尔值")
+        if isinstance(self.hier_route_bias_init, (str, bytes)) or not isinstance(
+            self.hier_route_bias_init, (tuple, list)
+        ) or len(self.hier_route_bias_init) != 4:
+            raise ValueError("hier_route_bias_init 必须是长度为 4 的数值序列")
+        parsed_biases: list[float] = []
+        for item in self.hier_route_bias_init:
+            if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+                raise ValueError("hier_route_bias_init 的每个元素都必须是有限浮点数")
+            parsed_biases.append(float(item))
+        object.__setattr__(self, "hier_route_bias_init", tuple(parsed_biases))
         if self.entropy_coefficient_final is not None and (
             isinstance(self.entropy_coefficient_final, bool)
             or not isinstance(self.entropy_coefficient_final, (int, float))
@@ -1244,6 +1273,7 @@ def train(
             peer_opp_dim=config.peer_opp_dim,
             center_expiring_peer_opp=config.center_expiring_peer_opp,
             enable_hierarchical_head=config.enable_hierarchical_head,
+            hier_route_bias_init=config.hier_route_bias_init,
         ).to(device)
         if (
             config.init_keep_logit_bias != 0.0
@@ -1661,6 +1691,7 @@ def load_policy(
         peer_opp_dim=inferred_peer_dim,
         center_expiring_peer_opp=config.center_expiring_peer_opp,
         enable_hierarchical_head=config.enable_hierarchical_head,
+        hier_route_bias_init=config.hier_route_bias_init,
     ).to(target_device)
     model.load_state_dict(state_dict)
     if allow_rejection is None:

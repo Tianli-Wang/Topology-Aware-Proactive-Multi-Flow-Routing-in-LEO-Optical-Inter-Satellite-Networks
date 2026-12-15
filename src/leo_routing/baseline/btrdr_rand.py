@@ -93,7 +93,11 @@ class BTRDRRandPolicy:
             if flow.target_path is not None:
                 actions[fid] = Action.keep()
                 continue
-            if flow.service_path is not None and self.use_lookahead:
+            if flow.service_path is not None:
+                if not self.use_lookahead:
+                    # 无星历前瞻反应式基线：在服路径未断开前严守当前路径，不访问 future_lifetime，避免每秒无意义乱切
+                    actions[fid] = Action.keep()
+                    continue
                 min_life = min(
                     (work_snap.future_lifetime.get(e, 0.0) for e in flow.service_path),
                     default=0.0,
