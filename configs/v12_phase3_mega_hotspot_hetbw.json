@@ -111,7 +111,7 @@
     "use_lookahead": true,
     "warmup_seconds": 60.0,
     "bc_warmup_steps": 0,
-    "bc_epochs": 0,
+    "bc_epochs": 1,
     "bc_learning_rate": 0.0003,
     "critic_steady_state_init": true,
     "critic_warmup_updates": 4,

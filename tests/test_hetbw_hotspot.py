@@ -317,12 +317,16 @@ def test_config_file_switching_uniform_vs_hotspot_hetbw():
     raw_a = json.loads((ROOT / "configs" / "v12_phase3_mega_heavy.json").read_text(encoding="utf-8-sig"))
     raw_b = json.loads((ROOT / "configs" / "v12_phase3_mega_hotspot_hetbw.json").read_text(encoding="utf-8-sig"))
 
-    # 检查训练配置自动推断维度：场景 A -> 8 维，场景 B -> 12 维
+    # 检查训练配置自动推断维度与 TrainConfig 合法性：场景 A -> 8 维，场景 B -> 12 维
     tr_a = build_hetbw_train_config(raw_a, "t1_anneal", updates=10)
     tr_b = build_hetbw_train_config(raw_b, "t1_anneal", updates=10)
+    tr_b2 = build_hetbw_train_config(raw_b, "t2_hier_anneal", updates=10)
     assert tr_a["training"]["peer_opp_dim"] == 8
     assert tr_b["training"]["peer_opp_dim"] == 12
     assert tr_b["training"]["train_pat_start_weight_final"] == pytest.approx(0.05)
+    TrainConfig(**tr_a["training"])
+    TrainConfig(**tr_b["training"])
+    TrainConfig(**tr_b2["training"])
 
     # 用小规模Walker几何快速验证 build_env_from_raw 双态行为差异
     for r in (raw_a, raw_b):
