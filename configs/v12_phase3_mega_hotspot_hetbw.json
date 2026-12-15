@@ -13,7 +13,7 @@
     },
     "ground_stations_file": "configs/ground_stations_global.csv",
     "traffic_pairs_file": "configs/traffic_pairs_hot36.csv",
-    "traffic_scale": 1.2,
+    "traffic_scale": 0.85,
     "hotspot_pairs": [
       "NewYork-London",
       "London-NewYork",
@@ -22,7 +22,7 @@
       "NewYork-Paris",
       "Miami-Madrid"
     ],
-    "hotspot_multiplier": 3.5,
+    "hotspot_multiplier": 3.0,
     "flow_classes": [
       {
         "name": "mice",
