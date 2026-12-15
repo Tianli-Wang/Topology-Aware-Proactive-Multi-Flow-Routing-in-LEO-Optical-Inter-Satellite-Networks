@@ -21,7 +21,10 @@ from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
 from leo_routing.core.config import CostWeights, EnvConfig
 from leo_routing.core.environment import RoutingEnv
 from leo_routing.core.models import Action, Edge, Flow
-from leo_routing.learning.batching import _prepare_actor_chunks_cpu
+from leo_routing.learning.batching import (
+    _prepare_actor_chunks_cpu,
+    is_trainable_actor_sample,
+)
 from leo_routing.learning.hetero_model import build_actor_critic
 from leo_routing.learning.parallel import build_env_from_raw
 from leo_routing.learning.peer_opp import (
@@ -295,7 +298,9 @@ def test_peer_opp_12dim_and_batching_backward_compat():
         updates=1,
     )
     ro = collect_rollout(env, model12, 3, config=cfg_tr)
-    flat_samples = [s for rnd in ro.flow_samples for s in rnd]
+    flat_samples = [
+        s for rnd in ro.flow_samples for s in rnd if is_trainable_actor_sample(s)
+    ]
     assert any(
         getattr(s, "peer_opp_features", None) is not None and s.peer_opp_features.shape[-1] == 12
         for s in flat_samples
