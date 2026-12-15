@@ -4,7 +4,7 @@
 1. benchmark：量化 1,584 星向量化几何预计算、单步 observe() / BTRDR 搜索 / 紧凑构图耗时、
    CPU 多进程（1 vs N）采样加速比，以及 CUDA 合批反向传播耗时与显存峰值；
 2. train：按方法名调度并行训练（hetero_mappo / attn_mappo / wo_port / wo_share /
-   wo_lookahead / dga_ies / grouting），原生支持 --workers 多进程采样与 --device cuda 更新；
+   wo_peer_msg / wo_lookahead / dga_ies / grouting），原生支持 --workers 多进程采样与 --device cuda 更新；
 3. eval：在配对种子上并行评估 btrdr_rand 与多个已训练检查点，自动校验外生到达指纹一致
    与零违例，汇总 Main-Perf 全套 Section VI-C 指标表与 CSV/JSON；
 4. smoke：一键在真实 1,584 星 + 36 热门 OD 场景上用本地 GPU + 多核 CPU 跑通全部 5 个方法。
@@ -78,6 +78,8 @@ def _build_mappo_config(
         params.update(arch="r3_hetero", ablate_share=False, ablate_port=True, use_lookahead=True)
     elif method == "wo_share":
         params.update(arch="r3_hetero", ablate_share=True, ablate_port=False, use_lookahead=True)
+    elif method == "wo_peer_msg":
+        params.update(arch="r3_hetero", ablate_share=True, ablate_port=True, use_lookahead=True)
     elif method == "wo_lookahead":
         params.update(arch="r3_hetero", ablate_share=False, ablate_port=False, use_lookahead=False)
     elif method == "seq_arrival":
@@ -258,6 +260,7 @@ def run_train_method(
         "attn_mappo",
         "wo_port",
         "wo_share",
+        "wo_peer_msg",
         "wo_lookahead",
         "seq_arrival",
         "joint_clip",
@@ -618,6 +621,7 @@ def main(argv: list[str] | None = None) -> None:
             "attn_mappo",
             "wo_port",
             "wo_share",
+            "wo_peer_msg",
             "wo_lookahead",
             "seq_arrival",
             "joint_clip",

@@ -29,8 +29,11 @@ def build_purerl_v4_config(
     pat_start_weight_final: float = 0.0,
     pat_anneal_start_ratio: float = 0.5,
     hier_expiring_bias: float = 2.5,
+    enable_peer_opp_head: bool = True,
+    ablate_share: bool = False,
+    ablate_port: bool = False,
 ) -> dict:
-    """构造纯 RL v4 训练配置字典（支持冷链 PAT 线性退火与分层临期偏置设定）。"""
+    """构造纯 RL v4 训练配置字典（支持冷链 PAT 线性退火、分层临期偏置与同伴信息消融开关）。"""
     cfg_raw = deepcopy(base_raw)
     cfg_raw.pop("num_workers", None)
     tr = cfg_raw.setdefault("training", {})
@@ -58,10 +61,12 @@ def build_purerl_v4_config(
             "critic_warmup_updates": 4,
             "actor_warmup_updates": 3,
             "reset_env_every_updates": 10,
-            "enable_peer_opp_head": True,
+            "enable_peer_opp_head": bool(enable_peer_opp_head),
             "peer_opp_dim": 8,
             "center_expiring_peer_opp": True,
             "peer_expiring_trigger_s": 10.0,
+            "ablate_share": bool(ablate_share),
+            "ablate_port": bool(ablate_port),
             "init_keep_logit_bias": 0.0,
             "train_pat_start_weight": float(pat_start_weight),
             "train_pat_start_weight_final": float(pat_start_weight_final),
@@ -113,6 +118,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--pat-start-weight-final", type=float, default=0.0)
     parser.add_argument("--pat-anneal-start-ratio", type=float, default=0.5)
     parser.add_argument("--hier-expiring-bias", type=float, default=2.5)
+    parser.add_argument("--no-peer-opp-head", action="store_true", help="关闭顶层 8 维同伴机会成本残差头")
+    parser.add_argument("--ablate-share", action="store_true", help="关闭底层同边共享消息 m^share")
+    parser.add_argument("--ablate-port", action="store_true", help="关闭底层异向端口争用消息 m^port")
     parser.add_argument("--checkpoint-updates", type=int, nargs="*", default=None)
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args(argv)
@@ -127,6 +135,18 @@ def main(argv: list[str] | None = None) -> None:
         ckpts = tuple(u for u in (80, 120) if u < updates)
 
     base_raw = json.loads(args.base_config.read_text(encoding="utf-8-sig"))
+    enable_peer_head = not bool(args.no_peer_opp_head)
+    ablate_share = bool(args.ablate_share)
+    ablate_port = bool(args.ablate_port)
+    if ablate_share and ablate_port:
+        train_method = "wo_peer_msg"
+    elif ablate_share:
+        train_method = "wo_share"
+    elif ablate_port:
+        train_method = "wo_port"
+    else:
+        train_method = "hetero_mappo"
+
     patched = build_purerl_v4_config(
         base_raw,
         args.arm,
@@ -137,15 +157,19 @@ def main(argv: list[str] | None = None) -> None:
         pat_start_weight_final=args.pat_start_weight_final,
         pat_anneal_start_ratio=args.pat_anneal_start_ratio,
         hier_expiring_bias=args.hier_expiring_bias,
+        enable_peer_opp_head=enable_peer_head,
+        ablate_share=ablate_share,
+        ablate_port=ablate_port,
     )
     args.output_config.parent.mkdir(parents=True, exist_ok=True)
     args.output_config.write_text(
         json.dumps(patched, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     print(
-        f"[purerl_v4_prepare] arm={args.arm} seed={args.seed} updates={updates} "
+        f"[purerl_v4_prepare] arm={args.arm} method={train_method} seed={args.seed} updates={updates} "
         f"pat={args.pat_start_weight}->{args.pat_start_weight_final}@{args.pat_anneal_start_ratio} "
-        f"hier_exp_bias={args.hier_expiring_bias} ckpts={ckpts} config={args.output_config}",
+        f"hier_exp_bias={args.hier_expiring_bias} peer_head={enable_peer_head} "
+        f"ablate_share={ablate_share} ablate_port={ablate_port} ckpts={ckpts} config={args.output_config}",
         flush=True,
     )
 
@@ -159,7 +183,7 @@ def main(argv: list[str] | None = None) -> None:
     phase3._ensure_cpp_backend(True)
     res = phase3.run_train_method(
         args.output_config,
-        "hetero_mappo",
+        train_method,
         args.output_dir,
         workers=args.workers,
         seed=args.seed,

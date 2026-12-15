@@ -848,3 +848,56 @@ def test_pat_annealing_schedule_and_hier_bias_init_passthrough():
     assert model.actor_hier_route_bias.detach().tolist() == pytest.approx([-3.5, 2.5, 2.0, -2.5])
 
 
+def test_wo_peer_msg_and_no_peer_head_zero_peer_leak():
+    """验证关闭底层同伴消息 (wo_peer_msg) 与顶层同伴头后，同伴存在与否对 Actor 打分零泄漏。"""
+    from leo_routing.experiment.phase3 import _build_mappo_config
+
+    cfg_abl = _build_mappo_config(
+        {"training": {"enable_peer_opp_head": False}},
+        "wo_peer_msg",
+        seed=7,
+        updates=10,
+        rollout_steps=None,
+        device="cpu",
+    )
+    assert cfg_abl.arch == "r3_hetero"
+    assert cfg_abl.ablate_share is True and cfg_abl.ablate_port is True
+    assert cfg_abl.enable_peer_opp_head is False
+
+    edges = (Edge(0, 0, 1, 0), Edge(0, 1, 2, 0), Edge(0, 1, 1, 1), Edge(1, 0, 2, 1))
+    geom = _ContentionMiniGeometry(edges)
+    cfg = EnvConfig(delta_t=1.0, pat_duration=1.0, light_speed=1.0, event_driven=True, channel_slots=4)
+
+    env_two = RoutingEnv(cfg, geom, ScriptedTraffic())
+    env_two.add_flow(Flow(1, 0, 2, 0.0, 20.0, 20.0, 1.0))
+    env_two.add_flow(Flow(2, 0, 2, 0.0, 20.0, 20.0, 1.0))
+    snap_two = btrdr_candidate_snapshot(env_two.observe(), max_paths=4)
+    g_two = build_hetero_graph(snap_two, allow_cancel=True, use_lookahead=True, compact_edges=True)
+
+    env_one = RoutingEnv(cfg, geom, ScriptedTraffic())
+    env_one.add_flow(Flow(1, 0, 2, 0.0, 20.0, 20.0, 1.0))
+    snap_one = btrdr_candidate_snapshot(env_one.observe(), max_paths=4)
+    g_one = build_hetero_graph(snap_one, allow_cancel=True, use_lookahead=True, compact_edges=True)
+
+    idx_two = g_two.flow_ids.index(1)
+    idx_one = g_one.flow_ids.index(1)
+    mask_two = torch.tensor(env_two.can_preview_actions(snap_two, 1, g_two.actions[idx_two]), dtype=torch.bool)
+    mask_one = torch.tensor(env_one.can_preview_actions(snap_one, 1, g_one.actions[idx_one]), dtype=torch.bool)
+
+    torch.manual_seed(123)
+    for use_hier in (False, True):
+        model = build_actor_critic(
+            hidden_dim=32,
+            ablate_share=True,
+            ablate_port=True,
+            enable_peer_opp_head=False,
+            enable_hierarchical_head=use_hier,
+            hier_route_bias_init=(-3.5, 2.5, 2.0, -2.5),
+        )
+        model.eval()
+        with torch.no_grad():
+            d_two = model.masked_distribution(g_two, idx_two, mask_two)
+            d_one = model.masked_distribution(g_one, idx_one, mask_one)
+        assert torch.allclose(d_two.logits, d_one.logits, atol=1e-5)
+
+
