@@ -75,7 +75,9 @@
 - [x] **【阶段二全线突破 · 场景 B】热点突发走廊 + 异构瓶颈带宽 + 公平同伴消融（Wave 1 → Wave 3 与 20 种子盲测）**
   - **已落地实现（`02b960e` / `d997e32` / `6c8a526`）**：完整保留场景 A 与场景 B 通过配置文件一键切换，零 C++17 `.so` 重编引入 12 维同伴机会成本头、4 维 Critic 流级真实瓶颈带宽读出、临期主动预切 PAT 塑形豁免、可学习带宽线性先验、`actor_peer_head_lr_scale = 5.0` 参数组学习率缩放与严格零泄漏 6 维同伴列消融开关 `ablate_peer_opp_peer_cols`；详见 [**SCENARIO_B_VERIFICATION.md**](SCENARIO_B_VERIFICATION.md)。
   - **Wave 3 里程碑结论（统一固定命名）**：解除顶层 `PeerOpp` 学习率饥饿（`actor_peer_head_lr_scale = 5.0`, `sw = 0.25`）后，完整 **`Hetero-MAPPO`**（`w3_full_s7 @ 160 轮`）在场景 B 20 种子盲测中取得 **`57.883 ± 8.477 /s`**——以 **`-3.382 /s`（`-5.52%`，`18 胜 2 负`，$t = -5.03$）显著战胜强带宽贪心基线 `BTRDR-BW`（`61.265 /s`）**，以 **`-11.249 /s`（`-16.27%`，`20 胜 0 负` 全胜清扫，$t = -11.47$）碾压 `BTRDR-Rand`（`69.132 /s`）**；同时在同架构严格零泄漏对照中，完整 `Hetero-MAPPO` 以 **`-3.482 /s`（`-5.67%`，`17 胜 3 负`，$t = -4.38$）稳定胜出 `w/o Peer`（`61.365 /s`）**，证明在 `w/o Peer` 刚好追平单流上限 `BTRDR-BW` 的基础上，跨流同伴协同感知是打破 `~61.3 /s` 单流天花板、将等待降 `-2.495 /s`、将 2×中断降 `-15.0%`、并将及时预切换率从 `49.6%` 跃升至 `70.3%` 的决定性来源。
-- [ ] **【可选收尾 · 多随机种子复现】场景 B 补充独立随机种子 `seed=17` 验证与常规同构场景收尾**
-  - 可在 `asus-server` 上为场景 B 的 `Hetero-MAPPO` 与 `w/o Peer` 补充第二个随机种子（`seed=17`），进一步压实顶会级多随机种子统计稳健性；场景 A（`configs/v12_phase3_mega_heavy.json`）如有需要也可按需补充 `seed=17` 收尾对照。
-- [ ] **【论文写作与可视化制图】**
-  - 将已锁定的统一固定命名与场景 A + 场景 B（含 Wave 3 `57.883 /s` 与公平 `w/o Peer` 消融）全量结果更新入 [`Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md`](Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md)，并制作成本分项对比图与典型协同让路/预切换轨迹图。
+- [x] **【多随机种子独立复现已闭环 · 场景 B】独立随机种子 `seed=17` 双卡复现与双种子统计汇总**
+  - 已在 `asus-server` 上完成 `seed=17` 全套双卡训练（`Hetero-MAPPO` `49.8 min`、`w/o Peer` `40.1 min`）及 5 种子验证 + 20 种子盲测（`hetbw-b-w3-s17-eval-1216`，`paired_arrivals_verified=True`, `total_invalid=0`）：
+  - **`seed=17` 盲测**：`Hetero-MAPPO` 取得 **`59.576 ± 9.548 /s`**，独立胜出 `BTRDR-BW`（`61.265 /s`，`-1.689 /s` / `12–8`）及同种子零泄漏 `w/o Peer`（`61.643 /s`，`-2.067 /s` / `14–6`），并以 `-9.556 /s`（`19–1`）碾压 `BTRDR-Rand`；
+  - **双随机种子汇总均值（`seed=7` & `seed=17`，20 条盲测轨迹配对检验）**：`Hetero-MAPPO` 均值 **`58.730 ± 8.793 /s`**，相对 `BTRDR-BW` 净降 **`-2.536 /s`（`-4.14%`，`14–6` 胜，$t = -2.95$）**、相对 `w/o Peer`（`61.504 /s`）净降 **`-2.775 /s`（`-4.51%`，`16–4` 胜，$t = -3.67$）**、相对 `BTRDR-Rand` 净降 **`-10.402 /s`（`-15.05%`，`20–0` 全胜，$t = -9.97$）**；而 `w/o Peer` 在两个独立种子上与 `BTRDR-BW` 精确统计打平（`+0.239 /s`, `10–10`, $t = +0.25$）。
+- [x] **【论文写作与核心制图已就位】**
+  - 已将统一固定命名、单一无硬掩码主线推导与场景 A + 场景 B（含双种子复现汇总与 2 组高清配图）全面合入 [`Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md`](Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md)；后续仅按需补充表 II 扩展学习基线或典型轨迹可视化切片。
