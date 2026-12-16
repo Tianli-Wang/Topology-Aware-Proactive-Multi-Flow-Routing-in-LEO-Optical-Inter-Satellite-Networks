@@ -1,0 +1,142 @@
+\section{Heterogeneous Graph Policy}\label{sec:policy}
+\input{figures/policy}
+\subsection{Factorization and Information Available to the Actor}
+The controller implements a shared actor conditioned on the current flow and the reservation prefix. Conditional on the order, its joint action probability is
+\begin{equation}
+ \pi_\theta(\mathbf a_n\mid s_n,\sigma_n)=
+ \prod_{k=1}^{|\mathcal F(t_n)|}
+ \pi_\theta(a_{\sigma_n(k)}\mid o_{\sigma_n(k)}^k).
+ \label{eq:joint}
+\end{equation}
+Observation $o_i^k$ contains the local graph needed to score $i$ at $s_n^{k-1}$, the results of feasibility checks, and candidate-specific externality features. An earlier flow's unchosen candidates no longer contribute speculative demand. Its actual reservations remain visible. This distinction prevents a flow from continuing to compete through options it has already declined.
+
+Fig.~\ref{fig:policy} shows the two routes by which information reaches the actor. Graph messages encode the competitors at each resource. Candidate-specific features estimate what happens to their alternatives under an action. The latter can distinguish two paths that encounter the same competitors but eliminate different subsets of their alternatives.
+
+\subsection{Demand Relations and Two Message Channels}
+We build a typed graph over flows, paths, and physical edges. A demand relation $(i,e)$ exists when flow $i$ holds $e$ or a feasible candidate uses it. Multiple candidates of $i$ sharing $e$ contribute to a single relation, preventing one flow with many nearly identical paths from being counted as many competitors. Terminal identifiers index the edges that cannot coexist. Table~\ref{tab:features} lists the main inputs.
+
+\begin{table}[t]
+\caption{Graph Inputs at a Decision Prefix}\label{tab:features}
+\centering\footnotesize
+\begin{tabular}{@{}lrp{5.26cm}@{}}
+\toprule
+Object & Dim. & Examples of observed quantities\\
+\midrule
+Flow & 20 & Residual volume, age, service status, held lifetimes, feasible alternatives, release estimates\\
+Path & 18 & Delay, active fraction, bottleneck slots, readiness probability, mean and tail setup time\\
+Edge & 18 & State, geometry, occupancy, residual contact time, acquisition statistics\\
+Terminal & 7 & Endpoint state and local resource availability\\
+Demand & 6 & Service and target holdings, candidate demand, and estimated holding time\\
+Path--edge & 4 & Attributes of the hop within a candidate\\
+Global & 10 & Aggregate state for the centralized critic\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Write $x_i,x_{ip},x_e,x_{ie}$ for flow, path, edge, and demand inputs. Let $[\,\cdot\,]$ concatenate vectors, $\phi$ denote a learned map with its own parameters, and $\pool$ denote a permutation-invariant aggregation. We suppress some layer normalizations for clarity. Initial path and flow embeddings are
+\begin{align}
+ h^0_{ip}&=\phi_p(x_{ip}),\\
+ h_i&=\phi_f([x_i,\pool_{p}h^0_{ip}]).
+\end{align}
+Pooling candidate contributions incident to $(i,e)$ produces $z^{\rm cand}_{ie}$ from the path, flow, and hop features. A held edge with no such contribution receives zero for this term. Its demand remains through
+\begin{equation}
+ z_{ie}=\lnorm\!\left(z^{\rm cand}_{ie}
+                  +\phi_d([h_i,x_e,x_{ie}])\right).
+\end{equation}
+To avoid diluting a single bottleneck among many hops, the network augments the mean of a set of vectors $u_j$ with a learned residual. For $\bar u$ the mean and $\alpha_j$ softmax weights from a linear score,
+\begin{equation}
+ \pool(u)=\bar u+\phi_{\rm res}
+ \left([\max_j u_j-\bar u,\ \sum_j\alpha_j u_j-\bar u]\right).
+\end{equation}
+The maximum is componentwise. The residual is bias free, so a singleton returns its only member. An empty pool returns zero.
+
+For a focal demand $(i,e)$, define the sets
+\begin{align}
+ \mathcal S_{ie}&=\{j\ne i:(j,e)\text{ is a demand}\},\\
+ \mathcal C_{ie}&=\{(j,e'):j\ne i,\ e'\ne e,\ (j,e')\text{ is a demand},\nonumber\\
+ &\hspace{39mm}\partial e'\cap\partial e\ne\emptyset\}.
+\end{align}
+The first channel averages messages from $\mathcal S_{ie}$ on the same edge. A large message can indicate a reuse opportunity or pressure on the remaining slots. The second averages messages over the incompatible incidences in $\mathcal C_{ie}$. Both exclude the current flow. Write $m^s,m^c$ for these averages and $n^s,n^c$ for the respective numbers of distinct competing flows. The edge context for flow $i$ is
+\begin{equation}
+ u_{ie}=\phi_r([x_e,m^s,m^c,\log(1+n^s),\log(1+n^c)]).
+ \label{eq:channels}
+\end{equation}
+Counts distinguish one competitor from many with the same mean message. We use grouped sums at terminals and subtract contributions from the same edge and the same flow, adding back their intersection. This avoids constructing a dense graph of pairwise conflicts. Distinct-flow counts are deduplicated separately from the message averages.
+
+Finally, $h_{ip}=\phi_h([h^0_{ip},h_i,\pool_{e\in p}u_{ie}])$. The base route score is an additive attention score
+\begin{equation}
+ z_{ip}=v^\top\tanh\!\left(\lnorm(W_f\tilde h_i+W_p\tilde h_{ip})\right),
+\end{equation}
+where tildes denote normalized embeddings. The keep and cancel scores combine flow readouts with pooled serving, target, and candidate contexts. This lets the actor compare a candidate with what the flow would retain by doing nothing.
+
+\subsection{Action-Specific Opportunity Cost}
+Graph messages describe current demand. To evaluate a prospective reservation, we additionally consider undecided flows sharing a terminal with the focal candidates or serving path. We include flows awaiting a path and those without a pending target whose serving lifetime is at most 5~s and shorter than their projected remaining transmission. A separate 10-s window identifies urgency for the focal actor. These thresholds specify features. Neither prohibits a stable flow from rerouting.
+
+Let $\mathcal B_j$ be the currently feasible candidates for such a peer $j$. For each focal candidate $p$, remove alternatives that would conflict with the newly used directions or run out of slots. Let $\mathcal B_j(p)$ denote the survivors. For a nonempty initial set define
+\begin{align}
+ a_j&=\min_{q\in\mathcal B_j}\widehat R_q,\qquad
+ a'_j(p)=\min_{q\in\mathcal B_j(p)}\widehat R_q,\\
+ u_i(p)&=\min\{H,L_p,\widehat R_p+T_i(p)\},\\
+ d_j(p)&=\min\{u_i(p),\pos{a'_j(p)-a_j}\},
+ \label{eq:peer}
+\end{align}
+where the empty minimum is $+\infty$. The release proxy $u_i$ caps the cost of losing a path at the estimated time until the contested resource becomes available. It ignores future cancellations and delivery during concurrent setup. Equation~\eqref{eq:peer} approximates the waiting alternative in Proposition~1 without rolling out the simulator.
+
+For example, if $a_j=0.4$~s, the surviving alternative takes $2.1$~s, and $u_i=5$~s, the predicted delay is $1.7$~s. If the last alternative disappears it becomes $5$~s. A distinct relief feature counts peers for which relinquishing old resources would restore an option without the new path blocking it again. It describes potential relief at cutover. Under make-before-break, those old resources remain reserved during acquisition.
+
+\begin{table}[t]
+\caption{Inputs to the Opportunity-Cost Residual}\label{tab:residual}
+\centering\footnotesize
+\begin{tabular}{@{}clp{5.66cm}@{}}
+\toprule
+Index & Source & Quantity for route $p$\\
+\midrule
+0 & Own & Extra readiness over fastest feasible option\\
+1 & Peer & Sum of estimated delays $d_j(p)$\\
+2 & Peer & Sum of lost fractions $1-|\mathcal B_j(p)|/|\mathcal B_j|$\\
+3 & Peer & Number losing every feasible option\\
+4 & Peer & Last slot or incompatible terminal hit\\
+5, 6 & Own & Expiry flag and normalized urgency\\
+7 & Peer & Number potentially unblocked by release\\
+\midrule
+8 & Own & Rate satisfaction $R_i(p)/r_i$\\
+9 & Own & Excess $T_i(p)$ over fastest feasible transfer\\
+10 & Own & Normalized excess capacity above $r_i$\\
+11 & Peer & Summed increase in fastest surviving transfer time\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:residual} distinguishes self and peer quantities. The first eight apply to both scenarios. The last four distinguish rate-limited paths. We log-transform nonnegative time differences using $\log(1+x)$ with time in seconds. Lost fractions and stranded counts are capped at four. Relief is capped at eight before the log transform. When no option survives, the stranded and delay features record the loss and the bandwidth-degradation term is omitted for that peer.
+
+For feature vector $c_{ip}$ the learned correction is
+\begin{equation}
+ r_{ip}=w^\top c_{ip}+v_r^\top
+             \operatorname{LeakyReLU}(W_r c_{ip}). \label{eq:residual}
+\end{equation}
+A 16-unit hidden layer and bias-free maps preserve zero corrections for keep and cancel. The output weights start at zero except for an optional rate-aware initialization described in Section~\ref{sec:training}. The correction is learned from the team objective. It estimates a useful score adjustment and has no guaranteed calibration in seconds.
+
+\subsection{Route Group, Urgency, and Deterministic Decoding}
+Let $\mathcal P_i$ denote the $M_i$ legal route actions. We assign a state $g$ in priority order: pending target, no service, expiring service, or stable service. Expiring service requires $L_{S_i}\le10$~s and $T_i(S_i)>L_{S_i}$. For this state only we subtract the mean residual over legal paths,
+\begin{equation}
+ \tilde r_{ip}=r_{ip}-\ind\{g=\text{expiring}\}
+ \frac{1}{M_i}\sum_{q\in\mathcal P_i}r_{iq}.
+\end{equation}
+If $M_i>0$, the final route logits are
+\begin{equation}
+ l_{ip}=z_{ip}+\tilde r_{ip}+b_g-\log M_i.\label{eq:route}
+\end{equation}
+All legal actions share a softmax. Illegal actions have zero probability. If $M_i=0$, only the legal nonroute options participate. The four trainable biases $b_g$ allow different switching preferences without imposing a lifetime-based prohibition.
+
+\emph{Proposition 2.} The unnormalized mass assigned to routing is
+\begin{equation}
+ Z_R=e^{b_g}\frac{1}{M_i}\sum_{p\in\mathcal P_i}
+             e^{z_{ip}+\tilde r_{ip}}.\label{eq:mass}
+\end{equation}
+It is unchanged by uniform replication of a fixed list of scores. Conditional on routing, the common bias and cardinality correction cancel. For expiring service, $Z_R\ge\exp(b_g+\bar z_i)$, where $\bar z_i$ is the mean base logit.
+
+\emph{Proof.} Sum the exponentials in \eqref{eq:route}. Replicating every entry the same number of times leaves their exponential mean unchanged. Dividing each exponential by $Z_R$ gives the conditional softmax. For expiring service the residuals sum to zero, so Jensen's inequality gives the lower bound. \hfill$\square$
+
+The bound concerns the mean base logit. It does not imply that centering always increases route probability relative to the uncorrected policy. For base logits $(1,-1)$ and centered corrections $(-1,1)$, the exponential mean falls from $\cosh(1)$ to one. Centering removes a common residual offset and preserves pairwise corrected score differences. With a single legal route, it removes the entire residual in the expiring state.
+
+During training, one sample from the flat categorical distribution implements both group and path probabilities. During deterministic evaluation we first compare $Z_R$ with $\exp(l_{\K})$ and, if present, $\exp(l_{\X})$. If routing wins, we take its highest-scoring path. For instance, if keep has probability $0.4$ and three routes each have probability $0.2$, flat maximization would keep while the group decision routes. This distinction prevents the number of plausible paths from diluting the deterministic decision to switch.

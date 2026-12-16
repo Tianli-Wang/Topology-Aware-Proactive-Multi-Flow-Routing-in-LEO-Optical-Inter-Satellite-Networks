@@ -1,0 +1,38 @@
+% 图中上半部是一轮内重复执行的共享策略，下半部只在集中训练时更新价值网络。
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\sffamily\footnotesize,
+ block/.style={box,minimum width=2.72cm,minimum height=.95cm},
+ action/.style={warm,minimum width=2.92cm,minimum height=.95cm}]
+\node[block] (s) at (1.45,1.9) {Event snapshot\\and path lists};
+\node[block] (g) at (4.88,1.9) {Local demands\\held and proposed};
+\node[block] (sh) at (8.34,2.56) {Same link\\slot sharing};
+\node[block] (po) at (8.34,1.24) {Same terminal\\different links};
+\node[block] (sc) at (11.92,1.9) {Flow and path\\scores};
+\node[action] (a) at (15.64,1.9) {Group bias and\\feasible actions};
+\node[action] (pr) at (11.92,3.89) {Alternatives lost\\or restored};
+\node[block] (v) at (4.88,-.58) {Global graph\\centralized critic};
+\node[block] (b) at (8.34,-.58) {Elapsed-time\\advantage};
+\node[block] (r) at (11.92,-.58) {Cost and duration\\of next interval};
+\node[action] (c) at (15.64,-.58) {Commit plan\\advance clock};
+\draw[arr] (s)--(g);
+\draw[arr] (g.east)--(sh.west);
+\draw[arr] (g.east)--(po.west);
+\draw[arr] (sh.east)--(sc.west);
+\draw[arr] (po.east)--(sc.west);
+\draw[arr] (sc)--(a);
+\draw[arr,rust] (g.north)|-(pr.west) node[pos=.72,above,note] {Preview candidate impact};
+\draw[arr,rust] (pr.east)-|(a.north) node[pos=.26,above,note] {Residual};
+\draw[arr] (a)--(c) node[midway,right,note] {Last flow};
+\draw[arr] (c)--(r);
+\draw[arr,dashed] (r)--(b);
+\draw[arr,dashed] (v)--(b);
+\draw[arr,dashed] (s.south)|-(v.west);
+\draw[arr,rust] ([xshift=-9mm]a.south)--(14.74,.33)-|(g.south)
+node[pos=.28,above,note,fill=white] {Reserve resources and process next flow};
+\node[note,anchor=west,text=navy] at (.07,3.89) {\textbf{Sequential actor}\\One physical instant};
+\node[note,anchor=west] at (.07,-.97) {Training only (dashed)};
+\end{tikzpicture}
+\caption{Decision and training dependencies. Each flow observes the provisional reservations of its predecessors. The critic uses the round-start graph. Decisions in the same round share a single elapsed-time advantage.}
+\label{fig:policy}
+\end{figure*}

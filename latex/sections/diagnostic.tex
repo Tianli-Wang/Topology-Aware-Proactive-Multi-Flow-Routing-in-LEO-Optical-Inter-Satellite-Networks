@@ -1,0 +1,15 @@
+% 单独检验顶层非线性映射。固定输入不代表闭环中真实出现过的状态。
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.97\textwidth]{figures/probe.pdf}
+\caption{Controlled inputs to the learned residual in Scenario B. Each curve subtracts the same checkpoint's score for a full-rate option with no extra delay or peer impact. Left, one peer loses half its choices. Right, releasing a held resource could restore a peer's access. These are module responses in logit units, before the graph score and group bias.}
+\label{fig:probe}
+\end{figure*}
+\subsection{Does the Learned Score Respond to Lost Alternatives?}
+The closed-loop ablation tests the complete policy after retraining. To examine the narrower question of how the residual itself responds to a change in alternatives, we extract the linear and nonlinear weights of \eqref{eq:residual} from the two selected full policies. We evaluate them on constructed inputs with fixed rate satisfaction one, no imminent expiry, and no excess transmission time or excess capacity. The reference vector has unit entry 8 and zeros elsewhere. The two tests in Fig.~\ref{fig:probe} change only the specified features relative to this reference.
+
+First, suppose a reservation takes the last usable resource on one of a peer's two paths. We set the lost fraction to $1/2$, the last-resource indicator to one, and the delay entry to $\log(1+d)$, sweeping the additional peer delay $d$ from zero to 8~s. One alternative survives and no peer is stranded. At zero delay, the residual differences are $+0.41$ and $+0.24$ for seeds 7 and 17. At 4~s they fall to $-3.09$ and $-0.59$. Thus both trained residuals distinguish the price of the surviving option even though the number of competitors and the number of lost paths remain constant. Neither implements a blanket penalty for touching the last slot.
+
+Next, we set the relief feature to $\log 2$ for one potentially unblocked peer and vary the focal readiness penalty $\log(1+\delta)$. At zero extra readiness time the two differences are $+3.85$ and $+2.98$. As $\delta$ grows to 8~s, the first rises to $+6.30$ while the second falls to $+1.04$. This divergence is invisible from the linear weights alone. Both checkpoints have negative linear coefficients on own delay and positive coefficients on relief. The nonlinear branch can reverse the slope of their sum.
+
+These inputs illustrate why an action-level residual should be interpreted with care. The graph embedding and base logit would generally change with readiness in an actual reservation. The input sweep need not follow physically realizable states and does not establish the frequency of yielding in deployment. It identifies a specific source of sensitivity to initialization that can be examined by replaying contested states with alternative feasible actions.

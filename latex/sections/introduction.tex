@@ -1,0 +1,33 @@
+\section{Introduction}\label{sec:intro}
+\IEEEPARstart{A}{ satellite} has a choice when its current laser link is about to disappear. It can acquire the next link while traffic still crosses the old one, or it can wait until the old link fails. The first choice gives the satellite time to complete pointing, acquisition, and tracking (PAT). It also occupies a terminal before the new path carries a single bit. Whether this reservation improves service depends on who else needs that terminal in the interim.
+
+Consider the two demands in Fig.~\ref{fig:motivation}. Flow $A$ has a preferred successor path through an east-facing terminal and a slower alternative through another terminal. A newly arrived flow $B$ can join the preferred link if it points to the same neighbor and a channel remains. If $B$ needs a different neighbor, the two paths are mutually exclusive even when several channels are idle. A controller that knows only the occupancy of the preferred link sees neither the direction of the competing request nor the quality of $B$'s fallback. The best action for $A$ can change while every attribute of its own paths stays fixed.
+
+\input{figures/terminal}
+
+Low Earth orbit (LEO) networks offer unusually good information about one part of this problem. Ephemerides determine a sequence of geometric contact windows. They do not determine which terminals will be reserved, when acquisition will finish, or which flows will arrive next. Moreover, delivery changes future demand. A slow path can keep a flow in the system long enough to require another handover. Counting the setup delay of each selected path independently misses both the benefit of reuse and the cost imposed on subsequent decisions.
+
+We investigate the following question. Given a finite set of paths for each active flow, how should a controller use the \emph{remaining options of other flows} to decide whether to start acquisition and which path to reserve? We consider persistent, unsplittable transfers and allow simultaneous service and acquisition on compatible terminals. Our performance criterion charges time spent waiting for first service, time interrupted after service has begun, and propagation and processing delay while transmitting. We separately account for how much reconfiguration a policy requires.
+
+\subsection{Related Work}
+\subsubsection{Time-varying satellite routing}
+Routing over inter-satellite networks has long exploited structure in the motion of satellites \cite{franck,zhang}. Constellation simulators such as Hypatia \cite{hypatia} and StarPerf \cite{starperf} provide a way to relate orbital geometry to path and transport performance. For dynamic laser links, the time needed to establish a connection can change the ranking of low-latency paths \cite{setup,ondemand}. Acquisition also depends on the distribution of pointing uncertainty and the scan procedure \cite{scan}. In particular, the delay seen by a flow joining a scan in progress differs from that of a flow starting a new scan.
+
+Bottleneck-aware topological residual-duration routing (BTRDR) \cite{btrdr} combines parallel setup and residual contact duration with additive transmission-path costs. We use its mixed path score to restrict the search space. The decisions studied here occur \emph{after} candidate generation. A flow may keep a working path, cancel a pending setup, or reserve one of several successors. The controller must coordinate these actions across flows whose paths share physical resources.
+
+\subsubsection{Joint routing and resource allocation}
+A direct approach is to optimize connectivity, routing, and rate allocation jointly. Recent work uses Lagrangian decomposition to coordinate terminal matching and traffic routing \cite{dual}, and a graph network to predict link congestion prices \cite{dualg}. A link price summarizes aggregate resource scarcity. In our setting a particular reservation can remove all of one flow's alternatives while leaving another flow almost unaffected. We construct a separate estimate for each prospective reservation from the alternatives that would survive it. The experiments use fixed per-channel rate limits, so they do not address continuous rate allocation.
+
+\subsubsection{Learning on graphs and cooperative policies}
+Graph neural networks have been used to model path--link interactions \cite{routenet} and to support distributed packet routing in LEO networks \cite{ran}. Our decision variable is an end-to-end reservation for a transfer. Its graph representation has to retain held resources even if those resources do not occur in any new candidate. In addition, two demands on the same terminal can be compatible or incompatible depending on their remote endpoints. Pooling them together discards this distinction.
+
+Multi-agent proximal policy optimization (MAPPO) couples shared policies to centralized value estimation \cite{mappo}. Sequential action generation has proved useful for cooperative decisions \cite{mat} and constrained routing \cite{kool}. Here the prefix of the action sequence has a direct physical meaning. It is a set of provisional reservations that determines which later actions are legal. We use those reservations to enforce feasibility and use undecided flows' alternatives to inform earlier choices. The design assumes a controller with a consistent reservation view. It does not assume that each satellite can recover this view independently.
+
+\subsection{Contributions}
+This work makes three contributions.
+\begin{enumerate}
+\item We formulate event-driven multi-flow routing with parallel acquisition, terminal exclusivity, and shared channel slots. A two-flow calculation gives a condition under which a flow should relinquish its preferred successor. It accounts for the part of setup time hidden by the old path.
+\item We develop \ours{}, which separates same-link demand from competing pointing directions and corrects each path score using the alternatives lost or restored by a reservation. We derive the effect of candidate count and residual centering on the probability of initiating a route.
+\item We evaluate the policy under two traffic and rate regimes. We compare it with a bandwidth-aware greedy controller and a retrained policy that retains its own rate information. Trace-level differences and a reconfiguration cost analysis quantify both the service benefit and the additional optical link starts.
+\end{enumerate}
+Sections~\ref{sec:system} and~\ref{sec:problem} define the system and decision criterion. Sections~\ref{sec:policy} and~\ref{sec:training} develop the policy and its training procedure. Section~\ref{sec:results} reports the experiments, and Section~\ref{sec:end} concludes.

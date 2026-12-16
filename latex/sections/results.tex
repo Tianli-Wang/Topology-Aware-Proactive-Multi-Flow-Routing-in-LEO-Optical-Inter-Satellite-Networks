@@ -1,0 +1,189 @@
+\section{Performance Evaluation}\label{sec:results}
+We ask whether the learned policy improves service over a bandwidth-aware heuristic, what remains of the gain when peer information is removed, and how many additional reconfigurations are needed. Scenario B supplies the matched rate-aware comparison. Scenario A tests the same architecture under a different load and rate regime.
+
+\subsection{Constellation, Traffic, and Training Protocol}
+We simulate a Walker constellation of 72 planes with 22 satellites each, phasing factor one, altitude 550~km, inclination $53^\circ$, and $J_2$ perturbation. Each satellite has four directional inter-satellite terminals and a separate ground-access interface. Within a plane, the forward terminal can point to the first or second successor. Across planes, the east-facing terminal can reach the next plane with slot offsets $-1,0,1$ or the second and third planes with offset zero, subject to geometry. The opposite endpoints use the corresponding backward and west-facing terminals. We account for phasing across the plane index wrap. These choices define a sparse set of possible links with explicit terminal conflicts.
+
+Geometry is sampled every 5~s. The maximum inter-satellite distance is 4,500~km with a 50-km atmospheric clearance. Each of 24 stations has up to six access links within 2,800~km and above $20^\circ$ elevation. Ground links have zero setup duration. Each edge has four slots. Processing adds 5~ms per hop and $H=300$~s. In \eqref{eq:sigma}--\eqref{eq:scan} we use position error 50~m, attitude error $100~\mu$rad, lag 35~ms, divergence $150~\mu$rad, dwell 5~ms, and at most ten scans. These are simulation parameters, not estimates for a specific operational terminal.
+
+Independent Poisson streams serve 36 directed station pairs with unequal base intensities totaling 1.011 requests/s. Each flow draws its volume uniformly within its class. The two settings vary several factors together.
+\begin{itemize}
+\item \emph{Scenario A} scales all intensities by two. Each request carries 15--45~Mbit at 1~Mbit/s. Equal rates remove the incentive to search for wider channels. Contention for slots and pointing directions remains.
+\item \emph{Scenario B} scales the base intensities by 0.85 and triples six transatlantic streams. These are both directions between New York and London, and the directed pairs New York--Frankfurt, Toronto--Amsterdam, New York--Paris, and Miami--Madrid. Their combined base rate is 0.210/s. The resulting aggregate rate is 1.21635/s. The hotspot is spatial and stationary, with random arrival clusters. There is no additional on/off traffic process. Small flows (70\%) carry 10--20~Mbit at 0.8~Mbit/s and large flows (30\%) carry 40--70~Mbit at 2~Mbit/s. Channel limits are 2~Mbit/s within planes and on access links, 1~Mbit/s across adjacent planes, and 0.4~Mbit/s across more distant planes.
+\end{itemize}
+The rates are scaled service parameters for testing the routing mechanism. They do not represent optical carrier line rates. Scenario B has fewer arrivals, but a large transfer on a narrow channel can remain in service through several topology changes.
+
+\begin{table}[t]
+\caption{Training Settings for the Matched Comparisons}\label{tab:train}
+\centering\footnotesize
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lcc@{}}
+\toprule
+Parameter & Scenario A & Scenario B\\
+\midrule
+Updates & 160 & 200\\
+Actor base rate & $3\cdot10^{-4}$ & $10^{-3}$\\
+Residual rate multiplier & 1 & 5\\
+Residual features & 8 & 12\\
+Rate prior and critic rate branch & Off & On\\
+Initial expiring bias & 2.5 & 3.0\\
+Switch charge & 0.50 & 0.25\\
+Start charge (initial to final) & $0.15\to0$ & $0.15\to0.05$\\
+Expiring start exemption & Off & On\\
+Entropy coefficient (final) & $5\cdot10^{-5}$ & $10^{-4}$\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Table~\ref{tab:train} reports the training settings for the matched ablations. The hidden width is 64. The stable, unserved, and pending biases start at $-3.5$, $2$, and $-2.5$. The critic learning rate is 0.002, $\epsilon=0.2$, and the gradient norm cap is 2. The initial entropy coefficient is 0.0004. We use $\beta=0.01$ and $\eta=0.05$~s$^{-1}$. Each worker collects approximately 10 physical seconds per update with a 512-event safeguard. The learner uses three epochs and eight minibatches. Scenario B uses 64 parallel workers and resets the training environments every ten updates.
+
+\subsection{Comparators and Experimental Controls}
+The four heuristics use the same physical preview and randomized flow ordering. \emph{Reactive-SP} keeps a working path until failure and takes the first feasible candidate without future lifetime information. Its ordering still includes setup and acquisition risk. \emph{BTRDR-Reactive} uses the lifetime term in \eqref{eq:search} but does not initiate a preemptive handover. \emph{BTRDR-Rand} also starts a replacement when the serving lifetime is at most 5~s and the remaining transmission exceeds that lifetime. Randomness refers to flow order. It takes the first feasible path in the ranked list. \emph{BTRDR-BW} uses the same trigger but minimizes $\widehat R_p+T_i(p)$ over feasible routes. It can distinguish a short setup on a narrow channel from a longer setup followed by fast delivery.
+
+In Scenario B we retrain \emph{w/o Peer} with both message channels and their counts disabled in the actor and critic. We zero features 1, 2, 3, 4, 7, and 11 in Table~\ref{tab:residual}. All six own-flow features, their initialization, the critic rate branch, the residual network, and the learning rates remain unchanged. Each seed's training configuration differs from the full policy only in these three ablation switches. This isolates the joint contribution of the explicit peer channels. Physical occupancy, local feasibility, and team feedback can still convey congestion. The comparison does not separate the two message types or the actor and critic effects.
+
+Scenario A includes \emph{w/o PeerOpp}, which removes the entire opportunity residual, and \emph{w/o Peer}, which additionally disables both graph message channels. These earlier ablations also remove own-flow inputs to the residual. Scenario B provides the more selective control. \emph{Hetero-MAPPO (Zero-Shot)} applies a frozen eight-feature policy from Scenario A to Scenario B without target-domain updates.
+
+\subsection{Selection, Pairing, and Metrics}
+For Scenario B, we compare updates 80, 120, 160, and 200 on five validation traces (seeds 301--305). Selection minimizes the mean 600-s cost with a 0.25 charge on nonexempt switches. For training seeds 7 and 17 the selected full policies are updates 160 and 200. Both ablations use update 160. Test scoring always removes both training charges. We include the validation history to distinguish selection from the reported cost.
+
+\begin{table}[t]
+\caption{Scenario B Validation Cost per Second, Five Traces}\label{tab:val}
+\centering\footnotesize
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Method & Seed & 80 & 120 & 160 & 200\\
+\midrule
+\ours{} & 7 & 52.300 & 52.173 & \textbf{51.682} & 52.765\\
+w/o Peer & 7 & 56.007 & 57.141 & \textbf{55.573} & 57.805\\
+\ours{} & 17 & 57.616 & 62.686 & 58.305 & \textbf{56.381}\\
+w/o Peer & 17 & 59.333 & 57.456 & \textbf{56.646} & 59.409\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+We evaluate each setting for 600~s on traffic seeds 1101--1120 with ordering seed 17. We verify matching arrival fingerprints within each scenario and trace. Different decisions can change the number and timing of events, so the same seed does not force identical action orders or realized link attempts. The 340 method--trace records used here all reach 600~s with no invalid actions. The test seeds are disjoint from the checkpoint selection seeds. Aggregate results on these traffic seeds were examined in earlier development rounds. They therefore constitute a reused benchmark rather than a final untouched sample.
+
+For trained variants in Scenario B we first average the two measurements on each trace. This estimates the mean performance of two fixed policies deployed separately. It does not implement an ensemble policy. For methods $a$ and $b$, let $D_j=J_{T,j}^{a}-J_{T,j}^{b}$. We report $\bar D$, a paired interval $\bar D\pm t_{0.975,19}s_D/\sqrt{20}$, and the number of traces with $D_j<0$. We use two-sided paired tests and apply Holm's procedure \cite{holm} to the two main Scenario B comparisons. The intervals are marginal and conditional on the trained policies. They do not account for model development across rounds or uncertainty over all possible training seeds.
+
+Completion is the fraction of arrivals completed by the deadline. We measure timely readiness as the ratio of timely target activations to their sum with missed expiries. An activation counts when the old path fails at that instant or has at most 15~s remaining and cannot complete the transfer. An expiry without a ready target is a miss. This diagnostic uses a wider window than either action trigger. Its denominator depends on the policy. A higher ratio alone need not imply fewer seconds of interruption.
+
+\begin{table*}[t]
+\caption{Scenario B, 20 Matched 600-s Traces. Costs Are per Physical Second. Standard Deviations Are Across Traces.}\label{tab:b}
+\centering\footnotesize
+\setlength{\tabcolsep}{3.1pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrrr@{}}
+\toprule
+Method & $J_T\pm\mathrm{SD}$ & $J_W$ & $J_I$ & $J_D$ & Comp. (\%) & Timely (\%) & Delay (ms) & Rate (Mbit/s) & Switches & ISL starts\\
+\midrule
+Reactive-SP & $70.484\pm9.075$ & \textbf{23.649} & 24.484 & 22.351 & 84.53 & 0.0 & 57.26 & 0.727 & 0.0 & 1208.4\\
+BTRDR-Reactive & $70.733\pm10.525$ & 33.908 & 14.128 & 22.697 & 82.69 & 0.0 & 57.90 & 0.709 & 0.0 & 1075.0\\
+BTRDR-Rand & $69.132\pm9.937$ & 33.963 & 12.201 & 22.968 & 82.95 & 60.7 & 58.22 & 0.702 & 112.8 & 1075.1\\
+BTRDR-BW & $61.265\pm8.911$ & 28.730 & 10.073 & 22.462 & 84.89 & 62.2 & 58.95 & 0.746 & 108.6 & 1064.9\\
+\midrule
+\ours{} (Zero-Shot) & $66.466\pm8.389$ & 33.343 & 9.645 & 23.478 & 83.86 & 35.2 & 58.57 & 0.694 & 65.8 & 1100.8\\
+w/o Peer & $61.504\pm8.961$ & 28.843 & 10.280 & 22.382 & 84.72 & 42.5 & 59.01 & 0.747 & 83.0 & 1178.2\\
+\ours{} & $\mathbf{58.730}\pm8.793$ & 27.097 & \textbf{8.655} & 22.977 & \textbf{85.59} & \textbf{63.0} & 59.64 & 0.740 & 213.7 & 1614.4\\
+\bottomrule
+\end{tabular*}
+\par\smallskip
+\begin{minipage}{.98\textwidth}\footnotesize
+$J_I$ includes the factor of two. Delay and rate average over transmitting flow time. Switches count replacement requests on a live route. ISL starts count new inter-satellite acquisitions, excluding ground links. The last two rows average training seeds 7 and 17 within trace before computing dispersion.
+\end{minipage}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.97\textwidth]{figures/paired.pdf}
+\caption{Scenario B paired differences. Each vertical segment connects training seeds for the same traffic realization. In the right panel, each policy is paired with the ablation trained with the same seed. A diamond below zero indicates lower mean cost for \ours{}.}
+\label{fig:paired}
+\end{figure*}
+
+\subsection{Service Gains Under Heterogeneous Rates}
+Table~\ref{tab:b} shows why bandwidth-aware routing is an important control. BTRDR-Rand reduces interruption relative to both reactive choices, yet its average effective rate is only 0.702~Mbit/s. Reranking its feasible candidates by remaining completion time raises the rate to 0.746~Mbit/s and reduces cost by 7.867/s. The transferred policy also has difficulty identifying fast paths. Its cost is about 2.67/s below BTRDR-Rand but 5.201/s above BTRDR-BW. The comparison with a target-trained policy changes both representation and training distribution, so it cannot isolate the effect of any one added feature.
+
+Against BTRDR-BW, \ours{} reduces mean cost from 61.265 to 58.730/s. The reduction is 4.14\% using unrounded trace costs. The mechanism is visible in the additive decomposition
+\begin{equation}
+ \Delta J_T=\underbrace{-1.6330}_{\text{waiting}}
+ \underbrace{-1.4178}_{\text{interruption}}
+ \underbrace{+0.5154}_{\text{delay}}\simeq -2.535 .
+ \label{eq:delta}
+\end{equation}
+Over 600~s, this corresponds to roughly 980 fewer waiting flow-seconds and 425 fewer interrupted flow-seconds per trace. Completion increases by 0.71 percentage points. Mean transmitting delay rises by 0.69~ms. The learned policy delivers 28.48~Mbit/s in aggregate versus 28.40~Mbit/s for BTRDR-BW, despite a slightly lower effective rate per transmitting flow. Most of the measured benefit is continuity of service.
+
+For small transfers, the trace-averaged completion time is 36.91~s under \ours{} and 37.47~s under BTRDR-BW. For large transfers, the corresponding times are 77.94 and 77.92~s. The large-flow mean masks a difference between the learned policies, which achieve 75.86 and 80.03~s for seeds 7 and 17. These statistics condition on completion within the window. A policy that completes additional slow transfers may increase this conditional mean. We therefore interpret it together with the completion fraction and the time-integrated cost.
+
+\begin{table}[t]
+\caption{Scenario B Paired Cost Differences per Second}\label{tab:stats}
+\centering\footnotesize
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrcr@{}}
+\toprule
+Reference & Seed & Mean & 95\% interval & Wins\\
+\midrule
+BTRDR-BW & 7 & $-3.382$ & $[-4.79,-1.98]$ & 18\\
+ & 17 & $-1.689$ & $[-4.20,0.82]$ & 12\\
+ & Both & $-2.535$ & $[-4.33,-0.74]$ & 14\\
+\midrule
+w/o Peer & 7 & $-3.482$ & $[-5.15,-1.82]$ & 17\\
+ & 17 & $-2.067$ & $[-4.44,0.31]$ & 14\\
+ & Both & $-2.775$ & $[-4.36,-1.19]$ & 16\\
+\midrule
+BTRDR-Rand & Both & $-10.402$ & $[-12.59,-8.22]$ & 20\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Table~\ref{tab:stats} and Fig.~\ref{fig:paired} show the variation across both sources of randomness. Against BTRDR-BW, the mean costs for seeds 7 and 17 are 57.883 and 59.576/s. Their respective paired tests give $t=-5.03$ and $-1.41$. The second interval includes zero even though its mean favors the learned policy. On the trace-wise averages, the paired statistic is $-2.95$ with adjusted $p=0.0082$. A two-sided sign test using only the 14 wins gives $p=0.115$. Evidence for lower mean cost is stronger than evidence for a higher probability of winning any given trace. We also remove each traffic trace in turn and recompute the mean difference over the remaining 19. The range is $[-2.89,-2.11]$/s against BTRDR-BW and $[-3.00,-2.32]$/s against w/o Peer. Thus neither mean improvement depends on a single high-gain episode.
+
+\subsection{What Do the Peer Channels Contribute?}
+The rate-aware ablation averages 61.504/s. Its difference from BTRDR-BW is $+0.239$/s with a 95\% interval of $[-1.75,2.23]$. This interval does not establish equivalence. Adding explicit peer information reduces the ablation's mean cost by 4.51\% ($t=-3.67$, adjusted $p=0.0032$) and wins 16 of 20 comparisons. The timely fraction rises from 42.5\% to 63.0\%. The full policy incurs more switching and slightly higher delay, but it reduces both waiting and interruption. The effect is consistent with a controller that trades a small own-path penalty for access by other flows.
+
+The two training seeds also reveal a limitation of interpreting timely readiness in isolation. The full policies achieve 70.3\% and 55.7\%, respectively, compared with 62.2\% for BTRDR-BW. Both nevertheless have lower weighted interruption costs, 8.405 and 8.905/s versus 10.073/s. A policy can alter how often it faces imminent expiry, how long recovery takes, and which flows are affected. Counting successful preemptions captures only one part of the outcome.
+
+\input{sections/diagnostic}
+\subsection{Homogeneous Heavy Load}
+\begin{table}[t]
+\caption{Scenario A Results Over 20 Traces}\label{tab:a}
+\centering\footnotesize
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Method & Seed & $J_T$ & $J_W$ & $J_I$ & Timely (\%)\\
+\midrule
+Reactive-SP & -- & 70.941 & 17.115 & 19.933 & 0.0\\
+BTRDR-Reactive & -- & 70.234 & 25.527 & 10.747 & 0.0\\
+BTRDR-Rand & -- & 67.298 & 25.058 & 8.267 & 59.4\\
+\midrule
+w/o PeerOpp & 7 & 73.182 & 28.371 & 10.240 & 54.1\\
+w/o Peer & 7 & 69.996 & 24.990 & 10.955 & 20.7\\
+\ours{} & 7 & 68.274 & 25.784 & 7.567 & 59.2\\
+\ours{} & 17 & 66.904 & 24.454 & 7.846 & 61.9\\
+\ours{} & Both & 67.589 & 25.119 & 7.706 & 60.5\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Table~\ref{tab:a} reports the matched training batch. With seed 7 the full policy improves on w/o PeerOpp by 4.908/s (20 wins) and on w/o Peer by 1.723/s (15 wins). Removing a second information source improves the ablation mean relative to removing only the top residual. The two modules therefore cannot be assigned independent additive gains from these experiments.
+
+The mean of the two full policies is 0.291/s above BTRDR-Rand, with a paired interval of $[-1.30,1.89]$. The reduction in weighted interruption is offset by the delay term. An earlier seed-7 training run reached 66.674/s against 67.298/s for BTRDR-Rand, but won only nine traces and had a paired interval of $[-2.92,1.67]$. Reporting that run alone would overstate the strength of the result. The scenarios differ in load, volume distribution, rate limits, and training settings. Their contrast suggests a regime worth investigating, without identifying a single cause for the difference.
+
+\subsection{Reconfiguration and Computation}
+\begin{figure}[t]
+\centering
+\includegraphics[width=.94\columnwidth]{figures/prices.pdf}
+\caption{Break-even costs in Scenario B on fixed trajectories. Below each line \ours{} retains a lower augmented mean cost than the indicated reference. Both axes use service cost units per event.}
+\label{fig:price}
+\end{figure}
+A lower service cost requires additional terminal activity in Scenario B. Relative to BTRDR-BW, the full policy issues 105.1 more switch requests and initiates 549.5 more inter-satellite acquisitions per 600~s. Total link starts, including zero-duration ground links, rise from 1571.6 to 2211.9. Counting only optical inter-satellite links gives a 51.6\% increase.
+
+To quantify this tradeoff without assuming a hardware power model, let $c_s'$ and $c_a'$ charge every switch request and inter-satellite start, including necessary proactive events. Holding observed behavior fixed, the cost difference becomes
+\begin{equation}
+ \Delta J'=-2.53547+(105.1c_s'+549.5c_a')/600.
+ \label{eq:prices}
+\end{equation}
+With no charge for switching, the mean advantage disappears at about 2.77 cost units per optical start. With free acquisition the threshold is 14.47 per switch. Fig.~\ref{fig:price} also shows the boundary relative to w/o Peer. These are accounting thresholds, not energy measurements or results after retraining.
+
+The mean wall time of the policy decision call in the parallel evaluation is 114.6~ms for \ours{}, 94.9~ms for w/o Peer, and 47.9~ms for BTRDR-BW. These measurements include candidate handling and sequential previews under shared server load. They do not measure isolated neural inference. The service simulation does not advance its clock during these computations or charge signaling delays. A deployment study would need to include controller latency, resource changes during computation, and the distribution of slow rounds.
+
+\section{Conclusion}\label{sec:end}
+A proactive optical reservation changes which paths other flows can still use. \ours{} represents that change through separate sharing and terminal-conflict messages and through an estimate of lost alternatives. On the heterogeneous benchmark the policy reduces average waiting and interruption sufficiently to offset longer transmitting paths. Its advantage over bandwidth-aware greedy routing is 4.14\% in service cost, at the expense of 51.6\% more inter-satellite acquisitions. The homogeneous benchmark provides no clear advantage over proactive heuristic routing.
+
+The most consequential deployment question is how often a controller should spend another acquisition to avoid an interruption. A measured terminal energy model and delayed reservation feedback would allow that decision to be trained against an operational cost. A fresh traffic set, additional independent training seeds, and separate controls for the two graph channels would help distinguish general improvements from those specific to the present benchmark.

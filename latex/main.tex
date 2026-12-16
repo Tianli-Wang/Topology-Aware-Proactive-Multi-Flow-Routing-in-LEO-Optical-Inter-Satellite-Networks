@@ -1,0 +1,53 @@
+% 使用用户提供的 bare_jrnl_new_sample4.tex 的期刊模式、字号、双栏及页边距。
+% 本文件从 latex 目录编译。不要将原模板里的示例作者、版权号或出版日期带入新论文。
+\documentclass[letterpaper,journal]{IEEEtran}
+\usepackage{amsmath,amsfonts,amssymb}
+\usepackage{algorithmic,array,booktabs}
+\usepackage[caption=false,font=normalsize,labelfont=sf,textfont=sf]{subfig}
+\usepackage{textcomp,stfloats,url,verbatim,graphicx,cite}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds,shapes.geometric}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={Topology-Aware Proactive Multi-Flow Routing in LEO Optical Inter-Satellite Networks}}
+% 蓝色表示可共享的物理资源，赭色表示存在竞争的资源，线型同时区分两者。
+\definecolor{navy}{HTML}{164969}
+\definecolor{rust}{HTML}{A23F19}
+\definecolor{ink}{HTML}{21313E}
+\tikzset{arr/.style={-{Stealth[length=1.5mm]},semithick,draw=ink},
+ box/.style={draw=navy,fill=navy!5,rounded corners=1.6pt,align=center,inner sep=3pt},
+ warm/.style={box,fill=rust!5,draw=rust},
+ note/.style={font=\sffamily\scriptsize,align=center}}
+\newcommand{\E}{\mathbb E}
+\newcommand{\R}{\mathbb R}
+\newcommand{\ind}{\mathbf{1}}
+\newcommand{\K}{\mathsf{keep}}
+\newcommand{\X}{\mathsf{cancel}}
+\newcommand{\Route}{\mathsf{route}}
+\newcommand{\ours}{Hetero-MAPPO}
+\newcommand{\pool}{\operatorname{Pool}}
+\newcommand{\lnorm}{\operatorname{LN}}
+\newcommand{\clip}{\operatorname{clip}}
+\newcommand{\pos}[1]{[#1]_{+}}
+\hyphenation{op-tical net-works inter-sat-el-lite re-con-fig-u-ra-tion}
+\begin{document}
+\title{Topology-Aware Proactive Multi-Flow Routing in LEO Optical Inter-Satellite Networks}
+% 尚未确认本稿作者、单位、基金和目标期刊，暂时匿名，勿沿用其他稿件的署名。
+\author{Anonymous Authors}
+\markboth{IEEE Transactions Manuscript, Draft}{Topology-Aware Proactive Multi-Flow Routing in LEO Optical Inter-Satellite Networks}
+\maketitle
+\begin{abstract}
+An optical terminal can serve several flows pointing to the same neighbor, yet reserving it for a handover can remove another flow's only viable route. Orbital predictions reveal when a link will disappear but do not quantify the cost of losing that alternative. We develop Hetero-MAPPO, a flow-level routing policy that conditions proactive handovers on the alternatives available to competing flows. A heterogeneous graph separates demands for a common link from demands for incompatible pointing directions. An action-specific residual estimates how a reservation changes the choices of other flows, and a hierarchical decoder controls switching as the number of feasible candidates varies. Training uses elapsed physical time between events. We evaluate 600-s simulation windows on a 1,584-satellite constellation using 20 matched traffic traces per scenario. Under concentrated traffic and heterogeneous rates, averaging two training seeds within each trace yields a 4.14\% lower mean service cost than bandwidth-aware greedy routing and a 4.51\% reduction relative to a retrained ablation retaining the flow's own bandwidth features. Lower waiting and interruption costs offset a higher delay contribution. The policy initiates 52\% more optical inter-satellite links than the greedy baseline. Under homogeneous rates and heavy load, the mean cost is close to that of a proactive heuristic. These results identify when information about competing routes justifies additional reconfiguration.
+\end{abstract}
+\begin{IEEEkeywords}
+Graph neural networks, laser inter-satellite links, low Earth orbit, multi-agent reinforcement learning, proactive routing.
+\end{IEEEkeywords}
+\input{sections/introduction}
+\input{sections/system}
+\input{sections/problem}
+\input{sections/policy}
+\input{sections/training}
+\input{sections/results}
+% 参考文献跟随正文自动跨栏。
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{document}

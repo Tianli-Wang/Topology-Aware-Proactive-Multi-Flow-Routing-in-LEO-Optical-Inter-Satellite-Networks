@@ -1,0 +1,29 @@
+% 同一物理端口既可支持同向复用，也会排斥异向选路。用实线、虚线保证灰度可辨。
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\sffamily\footnotesize,
+sat/.style={circle,draw=ink,minimum size=5mm,inner sep=0pt,fill=white}]
+\foreach \x/\lab in {0/{(a) Reuse},4.32/{(b) Contention}} {
+\begin{scope}[shift={(\x,0)}]
+\node[sat] (u) at (.48,1.33) {$i$};
+\node[sat] (v) at (3.38,2.08) {$j$};
+\node[sat] (w) at (3.38,.54) {$k$};
+\node[fill=ink,rectangle,inner sep=2.2pt] (p) at (1.05,1.33) {};
+\draw[ink] (u)--(p);
+\draw[navy,thick] (p)--(v) node[midway,above=1pt] {$A$};
+\node[anchor=north] at (1.89,.16) {\lab};
+\ifdim\x pt<1pt
+\draw[navy,thick,densely dashed] (p.south)--(v.south west) node[midway,below=1pt] {$B$};
+\draw[gray!60,dotted] (p)--(w);
+\node[note] at (1.05,.5) {One scan};
+\else
+\draw[rust,thick,densely dashed] (p)--(w) node[midway,below=1pt] {$B$};
+\draw[rust,thick] (1.40,1.45) arc (18:-18:.39);
+\node[note] at (.82,.35) {One pointing\\direction};
+\fi
+\end{scope}}
+\draw[gray!55] (4,.14)--(4,2.42);
+\end{tikzpicture}
+\caption{Two uses of the same terminal (square) at satellite $i$. A common link can carry both flows if a slot is free. Different neighbors require incompatible pointing directions. Only the relevant hop of each candidate is shown.}
+\label{fig:motivation}
+\end{figure}

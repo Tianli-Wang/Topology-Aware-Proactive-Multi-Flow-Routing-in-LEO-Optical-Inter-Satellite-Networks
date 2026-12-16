@@ -1,0 +1,90 @@
+\section{Learning Across Irregular Events}\label{sec:training}
+\subsection{Centralized Value Estimation}
+An event with 100 flows and one with ten can have similar mean edge embeddings and very different accumulated costs. We give the critic an additive flow readout, in addition to a graph-level estimate. The critic uses a separate encoder with the same relation types as the actor and receives the full graph before any reservation in the round. Let $g_n$ be the pooled flow, edge, and global representation and $u_i^p,u_i^d$ the pooled feasible paths and demands of flow $i$. The estimate is
+\begin{align}
+ V_\psi(s_n)&=v_g(g_n)+\sum_i\big[
+ v_f(h_i)+v_c([u_i^p,u_i^d])+v_b(\zeta_i)\big].
+ \label{eq:critic}
+\end{align}
+The optional rate readout $v_b$ uses four scalars. They encode the serving rate relative to demand, the log remaining transmission time, the log excess over nominal duration, and the best feasible rate ratio. For a waiting flow, the serving ratio is zero and the remaining time uses its nominal rate. Each term in \eqref{eq:critic} is trained through a single value target. The summands are not separately supervised returns for individual flows.
+
+\subsection{Physical-Time Returns and Truncation}
+We use a semi-Markov description \cite{smdp}. Let $u_n$ be a nonnegative training charge incurred at the decision instant. Given discount rate $\beta>0$, the within-event reward is
+\begin{equation}
+ r_n=-u_n-\int_0^{\Delta_n}\exp(-\beta s)c_s(t_n+s)\,ds .
+ \label{eq:reward}
+\end{equation}
+For a subinterval of constant cost rate $c_0$ starting at offset $a$ with duration $h$, the integral contributes $c_0e^{-\beta a}(1-e^{-\beta h})/\beta$. This accounts for service changes inside a single decision interval. For two adjacent intervals, the first reward plus $e^{-\beta\Delta_n}$ times the second reward equals the reward of the concatenated interval when no new action or charge intervenes. Splitting an interval solely for observation therefore preserves the discounted objective. A fixed discount applied once per event would make the value of an unchanged service history depend on how often the simulator reports it.
+
+We adapt generalized advantage estimation \cite{gae} to physical time. For a rollout ending at event $N$ we use the value of its last snapshot as a bootstrap and set $\widehat A_N=0$. For $n=N-1,\ldots,0$,
+\begin{align}
+ \delta_n&=r_n+e^{-\beta\Delta_n}V_\psi(s_{n+1})-V_\psi(s_n),\\
+ \widehat A_n&=\delta_n+e^{-(\beta+\eta)\Delta_n}\widehat A_{n+1},
+ \label{eq:gae}\\
+ Y_n&=V_\psi(s_n)+\widehat A_n .
+\end{align}
+Here $\eta$ sets decay of the eligibility trace per second. The trace factor over a fixed duration depends only on that duration. The estimated advantage can still change if extra value estimates are inserted and $\eta>0$. Reward additivity alone does not imply invariance of the estimator. We pool advantages across workers for normalization and regress the critic against unnormalized detached targets $Y_n$.
+
+At $\beta=0.01$~s$^{-1}$, a 10-s segment retains a bootstrap multiplier of about $0.905$. Much of the predicted consequence of a long transfer thus falls beyond the rollout. For example, transmitting 40~Mbit at 0.4 rather than 2~Mbit/s lengthens an uninterrupted transfer by 80~s. The explicit rate readout gives the critic access to this difference before either transfer completes.
+
+\subsection{Updating a Shared Policy}
+Let $\mathcal I_n$ denote the flows with at least two legal actions and $m_n=|\mathcal I_n|$. For each recorded action we reconstruct the likelihood on its stored prefix, with the original legal mask and opportunity features. A probability ratio evaluated on a newly sampled prefix would compare decisions made under different constraints. With $\theta^-$ the rollout parameters, write
+\begin{equation}
+ \rho_{ni}=\frac{\pi_\theta(a_i\mid o_i^k)}
+                   {\pi_{\theta^-}(a_i\mid o_i^k)} .
+\end{equation}
+For normalized team advantage $A_n$, define the clipped surrogate \cite{ppo,mappo}
+\begin{align}
+ f_{ni}&=\min\{\rho_{ni}A_n,\,
+     \clip(\rho_{ni},1-\epsilon,1+\epsilon)A_n\},\\
+ \mathcal L_\pi&=\frac{1}{N}\sum_{n:m_n>0}
+       \frac{\bar m}{m_n}\sum_{i\in\mathcal I_n} f_{ni},
+ \label{eq:actor}
+\end{align}
+where $\bar m$ is the mean positive $m_n$ in the batch and $N$ counts sampled events. This retains the overall sample scale while giving each active event equal weight. Forced actions contribute no policy gradient. The training objective adds a small categorical entropy bonus summed over trainable decisions per event and minimizes a squared value error with coefficient $0.5$.
+
+The product in \eqref{eq:joint} would give a joint ratio of $1.02^{80}\simeq4.88$ if each of 80 ratios were 1.02. Per-flow clipping prevents this multiplication from determining when the surrogate saturates. It does not constrain the joint policy to a trust region. Event weighting also changes the relative importance of busy and quiet states. Every decision in one event still receives the same team advantage. The opportunity features influence action selection before the outcome and do not amount to counterfactual credit assignment. In contrast, a counterfactual baseline would evaluate alternative actions for one agent with other agents' actions held fixed \cite{coma}. In a sequential reservation round, changing an early action can invalidate later actions, so such a comparison would also need a rule for repairing the suffix.
+
+\begin{figure}[t]
+\centering
+\begin{minipage}{.97\columnwidth}
+\hrule\smallskip
+\textbf{Algorithm 1}\quad Training and execution of \ours{}
+\smallskip\hrule\smallskip
+\footnotesize
+\begin{algorithmic}[1]
+\STATE Initialize shared actor $\theta$ and independent critic $\psi$.
+\FOR{each training update}
+\STATE Freeze rollout policy $\theta^-\gets\theta$.
+\FOR{each worker in parallel}
+\WHILE{physical window and event budget remain}
+\STATE Build lists via \eqref{eq:search}, evaluate \eqref{eq:critic}, and draw $\sigma_n$.
+\FOR{each flow $i$ in order $\sigma_n$}
+\STATE Preview feasible actions on the current prefix.
+\STATE If forced, reserve the sole option and continue.
+\STATE Compute \eqref{eq:channels}, \eqref{eq:peer}, and \eqref{eq:route} on the local graph.
+\STATE Sample action and store inputs and log probability.
+\STATE Update provisional holdings and remove $i$'s list.
+\ENDFOR
+\STATE Commit the joint plan and record $r_n,\Delta_n$.
+\ENDWHILE
+\STATE Bootstrap the end state and compute \eqref{eq:gae} backward.
+\ENDFOR
+\STATE Normalize advantages and update $\theta,\psi$ using \eqref{eq:actor} and $Y_n$.
+\ENDFOR
+\end{algorithmic}
+\smallskip\hrule
+\end{minipage}
+\caption{Training loop. Evaluation uses the inner reservation loop with deterministic group decoding, omits the critic, and removes training charges.}
+\label{fig:algorithm}
+\end{figure}
+
+\subsection{Initialization and Training Charges}
+Algorithm~1 summarizes the procedure. On reset we first generate a populated network using a 60-s heuristic warm-up. No expert labels, imitation loss, or expert checkpoint enter the policy updates. We initialize the critic offset from the first observed reward rate divided by $\beta$ and begin with four critic-only updates. The actor warms up over three updates before a cosine decay to one tenth of its base rate.
+
+In the heterogeneous scenario we initialize the linear coefficients of features 0, 8, and 9 in Table~\ref{tab:residual} to $-0.3$, $0.5$, and $-1$, respectively. Other linear coefficients and the last nonlinear projection start at zero. All are trainable. The residual module alone uses five times the base actor learning rate. The encoder and the four state biases use the base schedule. This separation allows a larger update to the initially small residual while the common path scorer is being learned.
+
+The training charge is $u_n=\lambda_s N_{s,n}+\lambda_a N_{a,n}$, where the counts refer to chargeable switches and link starts. A replacement of a live path is exempt from the switching charge when its lifetime is at most 10~s and the flow cannot finish in that time. In Scenario B the associated new acquisitions are also exempt. The acquisition charge decreases over the second half of training. These design choices discourage repeated setup while preserving an incentive to act near expiration. The training criterion uses discounting, shaping, and stochastic actions. Evaluation uses \eqref{eq:objective} and deterministic decoding. We make no claim that these objectives have identical optimizers.
+
+\subsection{Computational Scope}
+For $F$ flows, at most $M$ candidates each, and at most $h$ hops, the path--edge incidence list has at most $FMh$ entries. Serving and target holdings add at most $2Fh$ incidences. For fixed hidden dimension the grouped message sums are linear in their input size once group indices have been built. Sorting or deduplicating endpoint indices adds implementation-dependent overhead. For one focal flow with $d$ relevant peers, explicitly comparing every candidate pair using hashed edge and terminal sets takes $O(dM^2h)$ expected time after feasibility previews. Discovering peers can require scanning all pending paths. Sequential decisions thus remain expensive in dense contention. The grouped encoder does not make the entire round linear in $F$. We report measured simulation timing separately from the service objective.

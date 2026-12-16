@@ -1,0 +1,10 @@
+# 仅忽略当前论文生成的编译中间文件和本地可分发包，保留 PDF 与插图。
+/main.aux
+/main.bbl
+/main.blg
+/main.out
+/main.log
+/main.fdb_latexmk
+/main.fls
+/main.synctex.gz
+/Hetero-MAPPO-source.zip
