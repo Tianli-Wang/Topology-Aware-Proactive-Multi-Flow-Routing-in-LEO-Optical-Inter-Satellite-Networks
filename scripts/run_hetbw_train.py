@@ -43,6 +43,10 @@ def build_hetbw_train_config(
     enable_peer_opp_head: bool = True,
     ablate_share: bool = False,
     ablate_port: bool = False,
+    enable_critic_bw_head: bool | None = None,
+    pat_exempt_proactive: bool | None = None,
+    peer_opp_bw_prior_scale: float = 0.0,
+    entropy_final: float | None = None,
 ) -> dict:
     """构造同时兼容场景 A 与场景 B 的纯 RL 双轨训练配置字典。"""
     cfg_raw = deepcopy(base_raw)
@@ -52,8 +56,17 @@ def build_hetbw_train_config(
     if updates is None:
         updates = 180 if arm == "t1_anneal" else 160
 
+    has_hetbw = (cfg_raw.get("environment") or {}).get("link_bandwidth_profile") is not None
     resolved_peer_dim = (
         int(peer_opp_dim) if peer_opp_dim is not None else infer_default_peer_opp_dim(cfg_raw)
+    )
+    resolved_critic_bw = (
+        bool(enable_critic_bw_head) if enable_critic_bw_head is not None else has_hetbw
+    )
+    resolved_pat_exempt = (
+        bool(pat_exempt_proactive)
+        if pat_exempt_proactive is not None
+        else (has_hetbw and arm == "t2_hier_anneal")
     )
 
     tr.update(
@@ -86,6 +99,9 @@ def build_hetbw_train_config(
             "train_pat_start_weight": float(pat_start_weight),
             "train_pat_start_weight_final": float(pat_start_weight_final),
             "train_pat_start_anneal_start_ratio": float(pat_anneal_start_ratio),
+            "enable_critic_bw_head": resolved_critic_bw,
+            "train_pat_exempt_proactive": resolved_pat_exempt,
+            "peer_opp_bw_prior_scale": float(peer_opp_bw_prior_scale),
         }
     )
 
@@ -97,7 +113,9 @@ def build_hetbw_train_config(
                 "train_switch_weight": None,
                 "train_switch_exempt_proactive_s": None,
                 "entropy_coefficient": 0.01,
-                "entropy_coefficient_final": 0.001,
+                "entropy_coefficient_final": (
+                    0.001 if entropy_final is None else float(entropy_final)
+                ),
             }
         )
     elif arm == "t2_hier_anneal":
@@ -110,7 +128,9 @@ def build_hetbw_train_config(
                 "train_switch_exempt_proactive_s": 10.0,
                 # 按每事件活跃流数自适应缩放熵系数，防止高熵正则压过协作梯度
                 "entropy_coefficient": 0.0004,
-                "entropy_coefficient_final": 0.00005,
+                "entropy_coefficient_final": (
+                    0.0001 if entropy_final is None else float(entropy_final)
+                ),
             }
         )
     else:
@@ -137,6 +157,30 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-peer-opp-head", action="store_true", help="关闭顶层同伴机会成本残差头")
     parser.add_argument("--ablate-share", action="store_true", help="关闭底层同边共享消息 m^share")
     parser.add_argument("--ablate-port", action="store_true", help="关闭底层异向端口争用消息 m^port")
+    parser.add_argument(
+        "--enable-critic-bw-head",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="是否启用集中式 Critic 流级真实瓶颈带宽读出分支（默认随场景 B 自动开启）",
+    )
+    parser.add_argument(
+        "--pat-exempt-proactive",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="是否在训练期对必要临期主动预切换的冷建链免除 pat_start 塑形惩罚",
+    )
+    parser.add_argument(
+        "--peer-opp-bw-prior-scale",
+        type=float,
+        default=0.0,
+        help="12 维同伴头带宽线性维度温和可学习初值缩放因子（0.0 表示全零起点）",
+    )
+    parser.add_argument(
+        "--entropy-final",
+        type=float,
+        default=None,
+        help="覆写余弦/线性退火终值熵系数（t2_hier_anneal 默认 1e-4）",
+    )
     parser.add_argument("--checkpoint-updates", type=int, nargs="*", default=None)
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args(argv)
@@ -144,11 +188,11 @@ def main(argv: list[str] | None = None) -> None:
     default_updates = 180 if args.arm == "t1_anneal" else 160
     updates = int(args.updates) if args.updates is not None else default_updates
     if args.checkpoint_updates is not None:
-        ckpts = tuple(int(x) for x in args.checkpoint_updates)
+        ckpts = tuple(int(x) for x in args.checkpoint_updates if int(x) < updates)
     elif args.arm == "t1_anneal":
         ckpts = tuple(u for u in (100, 140) if u < updates)
     else:
-        ckpts = tuple(u for u in (80, 120) if u < updates)
+        ckpts = tuple(u for u in (80, 120, 160) if u < updates)
 
     base_raw = json.loads(args.base_config.read_text(encoding="utf-8-sig"))
     enable_peer_head = not bool(args.no_peer_opp_head)
@@ -177,16 +221,24 @@ def main(argv: list[str] | None = None) -> None:
         enable_peer_opp_head=enable_peer_head,
         ablate_share=ablate_share,
         ablate_port=ablate_port,
+        enable_critic_bw_head=args.enable_critic_bw_head,
+        pat_exempt_proactive=args.pat_exempt_proactive,
+        peer_opp_bw_prior_scale=args.peer_opp_bw_prior_scale,
+        entropy_final=args.entropy_final,
     )
     args.output_config.parent.mkdir(parents=True, exist_ok=True)
     args.output_config.write_text(
         json.dumps(patched, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     eff_peer_dim = patched["training"]["peer_opp_dim"]
+    eff_critic_bw = patched["training"]["enable_critic_bw_head"]
+    eff_pat_ex = patched["training"]["train_pat_exempt_proactive"]
+    eff_bw_prior = patched["training"]["peer_opp_bw_prior_scale"]
     has_hetbw = patched.get("environment", {}).get("link_bandwidth_profile") is not None
     print(
         f"[hetbw_prepare] scenario={'B_hetbw_hotspot' if has_hetbw else 'A_uniform'} "
         f"arm={args.arm} method={train_method} seed={args.seed} updates={updates} peer_dim={eff_peer_dim} "
+        f"critic_bw={eff_critic_bw} pat_exempt_proactive={eff_pat_ex} bw_prior={eff_bw_prior} "
         f"pat={args.pat_start_weight}->{args.pat_start_weight_final}@{args.pat_anneal_start_ratio} "
         f"peer_head={enable_peer_head} ablate_share={ablate_share} ablate_port={ablate_port} "
         f"ckpts={ckpts} config={args.output_config}",

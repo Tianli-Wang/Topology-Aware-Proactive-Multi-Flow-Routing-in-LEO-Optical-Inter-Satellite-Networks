@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import asdict
 import json
 import math
 from pathlib import Path
@@ -22,17 +23,27 @@ from leo_routing.core.config import CostWeights, EnvConfig
 from leo_routing.core.environment import RoutingEnv
 from leo_routing.core.models import Action, Edge, Flow
 from leo_routing.learning.batching import (
+    _merge_disjoint_graphs,
     _prepare_actor_chunks_cpu,
     is_trainable_actor_sample,
 )
 from leo_routing.learning.hetero_model import build_actor_critic
-from leo_routing.learning.parallel import build_env_from_raw
+from leo_routing.learning.parallel import apply_training_shaping_weights, build_env_from_raw
 from leo_routing.learning.peer_opp import (
+    CRITIC_BW_FLOW_DIM,
     HETBW_PEER_OPP_DIM,
     PEER_OPP_DIM,
+    compute_critic_bw_flow_features,
     compute_peer_opp_features,
 )
-from leo_routing.learning.trainer import TrainConfig, collect_rollout, sample_round
+from leo_routing.learning.trainer import (
+    TrainConfig,
+    _update,
+    collect_rollout,
+    load_policy,
+    sample_round,
+    split_actor_critic_params,
+)
 from leo_routing.scenario.mega_constellation import make_mega_constellation
 from leo_routing.scenario.traffic import PoissonTraffic, ScriptedTraffic
 from leo_routing.scenario.two_flow import make_two_flow_contention_scenario
@@ -339,9 +350,154 @@ def test_config_file_switching_uniform_vs_hotspot_hetbw():
     assert env_a.traffic.flow_classes is None
     assert env_b.traffic.flow_classes is not None and len(env_b.traffic.flow_classes) == 2
 
-    # 校验热点 OD 流量到达率确实被放大 3.5 倍
+    # 校验热点 OD 流量到达率确实按 hotspot_multiplier 放大
     hot_name = "NewYork-London"
     pair_a = next(p for p in env_a.geometry.traffic_pairs if p["pair_name"] == hot_name)
     pair_b = next(p for p in env_b.geometry.traffic_pairs if p["pair_name"] == hot_name)
     expected_ratio = (raw_b["scenario"]["traffic_scale"] * raw_b["scenario"]["hotspot_multiplier"]) / raw_a["scenario"]["traffic_scale"]
     assert pair_b["arrival_rate_per_second"] / pair_a["arrival_rate_per_second"] == pytest.approx(expected_ratio, rel=1e-6)
+
+
+class _FiniteLifeGeometry(_BottleneckTestGeometry):
+    """支持配置指定边剩余可见寿命的迷你几何，用于测试临期必要预切换 PAT 豁免。"""
+
+    def __init__(self, edges: tuple[Edge, ...], lifetimes: dict[Edge, float], **kwargs) -> None:
+        super().__init__(edges, **kwargs)
+        self._lifetimes = dict(lifetimes)
+
+    def lifetime(self, edge, time, horizon) -> float:
+        return float(self._lifetimes.get(edge, horizon))
+
+
+def test_pat_shaping_exempt_proactive_switches():
+    """验证 pat_shaping_exempt_proactive=True 仅豁免必要临期预切的冷建链惩罚，保留物理统计与非必要惩罚。"""
+    e_old_1 = Edge(0, 0, 1, 1)
+    e_old_2 = Edge(1, 0, 2, 1)
+    e_new = Edge(0, 3, 2, 2)
+    # e_old_1 仅剩 3s 寿命，流余量需 10s -> 满足必要临期主动预切换
+    geom = _FiniteLifeGeometry(
+        (e_old_1, e_old_2, e_new),
+        {e_old_1: 3.0, e_old_2: 100.0, e_new: 100.0},
+        planes=8,
+        sats_per_plane=4,
+    )
+    cfg = EnvConfig(
+        delta_t=1.0,
+        pat_duration=0.0,
+        event_driven=True,
+        pat_mode="deterministic",
+        switch_shaping_exempt_proactive_s=10.0,
+        pat_shaping_exempt_proactive=True,
+        weights=CostWeights(switch=0.5, pat_start=0.2),
+    )
+    flow = Flow(0, 0, 2, 0.0, 10_000_000.0, 10_000_000.0, 1_000_000.0)
+    env = RoutingEnv(cfg, geom, ScriptedTraffic([flow]))
+    res_init = env.step({0: Action.route((e_old_1, e_old_2))}, order=(0,), until=1.0)
+    assert res_init.events["pat_starts"] == 2
+    assert res_init.components["pat_start"] == pytest.approx(0.4, abs=1e-12)
+    assert env.flows[0].service_path == (e_old_1, e_old_2)
+
+    # 场景 1：临期主动切往冷链 e_new，物理 events["pat_starts"] == 1，但惩罚 components["pat_start"] == 0.0
+    res_pro = env.step({0: Action.route((e_new,))}, order=(0,))
+    assert res_pro.events["pat_starts"] == 1
+    assert res_pro.events["switches"] == 1
+    assert res_pro.components["pat_start"] == pytest.approx(0.0, abs=1e-12)
+    assert res_pro.components["switch"] == pytest.approx(0.0, abs=1e-12)
+
+    # 场景 2：同样配置下，稳态非必要切往 e_new，物理与惩罚均应计入 pat_start=0.2 和 switch=0.5
+    geom_safe = _FiniteLifeGeometry(
+        (e_old_1, e_old_2, e_new),
+        {e_old_1: 100.0, e_old_2: 100.0, e_new: 100.0},
+        planes=8,
+        sats_per_plane=4,
+    )
+    env_safe = RoutingEnv(cfg, geom_safe, ScriptedTraffic([flow]))
+    env_safe.step({0: Action.route((e_old_1, e_old_2))}, order=(0,), until=1.0)
+    assert env_safe.flows[0].service_path == (e_old_1, e_old_2)
+    res_unnec = env_safe.step({0: Action.route((e_new,))}, order=(0,))
+    assert res_unnec.events["pat_starts"] == 1
+    assert res_unnec.components["pat_start"] == pytest.approx(0.2, abs=1e-12)
+    assert res_unnec.components["switch"] == pytest.approx(0.5, abs=1e-12)
+
+
+def test_critic_bw_head_and_peer_opp_bw_prior_roundtrip(tmp_path: Path):
+    """验证 Critic 4 维真实瓶颈带宽特征、PPO 梯度反传、检查点自动加载与 12 维先验初值。"""
+    e_fast = Edge(0, 0, 1, 1)    # 同轨 2.0 Mbps
+    e_narrow = Edge(0, 3, 8, 2)  # 远跨轨 0.4 Mbps
+    geom = _BottleneckTestGeometry((e_fast, e_narrow), planes=8, sats_per_plane=4)
+    cfg = EnvConfig(
+        delta_t=1.0,
+        pat_duration=0.0,
+        event_driven=True,
+        pat_mode="deterministic",
+        max_paths=4,
+        link_bandwidth_profile={
+            "intra_plane_bps": 2_000_000.0,
+            "inter_plane_bps": 1_000_000.0,
+            "inter_plane_wide_bps": 400_000.0,
+        },
+    )
+    # 40 Mbit 大象流 (2.0 Mbps) 分别处在 e_narrow 与等待状态的特征区分
+    elephant = Flow(0, 0, 8, 0.0, 40_000_000.0, 40_000_000.0, 2_000_000.0)
+    env = RoutingEnv(cfg, geom, ScriptedTraffic([elephant]))
+    env.step({0: Action.route((e_narrow,))}, order=(0,))
+    snap_srv = env.observe()
+    bw_feat = compute_critic_bw_flow_features(env, snap_srv, (0,))
+    assert bw_feat.shape == (1, CRITIC_BW_FLOW_DIM)
+    assert bw_feat[0, 0].item() == pytest.approx(0.2, abs=1e-6)  # 0.4 / 2.0 Mbps
+    assert bw_feat[0, 2].item() > 4.0  # 100s - 20s = +80s -> log1p(80) > 4.3
+
+    # 验证 12 维线性先验与 KEEP=0 严格保序性
+    model_bw = build_actor_critic(
+        "r3_hetero",
+        32,
+        enable_peer_opp_head=True,
+        peer_opp_dim=12,
+        enable_hierarchical_head=True,
+        enable_critic_bw_head=True,
+        peer_opp_bw_prior_scale=1.0,
+    )
+    assert model_bw.actor_peer_head is not None
+    w_lin = model_bw.actor_peer_head.linear.weight[0]
+    assert w_lin[0].item() == pytest.approx(-0.3, abs=1e-6)
+    assert w_lin[8].item() == pytest.approx(0.5, abs=1e-6)
+    assert w_lin[9].item() == pytest.approx(-1.0, abs=1e-6)
+    assert model_bw.actor_peer_head(torch.zeros((1, 12))).item() == pytest.approx(0.0, abs=1e-12)
+
+    # 采集短轨迹并走一遍 _update，确认 critic_bw_flow_head 收到非零梯度且可写入/重载检查点
+    cfg_tr = TrainConfig(
+        arch="r3_hetero",
+        enable_peer_opp_head=True,
+        peer_opp_dim=12,
+        enable_hierarchical_head=True,
+        enable_critic_bw_head=True,
+        peer_opp_bw_prior_scale=1.0,
+        rollout_steps=3,
+        rollout_physical_seconds=3.0,
+        epochs=1,
+        num_minibatches=1,
+        updates=1,
+    )
+    ro = collect_rollout(env, model_bw, 3, config=cfg_tr)
+    assert all(g.critic_bw_flow_features is not None for g in ro.graphs)
+    actor_params, critic_params = split_actor_critic_params(model_bw)
+    assert any(p is model_bw.critic_bw_flow_head[-1].weight for p in critic_params)
+    actor_opt = torch.optim.Adam(actor_params, lr=1e-3)
+    critic_opt = torch.optim.Adam(critic_params, lr=1e-2)
+    w_before = model_bw.critic_bw_flow_head[-1].weight.detach().clone()
+    _update(model_bw, actor_opt, critic_opt, actor_params, critic_params, ro, cfg_tr)
+    assert not torch.allclose(model_bw.critic_bw_flow_head[-1].weight.detach(), w_before)
+
+    ckpt_p = tmp_path / "wave2_ckpt.pt"
+    torch.save(
+        {
+            "model_state": {k: v.detach().cpu() for k, v in model_bw.state_dict().items()},
+            "config": asdict(cfg_tr),
+            "allow_rejection": False,
+        },
+        ckpt_p,
+    )
+    loaded = load_policy(ckpt_p, deterministic=True, device="cpu")
+    assert loaded.model.enable_critic_bw_head is True
+    assert loaded.model.critic_bw_flow_head is not None
+

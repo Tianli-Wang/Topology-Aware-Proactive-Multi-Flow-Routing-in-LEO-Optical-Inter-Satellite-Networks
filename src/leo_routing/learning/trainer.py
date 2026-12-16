@@ -48,7 +48,7 @@ from .local_credit import (
     compute_rollout_local_stats,
     extract_flow_state_flags,
 )
-from .peer_opp import compute_peer_opp_features
+from .peer_opp import compute_critic_bw_flow_features, compute_peer_opp_features
 from .rollout import Rollout, continuous_time_gae
 
 LEGACY_HETERO_FLOW_DIM = LEGACY_HETERO_FLOW_DIM_V1
@@ -187,6 +187,10 @@ class TrainConfig:
     enable_hierarchical_head: bool = False
     # 分层动作类别偏置初值，依次对应：稳态留守、临期切换、待接入建链、其余备用状态
     hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5)
+    # 场景 B Wave 2 扩展开关：Critic 真实瓶颈带宽支路、PeerOpp 线性先验尺度、临期主动预切 PAT 塑形豁免
+    enable_critic_bw_head: bool = False
+    peer_opp_bw_prior_scale: float = 0.0
+    train_pat_exempt_proactive: bool = False
     entropy_coefficient_final: float | None = None
     lr_schedule: str = "constant"
     actor_lr_min_ratio: float = 0.1
@@ -410,6 +414,17 @@ class TrainConfig:
             raise ValueError("peer_expiring_trigger_s 必须是有限正数")
         if not isinstance(self.enable_hierarchical_head, bool):
             raise ValueError("enable_hierarchical_head 必须是布尔值")
+        if not isinstance(self.enable_critic_bw_head, bool):
+            raise ValueError("enable_critic_bw_head 必须是布尔值")
+        if (
+            isinstance(self.peer_opp_bw_prior_scale, bool)
+            or not isinstance(self.peer_opp_bw_prior_scale, (int, float))
+            or not math.isfinite(self.peer_opp_bw_prior_scale)
+            or float(self.peer_opp_bw_prior_scale) < 0.0
+        ):
+            raise ValueError("peer_opp_bw_prior_scale 必须是非负有限数")
+        if not isinstance(self.train_pat_exempt_proactive, bool):
+            raise ValueError("train_pat_exempt_proactive 必须是布尔值")
         if isinstance(self.hier_route_bias_init, (str, bytes)) or not isinstance(
             self.hier_route_bias_init, (tuple, list)
         ) or len(self.hier_route_bias_init) != 4:
@@ -897,6 +912,10 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
                 readiness_cache=step_readiness_cache,
                 round_cache=round_cache,
             )
+            if getattr(model, "enable_critic_bw_head", False):
+                graph.critic_bw_flow_features = compute_critic_bw_flow_features(
+                    env, snapshot, graph.flow_ids
+                )
             if timings is not None:
                 now = perf_counter()
                 timings["round_graph_s"] += now - started
@@ -1000,6 +1019,10 @@ def collect_rollout(env, model, length: int, config=None, order_rng=None, *, tim
             use_lookahead=cfg.use_lookahead,
             compact_edges=use_compact,
         )
+        if getattr(model, "enable_critic_bw_head", False):
+            last_graph.critic_bw_flow_features = compute_critic_bw_flow_features(
+                env, last_snapshot, last_graph.flow_ids
+            )
         rollout.bootstrap_value = float(model.value(last_graph))
         if timings is not None:
             timings["bootstrap_s"] = perf_counter() - started
@@ -1274,6 +1297,8 @@ def train(
             center_expiring_peer_opp=config.center_expiring_peer_opp,
             enable_hierarchical_head=config.enable_hierarchical_head,
             hier_route_bias_init=config.hier_route_bias_init,
+            enable_critic_bw_head=config.enable_critic_bw_head,
+            peer_opp_bw_prior_scale=config.peer_opp_bw_prior_scale,
         ).to(device)
         if (
             config.init_keep_logit_bias != 0.0
@@ -1677,6 +1702,7 @@ def load_policy(
     # 兼容历史 5 维同伴头检查点与当前 8 维检查点：从权重矩阵自动推断输入维度
     peer_w = state_dict.get("actor_peer_head.linear.weight")
     inferred_peer_dim = int(peer_w.shape[1]) if peer_w is not None else int(config.peer_opp_dim)
+    inferred_critic_bw = any(k.startswith("critic_bw_flow_head.") for k in state_dict)
     target_device = _resolve_device(device)
     model = build_actor_critic(
         arch=config.arch,
@@ -1692,6 +1718,7 @@ def load_policy(
         center_expiring_peer_opp=config.center_expiring_peer_opp,
         enable_hierarchical_head=config.enable_hierarchical_head,
         hier_route_bias_init=config.hier_route_bias_init,
+        enable_critic_bw_head=inferred_critic_bw,
     ).to(target_device)
     model.load_state_dict(state_dict)
     if allow_rejection is None:

@@ -36,7 +36,7 @@ from .graph import (
     HETERO_TERMINAL_DIM,
     HeteroGraphInput,
 )
-from .peer_opp import PEER_OPP_DIM
+from .peer_opp import CRITIC_BW_FLOW_DIM, PEER_OPP_DIM
 
 
 class PeerOppResidualHead(nn.Module):
@@ -48,9 +48,10 @@ class PeerOppResidualHead(nn.Module):
        从而加载旧 BC 检查点时第 0 步与基线 logits 严格逐位等价，同时首步反传即可破除零梯度对称性。
     """
 
-    def __init__(self, in_dim: int = PEER_OPP_DIM, hidden_dim: int = 16):
+    def __init__(self, in_dim: int = PEER_OPP_DIM, hidden_dim: int = 16, bw_prior_scale: float = 0.0):
         super().__init__()
         self.in_dim = int(in_dim)
+        self.bw_prior_scale = float(bw_prior_scale)
         self.linear = nn.Linear(self.in_dim, 1, bias=False)
         hidden = nn.Linear(self.in_dim, hidden_dim, bias=False)
         nn.init.kaiming_normal_(hidden.weight, a=0.1, nonlinearity="leaky_relu")
@@ -59,10 +60,16 @@ class PeerOppResidualHead(nn.Module):
         self.reset_output_zero()
 
     def reset_output_zero(self) -> None:
-        """将残差末层输出权重严格置零，保证初始等价于原始异构图策略。"""
+        """将残差末层输出权重置零（可选在异构带宽模式下为带宽线性维度注入物理先验初值）。"""
         with torch.no_grad():
             self.linear.weight.zero_()
             self.mlp[2].weight.zero_()
+            if self.bw_prior_scale != 0.0 and self.in_dim >= 10:
+                # 所有线性权重保持完全可训练；仅为就绪增量 [0]、带宽满足比 [8] 与传输耗时惩罚 [9] 提供温和起点
+                s = float(self.bw_prior_scale)
+                self.linear.weight[0, 0] = -0.3 * s
+                self.linear.weight[0, 8] = 0.5 * s
+                self.linear.weight[0, 9] = -1.0 * s
 
     def forward(self, peer_opp_features: torch.Tensor) -> torch.Tensor:
         return (self.linear(peer_opp_features) + self.mlp(peer_opp_features)).squeeze(-1)
@@ -795,6 +802,11 @@ def _eval_critic_values(
 
     # 1) 单流自身状态估值：体现多流并发规模的广延可加性，避免全图均值池化抹平流数尺度
     v_flow = _value_readout(model.critic_flow_self_head, c_flow, fp32)
+    # 1b) 可选：叠加流级真实瓶颈带宽与实际剩余传输耗时读出，消除 Critic 在异构链路上的盲视
+    bw_head = getattr(model, "critic_bw_flow_head", None)
+    bw_feats = getattr(bg, "critic_bw_flow_features", None)
+    if bw_head is not None and bw_feats is not None:
+        v_flow = v_flow + _value_readout(bw_head, bw_feats.to(device), fp32)
 
     # 2) 流内可行候选路径竞争表征：仅保留存在物理可行备路的流，其余置零防止背景流稀释
     if c_path.shape[0] > 0:
@@ -859,6 +871,8 @@ class HeteroFlowActorCritic(nn.Module):
         center_expiring_peer_opp: bool = False,
         enable_hierarchical_head: bool = False,
         hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5),
+        enable_critic_bw_head: bool = False,
+        peer_opp_bw_prior_scale: float = 0.0,
     ):
         super().__init__()
         if arch not in ("r3_hetero", "r2_attention"):
@@ -877,6 +891,8 @@ class HeteroFlowActorCritic(nn.Module):
         self.peer_opp_dim = int(peer_opp_dim)
         self.center_expiring_peer_opp = bool(center_expiring_peer_opp)
         self.enable_hierarchical_head = bool(enable_hierarchical_head)
+        self.enable_critic_bw_head = bool(enable_critic_bw_head)
+        self.peer_opp_bw_prior_scale = float(peer_opp_bw_prior_scale)
 
         if arch == "r3_hetero":
             self.actor_encoder = HeteroDualPathEncoder(
@@ -948,9 +964,26 @@ class HeteroFlowActorCritic(nn.Module):
             self.critic_flow_comp_head[-1].weight.mul_(0.05)
             self.critic_flow_comp_head[-1].bias.zero_()
 
+        self.critic_bw_flow_head: nn.Sequential | None = None
+        if self.enable_critic_bw_head:
+            # 零初始化流级瓶颈带宽读出支路，归入 critic_ 参数组以补偿 10s 短视野下大象流的长期价值差异
+            bw_net = nn.Sequential(
+                nn.Linear(CRITIC_BW_FLOW_DIM, 16),
+                nn.LeakyReLU(0.1),
+                nn.Linear(16, 1),
+            )
+            with torch.no_grad():
+                bw_net[-1].weight.zero_()
+                bw_net[-1].bias.zero_()
+            self.critic_bw_flow_head = bw_net
+
         # 因果同伴机会成本零初始化残差头（actor_ 前缀自动归入 Actor 参数组并获全速学习率）
         self.actor_peer_head: PeerOppResidualHead | None = (
-            PeerOppResidualHead(self.peer_opp_dim, hidden_dim=16)
+            PeerOppResidualHead(
+                self.peer_opp_dim,
+                hidden_dim=16,
+                bw_prior_scale=self.peer_opp_bw_prior_scale,
+            )
             if self.enable_peer_opp_head
             else None
         )
@@ -1511,6 +1544,8 @@ def build_actor_critic(
     center_expiring_peer_opp: bool = False,
     enable_hierarchical_head: bool = False,
     hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5),
+    enable_critic_bw_head: bool = False,
+    peer_opp_bw_prior_scale: float = 0.0,
 ) -> HeteroFlowActorCritic:
     """统一模型工厂：按架构名创建 R3 双通路异构图或 R2 无关系注意力图模型。"""
     if arch not in ("r3_hetero", "r2_attention"):
@@ -1529,4 +1564,6 @@ def build_actor_critic(
         center_expiring_peer_opp=center_expiring_peer_opp,
         enable_hierarchical_head=enable_hierarchical_head,
         hier_route_bias_init=hier_route_bias_init,
+        enable_critic_bw_head=enable_critic_bw_head,
+        peer_opp_bw_prior_scale=peer_opp_bw_prior_scale,
     )

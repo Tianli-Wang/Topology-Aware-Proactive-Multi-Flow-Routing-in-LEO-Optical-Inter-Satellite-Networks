@@ -228,6 +228,8 @@ class HeteroGraphInput:
     """去重 `(flow, edge)` 需求关系特征矩阵 `x_d`，形状 `(N_demand, 6)`（历史合成测试可缺省为 `None`）。"""
     legacy_observability: bool = False
     """对照组兼容标志：为 `True` 时将 P0-1 新增列置零并退回仅未决候选建图。"""
+    critic_bw_flow_features: torch.Tensor | None = None
+    """可选 Critic 专属流级真实瓶颈带宽特征 `(N_flow, 4)`（纯 PyTorch 读出，不影响 C++17 编码器）。"""
 
 
 def compute_endpoint_avail_ratios(snapshot: Snapshot) -> dict[int, float]:

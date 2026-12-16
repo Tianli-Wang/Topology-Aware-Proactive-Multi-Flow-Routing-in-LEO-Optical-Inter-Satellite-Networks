@@ -121,10 +121,16 @@ def apply_training_shaping_weights(
     switch_weight: float | None = None,
     pat_start_weight: float | None = None,
     exempt_proactive_s: float | None = None,
+    pat_exempt_proactive: bool | None = None,
 ) -> dict:
     """生成仅用于训练环境采样的配置副本，在不改动原始配置的前提下覆写训练塑形权重与预切豁免阈值。"""
     cfg_copy = deepcopy(raw_config)
-    if switch_weight is None and pat_start_weight is None and exempt_proactive_s is None:
+    if (
+        switch_weight is None
+        and pat_start_weight is None
+        and exempt_proactive_s is None
+        and pat_exempt_proactive is None
+    ):
         return cfg_copy
     env_cfg = dict(cfg_copy.get("environment") or {})
     if switch_weight is not None or pat_start_weight is not None:
@@ -136,6 +142,8 @@ def apply_training_shaping_weights(
         env_cfg["weights"] = weights
     if exempt_proactive_s is not None:
         env_cfg["switch_shaping_exempt_proactive_s"] = float(exempt_proactive_s)
+    if pat_exempt_proactive is not None:
+        env_cfg["pat_shaping_exempt_proactive"] = bool(pat_exempt_proactive)
     cfg_copy["environment"] = env_cfg
     return cfg_copy
 
@@ -145,6 +153,9 @@ def _restore_unshaped_weights(raw_config: dict, env_config_dict: dict) -> None:
     orig_env = raw_config.get("environment") or {}
     env_config_dict["switch_shaping_exempt_proactive_s"] = orig_env.get(
         "switch_shaping_exempt_proactive_s"
+    )
+    env_config_dict["pat_shaping_exempt_proactive"] = bool(
+        orig_env.get("pat_shaping_exempt_proactive", False)
     )
     orig_weights = orig_env.get("weights")
     if isinstance(orig_weights, dict):
@@ -1293,6 +1304,8 @@ def _rollout_worker_loop(
             center_expiring_peer_opp=cfg.center_expiring_peer_opp,
             enable_hierarchical_head=cfg.enable_hierarchical_head,
             hier_route_bias_init=cfg.hier_route_bias_init,
+            enable_critic_bw_head=cfg.enable_critic_bw_head,
+            peer_opp_bw_prior_scale=cfg.peer_opp_bw_prior_scale,
         ).to("cpu")
         model.eval()
         order_rng = random.Random(worker_order_seed)
@@ -1783,6 +1796,8 @@ class ParallelRolloutPool:
                         center_expiring_peer_opp=self.config.center_expiring_peer_opp,
                         enable_hierarchical_head=self.config.enable_hierarchical_head,
                         hier_route_bias_init=self.config.hier_route_bias_init,
+                        enable_critic_bw_head=self.config.enable_critic_bw_head,
+                        peer_opp_bw_prior_scale=self.config.peer_opp_bw_prior_scale,
                     ).to("cpu")
                     self._single_model.eval()
                 self._single_model.load_state_dict(req.single_state_cpu)
@@ -3026,6 +3041,8 @@ def train_parallel_mappo(
             center_expiring_peer_opp=config.center_expiring_peer_opp,
             enable_hierarchical_head=config.enable_hierarchical_head,
             hier_route_bias_init=config.hier_route_bias_init,
+            enable_critic_bw_head=config.enable_critic_bw_head,
+            peer_opp_bw_prior_scale=config.peer_opp_bw_prior_scale,
         ).to(device)
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (
@@ -3112,6 +3129,7 @@ def train_parallel_mappo(
             switch_weight=config.train_switch_weight,
             pat_start_weight=config.train_pat_start_weight,
             exempt_proactive_s=config.train_switch_exempt_proactive_s,
+            pat_exempt_proactive=config.train_pat_exempt_proactive,
         )
         with ParallelRolloutPool(
             train_raw,
@@ -3129,6 +3147,7 @@ def train_parallel_mappo(
                 config.train_switch_weight is not None
                 or config.train_pat_start_weight is not None
                 or config.train_switch_exempt_proactive_s is not None
+                or config.train_pat_exempt_proactive
             ):
                 _restore_unshaped_weights(raw_config, env_config_dict)
             allow_rej = bool(env_config_dict.get("allow_rejection", False))

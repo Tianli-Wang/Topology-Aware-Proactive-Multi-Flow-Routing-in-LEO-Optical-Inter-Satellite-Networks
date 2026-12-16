@@ -66,7 +66,9 @@ def _merge_disjoint_graphs(
     f_starts: list[int] = []
     p_slices: list[tuple[int, int]] = []
     has_any_df = any(getattr(g, "demand_features", None) is not None for g in graphs)
+    has_any_bw = any(getattr(g, "critic_bw_flow_features", None) is not None for g in graphs)
     legacy_obs = any(bool(getattr(g, "legacy_observability", False)) for g in graphs)
+    bw_feats: list[torch.Tensor] = []
 
     for gi, g in enumerate(graphs):
         nf = g.flow_features.shape[0]
@@ -92,6 +94,13 @@ def _merge_disjoint_graphs(
                 g_df
                 if g_df is not None
                 else g.flow_features.new_zeros((nd, HETERO_DEMAND_DIM))
+            )
+        if has_any_bw:
+            g_bw = getattr(g, "critic_bw_flow_features", None)
+            bw_feats.append(
+                g_bw
+                if g_bw is not None
+                else g.flow_features.new_zeros((nf, 4))
             )
         et.append(g.edge_terminal_idx + t_off)
         hc.extend(g.has_cancel)
@@ -128,6 +137,7 @@ def _merge_disjoint_graphs(
         has_cancel=tuple(hc),
         demand_features=torch.cat(dfeats, dim=0) if has_any_df else None,
         legacy_observability=legacy_obs,
+        critic_bw_flow_features=torch.cat(bw_feats, dim=0) if has_any_bw else None,
     )
     return (
         merged,
@@ -147,6 +157,7 @@ def _to_device_graph(graph: HeteroGraphInput, device: torch.device) -> HeteroGra
     ft_inv_idx = getattr(graph, "ft_inv_idx", None)
     num_ft_groups = getattr(graph, "num_ft_groups", None)
     demand_features = getattr(graph, "demand_features", None)
+    critic_bw = getattr(graph, "critic_bw_flow_features", None)
     return HeteroGraphInput(
         flow_features=graph.flow_features.to(device, non_blocking=nb),
         path_features=graph.path_features.to(device, non_blocking=nb),
@@ -178,6 +189,11 @@ def _to_device_graph(graph: HeteroGraphInput, device: torch.device) -> HeteroGra
             else None
         ),
         legacy_observability=bool(getattr(graph, "legacy_observability", False)),
+        critic_bw_flow_features=(
+            critic_bw.to(device, non_blocking=nb)
+            if critic_bw is not None
+            else None
+        ),
     )
 
 
@@ -228,6 +244,7 @@ def precompute_r3_port_cache(graph: HeteroGraphInput) -> HeteroGraphInput:
             num_ft_groups=graph.num_ft_groups if has_ft else 0,
             demand_features=getattr(graph, "demand_features", None),
             legacy_observability=bool(getattr(graph, "legacy_observability", False)),
+            critic_bw_flow_features=getattr(graph, "critic_bw_flow_features", None),
         )
 
     if num_terms == 0:
@@ -285,6 +302,7 @@ def precompute_r3_port_cache(graph: HeteroGraphInput) -> HeteroGraphInput:
         num_ft_groups=num_ft_groups,
         demand_features=getattr(graph, "demand_features", None),
         legacy_observability=bool(getattr(graph, "legacy_observability", False)),
+        critic_bw_flow_features=getattr(graph, "critic_bw_flow_features", None),
     )
 
 
@@ -317,7 +335,9 @@ def _merge_batched_graphs(
     f_offs: list[int] = []
     p_offs: list[int] = []
     has_any_df = any(getattr(g, "demand_features", None) is not None for g in graphs)
+    has_any_bw = any(getattr(g, "critic_bw_flow_features", None) is not None for g in graphs)
     legacy_obs = any(bool(getattr(g, "legacy_observability", False)) for g in graphs)
+    bw_feats: list[torch.Tensor] = []
 
     all_port = all(getattr(g, "port_competitor_counts", None) is not None for g in graphs)
     all_ft = all(
@@ -356,6 +376,13 @@ def _merge_batched_graphs(
                 g_df
                 if g_df is not None
                 else g.flow_features.new_zeros((nd, HETERO_DEMAND_DIM))
+            )
+        if has_any_bw:
+            g_bw = getattr(g, "critic_bw_flow_features", None)
+            bw_feats.append(
+                g_bw
+                if g_bw is not None
+                else g.flow_features.new_zeros((nf, 4))
             )
         et.append(g.edge_terminal_idx + t_off)
         hc.extend(g.has_cancel)
@@ -399,6 +426,7 @@ def _merge_batched_graphs(
         num_ft_groups=ft_off if all_ft else None,
         demand_features=torch.cat(dfeats, dim=0) if has_any_df else None,
         legacy_observability=legacy_obs,
+        critic_bw_flow_features=torch.cat(bw_feats, dim=0) if has_any_bw else None,
     )
     return merged, f_offs, p_offs
 

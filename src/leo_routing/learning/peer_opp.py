@@ -34,6 +34,7 @@ from .graph import _cached_path_readiness
 LEGACY_PEER_OPP_DIM: int = 5
 PEER_OPP_DIM: int = 8
 HETBW_PEER_OPP_DIM: int = 12
+CRITIC_BW_FLOW_DIM: int = 4
 
 
 def _effective_rate(env, flow, path) -> float:
@@ -450,3 +451,58 @@ def compute_peer_opp_features(
             full[idx, 11] = math.log1p(peer_bw_starve_s)
 
     return full[:, :feat_dim]
+
+
+def compute_critic_bw_flow_features(
+    env,
+    snapshot: Snapshot,
+    flow_ids: Sequence[int],
+) -> torch.Tensor:
+    """为集中式 Critic 提取每条流的 4 维真实瓶颈带宽与有效剩余传输时长特征，返回 `(N_flow, 4)`。
+
+    不改动 C++17 图编码器固定 20/18/18 维特征，单独补充在纯 PyTorch 侧运行的广延流级状态向量：
+    - `[0] eff_ratio_srv`: 在服路径受瓶颈受限的有效速率占比 `min(1, r_eff(srv) / r_flow)`（无在服路时为 `0.0`）；
+    - `[1] log1p(rem_tx_eff)`: 按真实有效速率计算的实际剩余传输时长对数 `log1p(rem / r_eff)`（等待流取标称耗时）；
+    - `[2] log1p(rem_tx_excess)`: 因当前在服路径处于低带宽瓶颈（如 `0.4 Mbps`）相对理想速率额外拖延的传输时长对数；
+    - `[3] best_cand_ratio`: 当前候选池中物理可行/可选路径的最大带宽满足比，反映后续可迁往高速主干的潜力。
+    """
+    n_flows = len(flow_ids)
+    out = torch.zeros((n_flows, CRITIC_BW_FLOW_DIM), dtype=torch.float32)
+    if n_flows == 0:
+        return out
+    for row_idx, fid in enumerate(flow_ids):
+        flow = snapshot.flows.get(fid)
+        if flow is None:
+            continue
+        req_rate = max(float(flow.rate), 1e-6)
+        rem_tx_nom = float(flow.remaining_data) / req_rate
+        if flow.service_path:
+            eff_srv = _effective_rate(env, flow, flow.service_path)
+            eff_ratio_srv = min(1.0, eff_srv / req_rate)
+            rem_tx_eff = float(flow.remaining_data) / max(eff_srv, 1e-6)
+            rem_tx_excess = max(0.0, rem_tx_eff - rem_tx_nom)
+        else:
+            eff_ratio_srv = 0.0
+            rem_tx_eff = rem_tx_nom
+            rem_tx_excess = 0.0
+
+        cands = snapshot.candidates.get(fid, ())
+        best_cand_ratio = eff_ratio_srv
+        if cands:
+            max_cand = 0.0
+            has_cand = False
+            for path in cands:
+                if not path:
+                    continue
+                has_cand = True
+                ratio = min(1.0, _effective_rate(env, flow, path) / req_rate)
+                if ratio > max_cand:
+                    max_cand = ratio
+            if has_cand:
+                best_cand_ratio = max(best_cand_ratio, max_cand)
+
+        out[row_idx, 0] = eff_ratio_srv
+        out[row_idx, 1] = math.log1p(max(0.0, rem_tx_eff))
+        out[row_idx, 2] = math.log1p(rem_tx_excess)
+        out[row_idx, 3] = best_cand_ratio
+    return out

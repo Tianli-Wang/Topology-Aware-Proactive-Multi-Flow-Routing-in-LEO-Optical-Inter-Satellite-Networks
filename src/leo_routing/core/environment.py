@@ -138,6 +138,7 @@ class RoutingEnv:
         self.capacity_slot_seconds = 0.0
         self._events = dict.fromkeys(self.totals, 0)
         self._unnecessary_switches = 0
+        self._non_exempt_pat_starts = 0
         self._step_flow_switches: Counter[int] = Counter()
         # 统计“确有切换需求时，在旧路失效前备路及时就绪 vs 旧路断时未就绪”次数（支撑机制三对比）
         self.handover_timely_ready = 0
@@ -607,10 +608,15 @@ class RoutingEnv:
                 if hasattr(self, "_step_flow_switches"):
                     self._step_flow_switches[fid] += 1
             self._count("switches")
+        exempt_pat = bool(
+            self.config.pat_shaping_exempt_proactive and self._is_necessary_proactive_switch(flow)
+        )
         flow.service_path = service
         flow.target_path = path
         self._cleanup()
         for edge, (duration, success) in attempts.items():
+            if not exempt_pat:
+                self._non_exempt_pat_starts += 1
             self._start_pat(edge, duration, success)
         return True
 
@@ -1099,8 +1105,10 @@ class RoutingEnv:
             for edge in sorted(slots)
             if self.links[edge].status == LinkStatus.OFF
         }
+        proactive_exempt_edges: set[Edge] = set()
         for fid, old in self.flows.items():
             service, target = planned_paths[fid]
+            is_proactive_route = False
             if (
                 actions[fid].kind == ActionKind.ROUTE
                 and old.service_path is not None
@@ -1111,10 +1119,19 @@ class RoutingEnv:
                     self._unnecessary_switches += 1
                     if hasattr(self, "_step_flow_switches"):
                         self._step_flow_switches[fid] += 1
+                else:
+                    is_proactive_route = True
                 self._count("switches")
+            if self.config.pat_shaping_exempt_proactive and is_proactive_route and target is not None:
+                # 若临期必要预切换使用了冷建链边，则对该边本次 PAT 启动豁免训练期塑形罚项
+                for e in target:
+                    if e in attempts:
+                        proactive_exempt_edges.add(e)
             old.service_path, old.target_path = service, target
         self._cleanup()
         for edge, (duration, success) in attempts.items():
+            if not (self.config.pat_shaping_exempt_proactive and edge in proactive_exempt_edges):
+                self._non_exempt_pat_starts += 1
             self._start_pat(edge, duration, success)
         self._settle()
 
@@ -1129,6 +1146,7 @@ class RoutingEnv:
         start = self.time
         self._events = dict.fromkeys(self.totals, 0)
         self._unnecessary_switches = 0
+        self._non_exempt_pat_starts = 0
         self._step_flow_switches = Counter()
         self._settle()
         if order is None:
@@ -1205,11 +1223,16 @@ class RoutingEnv:
         # v9 按真实物理秒累计成本。固定模式的等长区间沿用原有奖励尺度。
         components = {name: value / scale * getattr(weights, name) for name, value in integrals.items()}
         for name, event in (("rejection", "rejections"), ("switch", "switches"), ("pat_start", "pat_starts"), ("invalid", "invalid")):
-            count = (
-                self._unnecessary_switches
-                if (name == "switch" and self.config.switch_shaping_exempt_proactive_s is not None)
-                else self._events[event]
-            )
+            if name == "switch" and self.config.switch_shaping_exempt_proactive_s is not None:
+                count = self._unnecessary_switches
+            elif (
+                name == "pat_start"
+                and self.config.pat_shaping_exempt_proactive
+                and self.config.switch_shaping_exempt_proactive_s is not None
+            ):
+                count = self._non_exempt_pat_starts
+            else:
+                count = self._events[event]
             components[name] = getattr(weights, name) * count
             discounted_cost += components[name]
         if weights.switch != 0.0 and self._step_flow_switches:

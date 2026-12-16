@@ -52,6 +52,8 @@ class EnvConfig:
     fou_pat: dict | None = None
     # 训练期可选：若设为非负秒数，则仅对无需主动预切的切换计入 switch 塑形惩罚，避免抑制濒断流前瞻预切
     switch_shaping_exempt_proactive_s: float | None = None
+    # 训练期可选：为 True 时，对满足“必要临期主动预切换”的冷建链 PAT 启动豁免 pat_start 塑形惩罚
+    pat_shaping_exempt_proactive: bool = False
     # 异构链路瓶颈带宽配置：None 时严格保持全网均质速率 fast-path，非空时按链路类型/覆盖项计算 min_e b_e
     link_bandwidth_profile: dict | None = None
 
@@ -84,6 +86,8 @@ class EnvConfig:
             or self.switch_shaping_exempt_proactive_s < 0
         ):
             raise ValueError("switch_shaping_exempt_proactive_s 必须是 None 或非负有限数")
+        if not isinstance(self.pat_shaping_exempt_proactive, bool):
+            raise ValueError("pat_shaping_exempt_proactive 必须是布尔值")
         if self.switch_protocol not in ("make_before_break", "break_before_make"):
             raise ValueError("切换协议只能选择 make_before_break 或 break_before_make")
         if self.pat_mode not in ("deterministic", "fou"):
