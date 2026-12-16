@@ -1,6 +1,6 @@
 # 纯强化学习多流协同路由工作里程碑总结与后续待做清单
 
-> **汇总日期**：2026-12-15  
+> **汇总日期**：2026-12-16  
 > **研究背景与配置基线**：1,584 星 Walker 巨型星座（72×22、550 km、53° 倾角、$J_2$ 摄动 + FOU-PAT 随机捕获、每边 4 并发槽位、`make_before_break` 切换、全球 36 热门 OD 重负载 `traffic_scale = 2.0`，20 盲测种子 `1101–1120` 600 秒闭环）  
 > **前置分阶段归档报告**：[PURE_RL_VERIFICATION.md](PURE_RL_VERIFICATION.md)（v1）、[PURE_RL_V2_VERIFICATION.md](PURE_RL_V2_VERIFICATION.md)（v2）、[PURE_RL_V3_VERIFICATION.md](PURE_RL_V3_VERIFICATION.md)（v3）、[PURE_RL_V4_VERIFICATION.md](PURE_RL_V4_VERIFICATION.md)（v4 + 梯度基线）、[PEER_ABLATION_VERIFICATION.md](PEER_ABLATION_VERIFICATION.md)（同伴三档消融）
 
@@ -72,10 +72,10 @@
 
 ## 五、后续待做事项清单（TODO）
 
-- [x] **【阶段二已突破 · 场景 B】热点突发走廊 + 异构瓶颈带宽对比实验（Wave 1 + Wave 2 调优与 20 种子盲测）**
-  - **已落地实现（`02b960e` / `d997e32`）**：完整保留场景 A 与场景 B 通过配置文件一键切换，零 C++17 `.so` 重编引入 12 维同伴机会成本头、4 维 Critic 流级真实瓶颈带宽读出、临期主动预切 PAT 塑形豁免及可学习带宽线性先验；详见 [**SCENARIO_B_VERIFICATION.md**](SCENARIO_B_VERIFICATION.md)。
-  - **Wave 2 核心结论（统一命名 `Hetero-MAPPO`）**：第 2 轮 B（`bw_prior=1.0`, `sw=0.15`, 临期 PAT 豁免 + Critic 带宽感知）将 20 种子盲测总成本从第 1 轮的 `65.437 /s` 骤降至 **`61.642 /s`**——大幅领先 `BTRDR-Rand` **`-7.490 /s`（18 胜 2 负，$t=-6.10$）**；与强基线 `BTRDR-BW`（`61.265 /s`）在统计上打平且**在 `11 / 20` 个随机种子上实现反超（中位数差 `-0.491 /s`）**，其中中断成本降为 `9.300 /s`（优于 `BTRDR-BW` `10.073 /s` 达 `-7.7%`）、及时预切换率提升至 `67.2%`；后续可补跑场景 B 下的 `w/o Peer` 同伴消融与双种子验证。
-- [ ] **【可选收尾 · 场景 A】常规同构场景 `pat: 0.15 → 0.05` 半退火定稿与消融双种子补齐**
-  - 若需要彻底抹平 `t1_v4_s7` 全归零退火波动或为同伴消融补充第二个独立随机种子（`seed=17`），可按 `pat_start_weight: 0.15 -> 0.05` 一键复跑定稿。
+- [x] **【阶段二全线突破 · 场景 B】热点突发走廊 + 异构瓶颈带宽 + 公平同伴消融（Wave 1 → Wave 3 与 20 种子盲测）**
+  - **已落地实现（`02b960e` / `d997e32` / `6c8a526`）**：完整保留场景 A 与场景 B 通过配置文件一键切换，零 C++17 `.so` 重编引入 12 维同伴机会成本头、4 维 Critic 流级真实瓶颈带宽读出、临期主动预切 PAT 塑形豁免、可学习带宽线性先验、`actor_peer_head_lr_scale = 5.0` 参数组学习率缩放与严格零泄漏 6 维同伴列消融开关 `ablate_peer_opp_peer_cols`；详见 [**SCENARIO_B_VERIFICATION.md**](SCENARIO_B_VERIFICATION.md)。
+  - **Wave 3 里程碑结论（统一固定命名）**：解除顶层 `PeerOpp` 学习率饥饿（`actor_peer_head_lr_scale = 5.0`, `sw = 0.25`）后，完整 **`Hetero-MAPPO`**（`w3_full_s7 @ 160 轮`）在场景 B 20 种子盲测中取得 **`57.883 ± 8.477 /s`**——以 **`-3.382 /s`（`-5.52%`，`18 胜 2 负`，$t = -5.03$）显著战胜强带宽贪心基线 `BTRDR-BW`（`61.265 /s`）**，以 **`-11.249 /s`（`-16.27%`，`20 胜 0 负` 全胜清扫，$t = -11.47$）碾压 `BTRDR-Rand`（`69.132 /s`）**；同时在同架构严格零泄漏对照中，完整 `Hetero-MAPPO` 以 **`-3.482 /s`（`-5.67%`，`17 胜 3 负`，$t = -4.38$）稳定胜出 `w/o Peer`（`61.365 /s`）**，证明在 `w/o Peer` 刚好追平单流上限 `BTRDR-BW` 的基础上，跨流同伴协同感知是打破 `~61.3 /s` 单流天花板、将等待降 `-2.495 /s`、将 2×中断降 `-15.0%`、并将及时预切换率从 `49.6%` 跃升至 `70.3%` 的决定性来源。
+- [ ] **【可选收尾 · 多随机种子复现】场景 B 补充独立随机种子 `seed=17` 验证与常规同构场景收尾**
+  - 可在 `asus-server` 上为场景 B 的 `Hetero-MAPPO` 与 `w/o Peer` 补充第二个随机种子（`seed=17`），进一步压实顶会级多随机种子统计稳健性；场景 A（`configs/v12_phase3_mega_heavy.json`）如有需要也可按需补充 `seed=17` 收尾对照。
 - [ ] **【论文写作与可视化制图】**
-  - 基于 v3/v4 与消融归档数据整理最终论文主对照表、成本分项拆解对比图、22 竞争态翻转分布图，并使用 `external/Satellate-2D-visualization` 导出典型竞争让路/预切换轨迹图。
+  - 将已锁定的统一固定命名与场景 A + 场景 B（含 Wave 3 `57.883 /s` 与公平 `w/o Peer` 消融）全量结果更新入 [`Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md`](Topology-Aware_Proactive_Multi-Flow_Routing_in_LEO_Optical_Inter-Satellite_Networks_v13.md)，并制作成本分项对比图与典型协同让路/预切换轨迹图。
