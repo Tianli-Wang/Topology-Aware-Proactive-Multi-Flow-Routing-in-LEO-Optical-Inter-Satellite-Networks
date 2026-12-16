@@ -47,6 +47,9 @@ def build_hetbw_train_config(
     pat_exempt_proactive: bool | None = None,
     peer_opp_bw_prior_scale: float = 0.0,
     entropy_final: float | None = None,
+    learning_rate: float = 3e-4,
+    peer_head_lr_scale: float = 1.0,
+    ablate_peer_opp_peer_cols: bool = False,
 ) -> dict:
     """构造同时兼容场景 A 与场景 B 的纯 RL 双轨训练配置字典。"""
     cfg_raw = deepcopy(base_raw)
@@ -84,7 +87,7 @@ def build_hetbw_train_config(
             "actor_encoder_lr_switch_actor_step": None,
             "advantage_mode": "pooled",
             "lr_schedule": "cosine",
-            "learning_rate": 3e-4,
+            "learning_rate": float(learning_rate),
             "actor_lr_min_ratio": 0.1,
             "critic_warmup_updates": 4,
             "actor_warmup_updates": 3,
@@ -102,6 +105,8 @@ def build_hetbw_train_config(
             "enable_critic_bw_head": resolved_critic_bw,
             "train_pat_exempt_proactive": resolved_pat_exempt,
             "peer_opp_bw_prior_scale": float(peer_opp_bw_prior_scale),
+            "actor_peer_head_lr_scale": float(peer_head_lr_scale),
+            "ablate_peer_opp_peer_cols": bool(ablate_peer_opp_peer_cols),
         }
     )
 
@@ -181,6 +186,18 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="覆写余弦/线性退火终值熵系数（t2_hier_anneal 默认 1e-4）",
     )
+    parser.add_argument("--learning-rate", type=float, default=3e-4, help="Actor 基础学习率")
+    parser.add_argument(
+        "--peer-head-lr-scale",
+        type=float,
+        default=1.0,
+        help="顶层同伴机会成本残差头相对 Actor 主干的学习率倍率",
+    )
+    parser.add_argument(
+        "--ablate-peer-opp-peer-cols",
+        action="store_true",
+        help="公平消融：仅清零 12 维同伴特征中的同伴竞争维度 [1,2,3,4,7,11]，保留自身带宽与临期信号",
+    )
     parser.add_argument("--checkpoint-updates", type=int, nargs="*", default=None)
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args(argv)
@@ -225,6 +242,9 @@ def main(argv: list[str] | None = None) -> None:
         pat_exempt_proactive=args.pat_exempt_proactive,
         peer_opp_bw_prior_scale=args.peer_opp_bw_prior_scale,
         entropy_final=args.entropy_final,
+        learning_rate=args.learning_rate,
+        peer_head_lr_scale=args.peer_head_lr_scale,
+        ablate_peer_opp_peer_cols=bool(args.ablate_peer_opp_peer_cols),
     )
     args.output_config.parent.mkdir(parents=True, exist_ok=True)
     args.output_config.write_text(
@@ -234,11 +254,15 @@ def main(argv: list[str] | None = None) -> None:
     eff_critic_bw = patched["training"]["enable_critic_bw_head"]
     eff_pat_ex = patched["training"]["train_pat_exempt_proactive"]
     eff_bw_prior = patched["training"]["peer_opp_bw_prior_scale"]
+    eff_lr = patched["training"]["learning_rate"]
+    eff_peer_lr = patched["training"]["actor_peer_head_lr_scale"]
+    eff_abl_cols = patched["training"]["ablate_peer_opp_peer_cols"]
     has_hetbw = patched.get("environment", {}).get("link_bandwidth_profile") is not None
     print(
         f"[hetbw_prepare] scenario={'B_hetbw_hotspot' if has_hetbw else 'A_uniform'} "
         f"arm={args.arm} method={train_method} seed={args.seed} updates={updates} peer_dim={eff_peer_dim} "
-        f"critic_bw={eff_critic_bw} pat_exempt_proactive={eff_pat_ex} bw_prior={eff_bw_prior} "
+        f"lr={eff_lr} peer_lr_scale={eff_peer_lr} critic_bw={eff_critic_bw} pat_exempt_proactive={eff_pat_ex} "
+        f"bw_prior={eff_bw_prior} ablate_peer_cols={eff_abl_cols} "
         f"pat={args.pat_start_weight}->{args.pat_start_weight_final}@{args.pat_anneal_start_ratio} "
         f"peer_head={enable_peer_head} ablate_share={ablate_share} ablate_port={ablate_port} "
         f"ckpts={ckpts} config={args.output_config}",

@@ -39,6 +39,9 @@ from .graph import (
 from .peer_opp import CRITIC_BW_FLOW_DIM, PEER_OPP_DIM
 
 
+PEER_OPP_PEER_COLS: tuple[int, ...] = (1, 2, 3, 4, 7, 11)
+
+
 class PeerOppResidualHead(nn.Module):
     """零初始化的因果同伴机会成本残差打分头（linear + 无偏置 2 层 MLP）。
 
@@ -873,6 +876,7 @@ class HeteroFlowActorCritic(nn.Module):
         hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5),
         enable_critic_bw_head: bool = False,
         peer_opp_bw_prior_scale: float = 0.0,
+        ablate_peer_opp_peer_cols: bool = False,
     ):
         super().__init__()
         if arch not in ("r3_hetero", "r2_attention"):
@@ -893,6 +897,7 @@ class HeteroFlowActorCritic(nn.Module):
         self.enable_hierarchical_head = bool(enable_hierarchical_head)
         self.enable_critic_bw_head = bool(enable_critic_bw_head)
         self.peer_opp_bw_prior_scale = float(peer_opp_bw_prior_scale)
+        self.ablate_peer_opp_peer_cols = bool(ablate_peer_opp_peer_cols)
 
         if arch == "r3_hetero":
             self.actor_encoder = HeteroDualPathEncoder(
@@ -1371,6 +1376,12 @@ def apply_peer_and_hierarchical_logits(
 
     if model.actor_peer_head is not None and peer_t is not None:
         feat_in = peer_t[..., : model.actor_peer_head.in_dim]
+        if getattr(model, "ablate_peer_opp_peer_cols", False):
+            # 公平消融：仅将同伴竞争与同伴带宽降级维度清零，严保对自身带宽与临期紧迫度的公平感知
+            feat_in = feat_in.clone()
+            for col in PEER_OPP_PEER_COLS:
+                if col < feat_in.shape[-1]:
+                    feat_in[..., col] = 0.0
         peer_res = model.actor_peer_head(feat_in)
         # 严格清零无效或填充槽位的残差，避免污染去均值统计或反向传播
         peer_res = torch.where(mask_b, peer_res, peer_res.new_zeros(()))
@@ -1546,6 +1557,7 @@ def build_actor_critic(
     hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5),
     enable_critic_bw_head: bool = False,
     peer_opp_bw_prior_scale: float = 0.0,
+    ablate_peer_opp_peer_cols: bool = False,
 ) -> HeteroFlowActorCritic:
     """统一模型工厂：按架构名创建 R3 双通路异构图或 R2 无关系注意力图模型。"""
     if arch not in ("r3_hetero", "r2_attention"):
@@ -1566,4 +1578,5 @@ def build_actor_critic(
         hier_route_bias_init=hier_route_bias_init,
         enable_critic_bw_head=enable_critic_bw_head,
         peer_opp_bw_prior_scale=peer_opp_bw_prior_scale,
+        ablate_peer_opp_peer_cols=ablate_peer_opp_peer_cols,
     )

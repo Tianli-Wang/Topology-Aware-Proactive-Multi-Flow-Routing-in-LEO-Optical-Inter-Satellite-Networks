@@ -19,6 +19,7 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
+from leo_routing.core.candidates import btrdr_candidate_snapshot
 from leo_routing.core.config import CostWeights, EnvConfig
 from leo_routing.core.environment import RoutingEnv
 from leo_routing.core.models import Action, Edge, Flow
@@ -27,8 +28,9 @@ from leo_routing.learning.batching import (
     _prepare_actor_chunks_cpu,
     is_trainable_actor_sample,
 )
-from leo_routing.learning.hetero_model import build_actor_critic
-from leo_routing.learning.parallel import apply_training_shaping_weights, build_env_from_raw
+from leo_routing.learning.graph import build_hetero_graph
+from leo_routing.learning.hetero_model import PEER_OPP_PEER_COLS, build_actor_critic
+from leo_routing.learning.parallel import _actor_groups, apply_training_shaping_weights, build_env_from_raw
 from leo_routing.learning.peer_opp import (
     CRITIC_BW_FLOW_DIM,
     HETBW_PEER_OPP_DIM,
@@ -500,4 +502,85 @@ def test_critic_bw_head_and_peer_opp_bw_prior_roundtrip(tmp_path: Path):
     loaded = load_policy(ckpt_p, deterministic=True, device="cpu")
     assert loaded.model.enable_critic_bw_head is True
     assert loaded.model.critic_bw_flow_head is not None
+
+
+def test_actor_peer_head_lr_scale_and_zero_peer_col_leak(tmp_path: Path):
+    """验证 peer_head_lr_scale 精确分组，以及 ablate_peer_opp_peer_cols 对同伴列零泄漏且保留自身带宽感知。"""
+    model_abl = build_actor_critic(
+        "r3_hetero",
+        32,
+        ablate_share=True,
+        ablate_port=True,
+        enable_peer_opp_head=True,
+        peer_opp_dim=12,
+        enable_hierarchical_head=True,
+        peer_opp_bw_prior_scale=1.0,
+        ablate_peer_opp_peer_cols=True,
+    ).eval()
+    assert model_abl.actor_peer_head is not None
+    with torch.no_grad():
+        # 给同伴列 [1,2,3,4,7,11] 也赋非零权重，验证消融后仍然严格不产生任何 logits 变化
+        model_abl.actor_peer_head.linear.weight[0, list(PEER_OPP_PEER_COLS)] = 2.5
+
+    actor_params, _ = split_actor_critic_params(model_abl)
+    peer_param_ids = {id(p) for p in model_abl.actor_peer_head.parameters()}
+    groups = _actor_groups(model_abl, actor_params, 1.0, peer_head_lr_scale=5.0)
+    assert isinstance(groups, list)
+    for g in groups:
+        g_ids = {id(p) for p in g["params"]}
+        if not g_ids.isdisjoint(peer_param_ids):
+            assert g_ids <= peer_param_ids
+            assert g["lr_scale"] == pytest.approx(5.0)
+        else:
+            assert g["lr_scale"] == pytest.approx(1.0)
+
+    e_a = Edge(0, 0, 1, 1)
+    e_b = Edge(0, 3, 2, 2)
+    geom = _BottleneckTestGeometry((e_a, e_b), planes=8, sats_per_plane=4)
+    cfg = EnvConfig(delta_t=1.0, pat_duration=0.0, event_driven=True, pat_mode="deterministic", max_paths=4)
+    flow = Flow(0, 0, 2, 0.0, 10_000_000.0, 10_000_000.0, 1_000_000.0)
+    env = RoutingEnv(cfg, geom, ScriptedTraffic([flow]))
+    snap = btrdr_candidate_snapshot(env.observe(), use_lookahead=True)
+    graph = build_hetero_graph(snap, allow_cancel=True, use_lookahead=True, compact_edges=False)
+    opts = graph.actions[0]
+    mask = torch.tensor(env.can_preview_actions(snap, 0, opts), dtype=torch.bool)
+
+    feat_base = torch.zeros((len(opts), 12), dtype=torch.float32)
+    feat_peer_mut = feat_base.clone()
+    for col in PEER_OPP_PEER_COLS:
+        feat_peer_mut[:, col] = 99.0
+    logits_base = model_abl.masked_distribution(graph, 0, mask, peer_opp_features=feat_base).logits
+    logits_peer_mut = model_abl.masked_distribution(graph, 0, mask, peer_opp_features=feat_peer_mut).logits
+    assert torch.equal(logits_base, logits_peer_mut)
+
+    # 修改自身带宽耗时惩罚列 [9] 必须真实改变输出 logits
+    feat_own_mut = feat_base.clone()
+    feat_own_mut[1, 9] = 3.0
+    logits_own_mut = model_abl.masked_distribution(graph, 0, mask, peer_opp_features=feat_own_mut).logits
+    assert not torch.equal(logits_base, logits_own_mut)
+
+    # 验证 load_policy 完整保留 ablate_peer_opp_peer_cols 标志
+    cfg_tr = TrainConfig(
+        arch="r3_hetero",
+        ablate_share=True,
+        ablate_port=True,
+        enable_peer_opp_head=True,
+        peer_opp_dim=12,
+        enable_hierarchical_head=True,
+        peer_opp_bw_prior_scale=1.0,
+        ablate_peer_opp_peer_cols=True,
+        actor_peer_head_lr_scale=5.0,
+        learning_rate=1e-3,
+    )
+    ckpt_p = tmp_path / "wopeer_ckpt.pt"
+    torch.save(
+        {
+            "model_state": {k: v.detach().cpu() for k, v in model_abl.state_dict().items()},
+            "config": asdict(cfg_tr),
+            "allow_rejection": False,
+        },
+        ckpt_p,
+    )
+    loaded = load_policy(ckpt_p, deterministic=True, device="cpu")
+    assert loaded.model.ablate_peer_opp_peer_cols is True
 

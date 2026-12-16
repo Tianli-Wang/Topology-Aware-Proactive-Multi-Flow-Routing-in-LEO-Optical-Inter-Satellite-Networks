@@ -191,6 +191,9 @@ class TrainConfig:
     enable_critic_bw_head: bool = False
     peer_opp_bw_prior_scale: float = 0.0
     train_pat_exempt_proactive: bool = False
+    # Wave 3 调优：12 维同伴残差头独立学习率倍率，以及仅清空同伴维度、保留自身带宽的公平消融开关
+    actor_peer_head_lr_scale: float = 1.0
+    ablate_peer_opp_peer_cols: bool = False
     entropy_coefficient_final: float | None = None
     lr_schedule: str = "constant"
     actor_lr_min_ratio: float = 0.1
@@ -425,6 +428,15 @@ class TrainConfig:
             raise ValueError("peer_opp_bw_prior_scale 必须是非负有限数")
         if not isinstance(self.train_pat_exempt_proactive, bool):
             raise ValueError("train_pat_exempt_proactive 必须是布尔值")
+        if (
+            isinstance(self.actor_peer_head_lr_scale, bool)
+            or not isinstance(self.actor_peer_head_lr_scale, (int, float))
+            or not math.isfinite(self.actor_peer_head_lr_scale)
+            or float(self.actor_peer_head_lr_scale) <= 0.0
+        ):
+            raise ValueError("actor_peer_head_lr_scale 必须是有限正数")
+        if not isinstance(self.ablate_peer_opp_peer_cols, bool):
+            raise ValueError("ablate_peer_opp_peer_cols 必须是布尔值")
         if isinstance(self.hier_route_bias_init, (str, bytes)) or not isinstance(
             self.hier_route_bias_init, (tuple, list)
         ) or len(self.hier_route_bias_init) != 4:
@@ -1299,6 +1311,7 @@ def train(
             hier_route_bias_init=config.hier_route_bias_init,
             enable_critic_bw_head=config.enable_critic_bw_head,
             peer_opp_bw_prior_scale=config.peer_opp_bw_prior_scale,
+            ablate_peer_opp_peer_cols=config.ablate_peer_opp_peer_cols,
         ).to(device)
         if (
             config.init_keep_logit_bias != 0.0
@@ -1719,6 +1732,7 @@ def load_policy(
         enable_hierarchical_head=config.enable_hierarchical_head,
         hier_route_bias_init=config.hier_route_bias_init,
         enable_critic_bw_head=inferred_critic_bw,
+        ablate_peer_opp_peer_cols=config.ablate_peer_opp_peer_cols,
     ).to(target_device)
     model.load_state_dict(state_dict)
     if allow_rejection is None:

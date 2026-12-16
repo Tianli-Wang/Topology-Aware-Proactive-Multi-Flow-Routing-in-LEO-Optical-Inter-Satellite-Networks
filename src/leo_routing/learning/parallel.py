@@ -1306,6 +1306,7 @@ def _rollout_worker_loop(
             hier_route_bias_init=cfg.hier_route_bias_init,
             enable_critic_bw_head=cfg.enable_critic_bw_head,
             peer_opp_bw_prior_scale=cfg.peer_opp_bw_prior_scale,
+            ablate_peer_opp_peer_cols=cfg.ablate_peer_opp_peer_cols,
         ).to("cpu")
         model.eval()
         order_rng = random.Random(worker_order_seed)
@@ -1798,6 +1799,7 @@ class ParallelRolloutPool:
                         hier_route_bias_init=self.config.hier_route_bias_init,
                         enable_critic_bw_head=self.config.enable_critic_bw_head,
                         peer_opp_bw_prior_scale=self.config.peer_opp_bw_prior_scale,
+                        ablate_peer_opp_peer_cols=self.config.ablate_peer_opp_peer_cols,
                     ).to("cpu")
                     self._single_model.eval()
                 self._single_model.load_state_dict(req.single_state_cpu)
@@ -1990,15 +1992,29 @@ def _partition_chunk_indices(n_chunks: int, num_minibatches: int) -> list[list[i
     return [perm[i::n_mb] for i in range(n_mb)]
 
 
-def _actor_groups(model, params, scale, *, split_encoder: bool = False):
-    """按原参数次序连续分组，确保检查点中优化器参数顺序和历史诊断工具一致。"""
-    if scale == 1 and not split_encoder:
+def _actor_groups(
+    model,
+    params,
+    scale,
+    *,
+    split_encoder: bool = False,
+    peer_head_lr_scale: float = 1.0,
+):
+    """按原参数次序连续分组，确保检查点中优化器参数顺序和历史诊断工具一致。
+
+    支持为底层图编码器（`scale`）与顶层同伴残差头（`peer_head_lr_scale`）独立设置学习率倍率。
+    """
+    peer_scale = float(peer_head_lr_scale)
+    if scale == 1 and not split_encoder and peer_scale == 1.0:
         return params
     encoder = {id(p) for p in model.actor_encoder.parameters()}
+    peer_head = getattr(model, "actor_peer_head", None)
+    peer_ids = {id(p) for p in peer_head.parameters()} if peer_head is not None else set()
     groups = []
     for param in params:
         is_enc = id(param) in encoder
-        ratio = scale if is_enc else 1.0
+        is_peer = (not is_enc) and (id(param) in peer_ids)
+        ratio = scale if is_enc else (peer_scale if is_peer else 1.0)
         if (
             not groups
             or groups[-1]["lr_scale"] != ratio
@@ -3043,6 +3059,7 @@ def train_parallel_mappo(
             hier_route_bias_init=config.hier_route_bias_init,
             enable_critic_bw_head=config.enable_critic_bw_head,
             peer_opp_bw_prior_scale=config.peer_opp_bw_prior_scale,
+            ablate_peer_opp_peer_cols=config.ablate_peer_opp_peer_cols,
         ).to(device)
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (
@@ -3065,9 +3082,12 @@ def train_parallel_mappo(
                 actor_params,
                 config.actor_encoder_lr_scale,
                 split_encoder=(config.actor_encoder_lr_scale_after is not None),
+                peer_head_lr_scale=config.actor_peer_head_lr_scale,
             ),
             config.learning_rate,
         )
+        for pg in actor_optimizer.param_groups:
+            pg["lr"] = float(config.learning_rate) * pg.get("lr_scale", 1.0)
         critic_optimizer = _make_adam(critic_params, critic_lr)
         algo_name = f"continuous_time_sequential_{config.arch}_mappo"
 
