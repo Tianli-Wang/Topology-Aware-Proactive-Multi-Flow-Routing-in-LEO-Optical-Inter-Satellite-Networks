@@ -1,5 +1,6 @@
-"""由服务器 Studio 统一登记。先核验所有归档，再逐个追踪败局和中断恶化的胜局。"""
+"""由服务器 Studio 统一登记。先核验所有归档，再逐个（或并发）追踪指定种子及反例。"""
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
 import math
 from pathlib import Path
@@ -21,11 +22,20 @@ def verify(row, record, baseline):
         raise ValueError("回放与原始配对记录不符")
 
 
+def _run_trace_task(argv: list[str]) -> str:
+    """工作进程入口：执行单条轨迹逐流归因追踪并返回输出路径。"""
+    trace(argv)
+    return argv[-1]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", nargs=3, action="append", required=True,
                         metavar=("CSV", "METHOD", "CHECKPOINT"))
     parser.add_argument("--config", default="configs/v12_phase3_mega_hotspot_hetbw.json")
+    parser.add_argument("--seeds", type=int, nargs="+", default=None,
+                        help="显式指定需要回放的测试种子列表；缺省时回放全部败局与中断上升胜局")
+    parser.add_argument("--workers", type=int, default=1, help="并发追踪进程数（>1 时启用多进程回放）")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     data = [paired_rows(path, name) for path, name, _ in args.runs]
@@ -35,22 +45,47 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output/"matrix.json").write_text(json.dumps(dict(runs=args.runs, table=table,
                                                           models=data), indent=2), encoding="utf8")
-    # 同一测试场景仅重放一次基线，同时加入中断增加但仍获胜的反例。
-    cache = {}
+    target_seeds = set(args.seeds) if args.seeds is not None else None
     jobs = [(i, seed, row) for i, run in enumerate(data) for seed, row in run.items()
-            if row["delta"] > 0 or row["interruption_s"] > 0]
-    for i, seed, row in make_progress(jobs, unit="pair", desc="Hetero-MAPPO / BTRDR-BW"):
+            if (seed in target_seeds if target_seeds is not None else (row["delta"] > 0 or row["interruption_s"] > 0))]
+
+    # 去重构建所有需回放的独立轨迹（BTRDR-BW 按种子去重，模型按 (i, seed) 去重）
+    trace_tasks: dict[tuple[str, int, int], tuple[list[str], Path]] = {}
+    for i, seed, row in jobs:
         base = ["--config", args.config, "--order-seed", row["order_seed"],
                 "--traffic-seed", row["traffic_seed"]]
+        bw_key = ("bw", -1, seed)
+        if bw_key not in trace_tasks:
+            bw_file = args.output / f"bw-{seed}.json"
+            bw_cmd = base + ["--bw", "--output", str(bw_file)]
+            if args.workers > 1:
+                bw_cmd = ["--quiet-progress"] + bw_cmd
+            trace_tasks[bw_key] = (bw_cmd, bw_file)
+        m_key = ("model", i, seed)
+        if m_key not in trace_tasks:
+            m_file = args.output / f"model-{i}-{seed}.json"
+            m_cmd = base + ["--checkpoint", args.runs[i][2], "--output", str(m_file)]
+            if args.workers > 1:
+                m_cmd = ["--quiet-progress"] + m_cmd
+            trace_tasks[m_key] = (m_cmd, m_file)
+
+    if args.workers > 1 and len(trace_tasks) > 1:
+        with ProcessPoolExecutor(max_workers=min(args.workers, len(trace_tasks))) as pool:
+            futs = [pool.submit(_run_trace_task, cmd) for cmd, _ in trace_tasks.values()]
+            for fut in make_progress(as_completed(futs), total=len(futs), unit="traj", desc="并发逐流归因追踪"):
+                fut.result()
+    else:
+        for cmd, _ in make_progress(trace_tasks.values(), total=len(trace_tasks), unit="traj", desc="逐流归因追踪"):
+            trace(cmd)
+
+    cache = {}
+    for i, seed, row in jobs:
         if seed not in cache:
-            file = args.output/f"bw-{seed}.json"
-            trace(base + ["--bw", "--output", str(file)])
-            cache[seed] = json.loads(file.read_text(encoding="utf8"))
+            bw = json.loads((args.output / f"bw-{seed}.json").read_text(encoding="utf8"))
+            verify(row, bw, True)
+            cache[seed] = bw
         bw = cache[seed]
-        verify(row, bw, True)
-        path = args.output/f"model-{i}-{seed}.json"
-        trace(base + ["--checkpoint", args.runs[i][2], "--output", str(path)])
-        model = json.loads(path.read_text(encoding="utf8"))
+        model = json.loads((args.output / f"model-{i}-{seed}.json").read_text(encoding="utf8"))
         verify(row, model, False)
         for metric, key in (("switches", "switches"), ("pat_starts", "pat"),
                             ("interruption_flow_seconds", "interruption_s"),
@@ -59,7 +94,7 @@ def main():
                                 row[key], rel_tol=0, abs_tol=1e-6):
                 raise ValueError(f"归档与追踪的 {metric} 不符")
         result = compare(model, bw)
-        (args.output/f"pair-{i}-{seed}.json").write_text(json.dumps(result, indent=2), encoding="utf8")
+        (args.output / f"pair-{i}-{seed}.json").write_text(json.dumps(result, indent=2), encoding="utf8")
 
 
 if __name__ == "__main__":

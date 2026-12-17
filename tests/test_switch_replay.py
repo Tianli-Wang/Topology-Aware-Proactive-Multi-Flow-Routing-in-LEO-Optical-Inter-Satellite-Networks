@@ -7,7 +7,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from audit_hetbw import compare, matrix
+from audit_hetbw import compare, matrix, summarize_waiting
 from hetbw_switch_replay import branch, fit, label, route_logit
 from trace_stage_interruptions import InterruptionTrace
 from test_hetbw_hotspot import _BottleneckTestGeometry
@@ -138,3 +138,98 @@ def test_blocker_evidence():
         state = replace(snap, channel_slots=1, occupied_slots={edge: 1}, occupied_terminals=None)
         tr.observe_baseline(state, 0, [path], [])
         assert tr.decisions[0]["blocker"] == expected
+
+
+def test_waiting_conservation_and_quantiles():
+    """验证初始等待流分解与持有者归因严格守恒，且支持接入分位数与 compare 增量统计。"""
+    env, _ = tiny()
+    # 新增两条未获服初始等待流：流 1 最终接入，流 2 到结尾仍右删失
+    f1 = Flow(1, 0, 4, 0.0, 20e6, 20e6, 2.0e6)
+    f2 = Flow(2, 0, 4, 0.0, 10e6, 10e6, 0.8e6)
+    env.flows[1] = f1
+    env.flows[2] = f2
+    tr = InterruptionTrace(env=env)
+    tr.decisions[1] = dict(blocker="all_port_blocked", blocker_holder="proactive_backup_only",
+                           time=env.time, ready_legal=0, ready_count=0, routes=2, legal_routes=0)
+    tr.decisions[2] = dict(blocker="all_capacity_blocked", blocker_holder="elephant_throttled_service",
+                           time=env.time, ready_legal=0, ready_count=0, routes=2, legal_routes=0)
+    tr.integrate(env, 1.5)
+    f1.service_path = env.flows[0].service_path
+    f1.ever_served = True
+    tr.integrate(env, 2.5)
+    assert len(tr.waiting_episodes) == 2
+    ep1, ep2 = tr.waiting_episodes
+    assert ep1["duration_s"] == pytest.approx(1.5) and not ep1["censored"]
+    assert ep2["duration_s"] == pytest.approx(4.0) and ep2["censored"]
+    wsum = summarize_waiting(tr.waiting_episodes)
+    assert wsum["observed_s"] == pytest.approx(5.5)
+    assert wsum["admitted_mean_s"] == pytest.approx(1.5)
+    assert wsum["admitted_quantiles_s"] == [1.5, 1.5, 1.5]
+    assert wsum["holders_s"]["proactive_backup_only"] == pytest.approx(1.5)
+    assert wsum["holders_s"]["elephant_throttled_service"] == pytest.approx(4.0)
+    assert wsum["classes_s"]["elephant"] == pytest.approx(1.5)
+    assert wsum["classes_s"]["mice"] == pytest.approx(4.0)
+
+    # 验证 compare() 正确接入 waiting 与 service_bw
+    base_rec = dict(method="BTRDR-BW", traffic_seed=7, pat_seed=1, order_seed=17,
+                    arrivals_sha256="a", config_sha256="c",
+                    summary=dict(interruption_flow_seconds=0.0, waiting_flow_seconds=1.5),
+                    episodes=[], waiting_episodes=[ep1], service_bw=dict(elephant_full_s=4.0))
+    mod_rec = dict(base_rec, method="Hetero-MAPPO",
+                   summary=dict(interruption_flow_seconds=0.0, waiting_flow_seconds=5.5),
+                   waiting_episodes=tr.waiting_episodes, service_bw=dict(tr.service_bw))
+    cmp_res = compare(mod_rec, base_rec)
+    assert cmp_res["waiting"]["wait_delta_s"] == pytest.approx(4.0)
+    assert cmp_res["waiting"]["holder_delta_s"]["elephant_throttled_service"] == pytest.approx(4.0)
+
+
+def test_waiting_blocker_holder_attribution():
+    """区分受阻候选的物理资源是被“在建主动备路”抢占还是被“降速大象流在服路”占满。"""
+    from dataclasses import replace
+    direct, a, b = Edge(0, 3, 4, 2), Edge(0, 0, 1, 1), Edge(1, 3, 4, 1)
+    geom = _BottleneckTestGeometry((direct, a, b), planes=8, sats_per_plane=4)
+    cfg = EnvConfig(delta_t=1.0, pat_duration=0.0, event_driven=True, pat_mode="deterministic",
+                    weights=CostWeights(switch=0.0, pat_start=0.0, rejection=0.0, invalid=0.0),
+                    max_paths=4, link_bandwidth_profile={"intra_plane_bps": 2e6, "inter_plane_bps": 0.4e6})
+    # 大象流 0 在 0.4 Mbps 跨轨低带宽边 (a, b) 上处于降速在服状态，等待流 1 被 (a, b) 满槽挡住
+    f0 = Flow(0, 0, 4, 0.0, 40e6, 40e6, 2.0e6)
+    f1 = Flow(1, 0, 4, 0.0, 10e6, 10e6, 0.8e6)
+    env = RoutingEnv(cfg, geom, ScriptedTraffic([f0, f1]))
+    env.step({0: Action.route((a, b)), 1: Action.keep()}, order=(0, 1))
+    snap = env.observe()
+    tr = InterruptionTrace(env=env)
+    snap_full = replace(snap, channel_slots=1, occupied_slots={a: 1, b: 1}, occupied_terminals=None)
+    tr.observe_baseline(snap_full, 1, [(a, b)], [])
+    assert tr.decisions[1]["blocker_holder"] == "elephant_throttled_service"
+
+    # 若流 0 在服走 direct 且同时拥有主动预切换备路 (a, b)，流 1 被备路边 a 占用端口挡住
+    env2 = RoutingEnv(cfg, geom, ScriptedTraffic([Flow(0, 0, 4, 0.0, 40e6, 40e6, 2.0e6),
+                                                  Flow(1, 0, 4, 0.0, 10e6, 10e6, 0.8e6)]))
+    env2.step({0: Action.route((direct,)), 1: Action.keep()}, order=(0, 1))
+    env2.flows[0].target_path = (a, b)
+    snap2 = env2.observe()
+    tr2 = InterruptionTrace(env=env2)
+    other = Edge(0, 0, 2, 1)
+    snap2_port = replace(snap2, channel_slots=4, occupied_slots={direct: 1, a: 1, b: 1},
+                         occupied_terminals={(0, 0): a, (1, 1): a})
+    tr2.observe_baseline(snap2_port, 1, [(other,)], [])
+    assert tr2.decisions[1]["blocker_holder"] == "proactive_backup_only"
+
+
+def test_service_bw_and_mbb_edge_seconds():
+    """验证大象流瓶颈降速时长与 MBB 过渡期额外备路占边-秒积分准确无误。"""
+    direct, a, b = Edge(0, 3, 4, 2), Edge(0, 0, 1, 1), Edge(1, 3, 4, 1)
+    geom = _BottleneckTestGeometry((direct, a, b), planes=8, sats_per_plane=4)
+    cfg = EnvConfig(delta_t=1.0, pat_duration=0.0, event_driven=True, pat_mode="deterministic",
+                    weights=CostWeights(switch=0.0, pat_start=0.0, rejection=0.0, invalid=0.0),
+                    max_paths=4, link_bandwidth_profile={"intra_plane_bps": 2e6, "inter_plane_bps": 0.4e6})
+    f0 = Flow(0, 0, 4, 0.0, 40e6, 40e6, 2.0e6)
+    env = RoutingEnv(cfg, geom, ScriptedTraffic([f0]))
+    env.step({0: Action.route((a, b))}, order=(0,))
+    # (a, b) 跨轨道含 0.4 Mbps 瓶颈 -> 处于降速在服，且另挂 1 条额外备路 direct
+    env.flows[0].target_path = (direct,)
+    tr = InterruptionTrace(env=env)
+    tr.integrate(env, 2.0)
+    assert tr.service_bw["elephant_throttled_s"] == pytest.approx(2.0)
+    assert tr.service_bw["mbb_proactive_flow_s"] == pytest.approx(2.0)
+    assert tr.service_bw["mbb_proactive_extra_edge_s"] == pytest.approx(2.0)

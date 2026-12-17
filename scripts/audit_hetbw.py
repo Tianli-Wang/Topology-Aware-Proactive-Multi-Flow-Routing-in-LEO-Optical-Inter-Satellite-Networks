@@ -92,16 +92,53 @@ def screen(old, new):
     return dict(n=len(old), changes=changes, passed=passed)
 
 
+def summarize_waiting(waiting_episodes):
+    """统计新业务初始接入等待阶段的分状态、持有者归因及 P95/P99/max 分位数（严守流秒守恒）。"""
+    flows, states, holders, classes = Counter(), Counter(), Counter(), Counter()
+    closed = []
+    for e in waiting_episodes:
+        duration = e["duration_s"]
+        if duration < 0 or not math.isclose(sum(e["seconds_by_wait_state"].values()), duration):
+            raise ValueError("初始等待状态分解不守恒")
+        if not math.isclose(sum(e["seconds_by_holder"].values()), duration):
+            raise ValueError("初始等待持有者归因分解不守恒")
+        flows[e["flow"]] += duration
+        states.update(e["seconds_by_wait_state"])
+        holders.update(e["seconds_by_holder"])
+        classes[e.get("flow_class", "unknown")] += duration
+        if not e["censored"]:
+            closed.append(duration)
+    closed.sort()
+    return dict(
+        count=len(waiting_episodes),
+        censored=len(waiting_episodes) - len(closed),
+        observed_s=sum(flows.values()),
+        mean_observed_s=sum(flows.values()) / max(1, len(waiting_episodes)),
+        admitted_mean_s=mean(closed) if closed else None,
+        admitted_quantiles_s=[
+            closed[math.ceil(q * len(closed)) - 1] if closed else None for q in (0.95, 0.99, 1.0)
+        ],
+        states_s=states,
+        holders_s=holders,
+        classes_s=classes,
+        flows_s=flows,
+    )
+
+
 def summarize(episodes):
     """统计观察窗内流秒。右删失段参与成本核算，但不冒充完整恢复样本。"""
-    flows, states, causes = Counter(), Counter(), Counter()
+    flows, states, holders, causes = Counter(), Counter(), Counter(), Counter()
     closed = []
     for e in episodes:
         duration = e["duration_s"]
         if duration <= 0 or not math.isclose(sum(e["seconds_by_recovery_state"].values()), duration):
             raise ValueError("中断状态分解不守恒")
+        if "seconds_by_holder" in e and not math.isclose(sum(e["seconds_by_holder"].values()), duration):
+            raise ValueError("中断持有者归因分解不守恒")
         flows[e["flow"]] += duration
         states.update(e["seconds_by_recovery_state"])
+        if "seconds_by_holder" in e:
+            holders.update(e["seconds_by_holder"])
         causes[e["onset"]] += duration
         if not e["censored"]:
             closed.append(duration)
@@ -112,11 +149,11 @@ def summarize(episodes):
                 recovered_mean_s=mean(closed) if closed else None,
                 recovered_quantiles_s=[closed[math.ceil(q*len(closed))-1] if closed else None
                                        for q in (.95, .99, 1)],
-                states_s=states, causes_s=causes, flows_s=flows)
+                states_s=states, holders_s=holders, causes_s=causes, flows_s=flows)
 
 
 def compare(a, b):
-    """次数与每段观测时长使用对称分解，交叉项各分一半。"""
+    """次数与每段观测时长使用对称分解，交叉项各分一半；如有初始等待与在服带宽积分则一并对比。"""
     if a["method"] != "Hetero-MAPPO" or b["method"] != "BTRDR-BW" or any(
         a[k] != b[k] for k in ("traffic_seed", "order_seed", "pat_seed", "arrivals_sha256", "config_sha256")
     ):
@@ -125,19 +162,42 @@ def compare(a, b):
     for t, summary in ((a, x), (b, y)):
         if not math.isclose(summary["observed_s"], t["summary"]["interruption_flow_seconds"], abs_tol=1e-7):
             raise ValueError("逐流累计与环境不一致")
-    def delta(key):
-        d = Counter(x[key])
-        d.subtract(y[key])
+    def delta(key, src_a=x, src_b=y):
+        d = Counter(src_a[key])
+        d.subtract(src_b[key])
         return d
     n, m = x["count"], y["count"]
     u, v = x["mean_observed_s"], y["mean_observed_s"]
     # 某侧无事件时无法估计平均时长变化，全部观察差额归入事件出现项。
     if not n or not m:
         u = v = u or v
-    return dict(model=x, baseline=y, count_effect_s=(n-m)*(u+v)/2,
-                duration_effect_s=(u-v)*(n+m)/2, state_delta_s=delta("states_s"),
-                onset_delta_s=delta("causes_s"),
-                top_excess_s=[p for p in delta("flows_s").most_common(10) if p[1] > 0])
+    out = dict(
+        model=x, baseline=y, count_effect_s=(n-m)*(u+v)/2,
+        duration_effect_s=(u-v)*(n+m)/2, state_delta_s=delta("states_s"),
+        holder_delta_s=delta("holders_s"),
+        onset_delta_s=delta("causes_s"),
+        top_excess_s=[p for p in delta("flows_s").most_common(10) if p[1] > 0],
+    )
+    if "waiting_episodes" in a and "waiting_episodes" in b:
+        wx, wy = [summarize_waiting(t["waiting_episodes"]) for t in (a, b)]
+        for t, wsum in ((a, wx), (b, wy)):
+            if not math.isclose(wsum["observed_s"], t["summary"]["waiting_flow_seconds"], abs_tol=1e-7):
+                raise ValueError("初始等待逐流累计与环境不一致")
+        out["waiting"] = dict(
+            model=wx,
+            baseline=wy,
+            wait_delta_s=wx["observed_s"] - wy["observed_s"],
+            state_delta_s=delta("states_s", wx, wy),
+            holder_delta_s=delta("holders_s", wx, wy),
+            class_delta_s=delta("classes_s", wx, wy),
+            top_excess_wait_s=[p for p in delta("flows_s", wx, wy).most_common(10) if p[1] > 0],
+        )
+    if "service_bw" in a and "service_bw" in b:
+        sb_a, sb_b = Counter(a["service_bw"]), Counter(b["service_bw"])
+        sb_diff = sb_a.copy()
+        sb_diff.subtract(sb_b)
+        out["service_bw"] = dict(model=dict(sb_a), baseline=dict(sb_b), delta=dict(sb_diff))
+    return out
 
 
 if __name__ == "__main__":
