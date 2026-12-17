@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hetero-MAPPO · 场景 B 全网络结构</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#e6ebf0;color:#172d42;font:14px "Microsoft YaHei",sans-serif}
+header,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:white;padding:10px 16px}
+header strong{font-size:17px;margin-right:auto}button{font:inherit;color:inherit;background:white;border:1px solid #ccdae4;border-radius:6px;padding:6px 10px;cursor:pointer}
+button:hover,button:focus{color:#055eac;background:#edf6ff}#view{overflow:auto;flex:1;touch-action:none;cursor:grab}body{display:flex;flex-direction:column;height:100dvh}
+#map{display:block;margin:auto;box-shadow:0 3px 18px #32495f22;background:white}
+footer{border-top:1px solid #cad4dd;line-height:1.6}#info{flex:1;min-width:240px}#zoom{min-width:48px;text-align:center}
+@page{size:A2 landscape;margin:7mm}@media print{header,footer{display:none}body,#view{height:auto;overflow:visible;background:white}#map{height:402mm!important;width:auto!important;box-shadow:none}}
+</style>
+<header><strong>Hetero-MAPPO　网络全图</strong>
+<button id="fit">全图</button><button id="enc">图编码器</button><button id="actor">Actor</button><button id="critic">Critic</button>
+<button id="minus" aria-label="缩小">−</button><span id="zoom"></span><button id="plus" aria-label="放大">＋</button><button id="save">导出 SVG</button></header>
+<div id="view"><svg id="map" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2520 2010" aria-label="Hetero-MAPPO 策略与价值网络神经元结构图">
+<style>
+text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#193249;text-anchor:middle}
+.module{cursor:pointer}.module:hover .plate,.module:focus .plate,.chosen .plate{stroke:#e57624;stroke-width:3}
+.dim{opacity:.13}.link,.module{transition:opacity .12s}
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#59728b"/></marker></defs>
+</svg></div>
+<footer><button id="reset">清除高亮</button><div id="info" aria-live="polite"></div></footer>
+<script>
+'use strict';
+// 所有位置使用图纸坐标。缩放只改变画布的显示尺寸，下载时仍保留全部矢量细节。
+const $=id=>document.getElementById(id),map=$('map'),view=$('view'),W=2520,H=2010
+const blue='#146cab',green='#138064',gold='#b46317',purple='#7952ad',gray='#415970'
+const nodes=new Map(),links=[]
+function el(tag,attrs={},parent=map){
+ const item=document.createElementNS(map.namespaceURI,tag)
+ for(const [key,value] of Object.entries(attrs))item.setAttribute(key,value)
+ parent.appendChild(item);return item
+}
+function text(x,y,s,size=17,color=gray,bold=500,parent=map){
+ const t=el('text',{x,y,'font-size':size,'font-weight':bold,style:'fill:'+color},parent);t.textContent=s;return t
+}
+function rect(x,y,w,h,fill,stroke='none',r=12,parent=map){
+ return el('rect',{x,y,width:w,height:h,rx:r,fill,stroke,'stroke-width':1.5},parent)
+}
+function dot(x,y,r,c,fill,parent){el('circle',{cx:x,cy:y,r,stroke:c,fill,'stroke-width':1.7},parent)}
+rect(0,0,W,H,'white','none',0)
+text(390,45,'Hetero-MAPPO   /   场景 B · 全网络结构',33,'#102c44',700)
+text(1140,43,'374,429 个可训练参数　 ·　 读图方向 ↑　 从底部输入到顶部输出',21)
+text(2050,43,'每排圆点抽样表示一层　 ·　 右侧数字为真实宽度　 ·　 K 为合法候选数',19)
+rect(18,79,1410,1830,'#f5faff','#c4dcec',20)
+rect(1442,79,1060,1830,'#f4fbf8','#c2ded4',20)
+text(267,121,'Actor　逐流决策   /   227,385 参数',27,blue,700)
+text(1715,121,'Critic　全网估值   /   147,044 参数',27,green,700)
+text(1170,119,'轮内更新快照  ·  所有流共用策略',19,blue)
+text(2280,119,'轮首完整快照  ·  每轮一个价值',19,green)
+const wires=el('g'),parts=el('g')
+// 圆点之间画出所示单元的稠密连接。标量输出只画一个圆，省略的通道由右侧维度标注。
+function neurons(g,x,y,dims,c){
+ const rows=dims.map((dim,i)=>{
+  const n=dim===1?1:Math.min(dim,i===1?5:4)
+  return Array.from({length:n},(_,j)=>[x-16+(j-(n-1)/2)*25,y+42-i*31])
+ })
+ rows.forEach((row,i)=>{if(i)for(const a of rows[i-1])for(const b of row)
+  el('line',{x1:a[0],y1:a[1],x2:b[0],y2:b[1],stroke:'#8296aa','stroke-width':1.1,opacity:.75},g)})
+ rows.forEach((row,i)=>{
+  for(const [u,v] of row)dot(u,v,6.7,i===0?gray:i===1?c:green,i===0?'white':i===1?'#e1effa':'#e0f5e5',g)
+  text(x+64,row[0][1]+5,dims[i],15,gray,600,g)
+ })
+}
+// 记录每个组件的边界与语义，供布线、键盘导航及上下游追踪共用。
+function add(id,x,y,title,sub,desc,c=blue,w=188,dims=null){
+ const h=dims?126:sub?64:46,g=el('g',{class:'module',tabindex:0,role:'button','aria-label':title+' '+(dims?dims.join(' → '):sub),'data-id':id},parts)
+ nodes.set(id,{x,y,w,h,title,desc,g,c})
+ const box=rect(x-w/2,y-h/2,w,h,'white',c,13,g);box.setAttribute('class','plate')
+ text(x,y+(dims?-36:sub?-5:6),title,17,c,700,g)
+ if(dims)neurons(g,x,y,dims,c)
+ else if(sub)text(x,y+19,sub,15,gray,500,g)
+ el('title',{},g).textContent=desc
+ g.onclick=()=>trace(id);g.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();trace(id)}}
+}
+function net(id,x,y,title,dims,desc,c=blue){add(id,x,y,title,'',dims.join(' → ')+'。'+desc,c,184,dims)}
+// 默认自下向上，从输出边界连到下一个输入边界。中间转折点为跳连和跨层信号保留走线空间。
+function wire(a,b,via=[],ports='tb',dashed=false){
+ const A=nodes.get(a),B=nodes.get(b)
+ function port(n,k){return [n.x+(k==='l'?-n.w/2:k==='r'?n.w/2:0),n.y+(k==='t'?-n.h/2:k==='b'?n.h/2:0)]}
+ const p=[port(A,ports[0]),...via,port(B,ports[1])]
+ const line=el('polyline',{points:p.map(v=>v.join(',')).join(' '),fill:'none',stroke:A.c,'stroke-width':2.1,'stroke-linejoin':'round','stroke-dasharray':dashed?'7 5':'none','marker-end':'url(#arr)',opacity:.78},wires)
+ links.push({a,b,line,p})
+}
+
+// 两个编码器同构但权重独立。关系表以流和物理边为索引，聚合不会把所有路径直接拼成一条长向量。
+function encoder(prefix,o,c){
+ const id=k=>prefix+k
+ const N=(k,x,y,t,d,s)=>net(id(k),x+o,y,t,d,s,c)
+ const O=(k,x,y,t,s,detail,w=182)=>add(id(k),o+x,y,t,s,detail,c,w)
+ const L=(a,b,pts=[],ports='tb',dash=false)=>wire(id(a),id(b),pts.map(([x,y])=>[o+x,y]),ports,dash)
+ const data=[
+ ['p',109,'路径 18','候选路径的就绪、寿命与可行性等特征。'],
+ ['f',270,'流 20','业务量、速率、在服和在建状态、剩余寿命与等待信息。'],
+ ['pe',420,'路径–边 4','每个路径与边关联的四个特征。'],
+ ['d',569,'流–边 6','在服与在建占用、候选需求等关系属性。'],
+ ['e',717,'边 18','直接读取物理边的可见性、资源占用和预测特征。'],
+ ['t',906,'终端 7','物理终端的资源属性，输入异向端口竞争通路。']]
+ for(const [k,x,t,s] of data)O(k,x,1852,t,'',s,136)
+ N('p0',109,1711,'初始路径  P₀',[18,64,64],'两层全连接后做层归一化。保留一份原始表示供路径残差使用。')
+ N('flow',270,1545,'流编码  φf',[84,64,64],'20 维业务流和 64 维可行候选池拼接。输出做层归一化。')
+ O('alt',270,1685,'可行候选池','P₀ → 64','只聚合当前物理可行的候选，均值再加极值和注意力残差。',128)
+ L('p','p0');L('p0','alt',[],'rl');L('alt','flow')
+ L('f','flow',[[359,1810],[359,1621]])
+ N('z',420,1385,'路径需求  φz',[150,64,64],'P₀ 64 ＋ 流 64 ＋ 原始边 18 ＋ 路径–边 4。按流–边需求聚合。')
+ N('rel',641,1385,'持有关系  φd',[88,64,64],'流 64 ＋ 原始边 18 ＋ 流–边关系 6。')
+ L('flow','z');L('flow','rel',[[480,1468],[641,1468]])
+ L('p0','z',[[109,1462],[384,1462]])
+ L('pe','z');L('d','rel',[[569,1504]])
+ L('e','rel',[[717,1504]]);L('e','z',[[484,1790],[484,1505]])
+ O('sum',535,1260,'需求融合  z','Pool(φz) ＋ φd  ·  LN 64','逐元素相加并做层归一化。这里没有把两个 64 维向量拼成 128 维。',228)
+ L('rel','sum');L('z','sum')
+ N('share',420,1135,'同边共享  φs',[82,64,64],'需求向量 64 ＋ 原始边 18。排除自身，汇总同边其他流的消息均值。')
+ N('port',650,1135,'端口争用  φc',[89,64,64],'需求向量 64 ＋ 原始边 18 ＋ 终端 7。两端异向端口竞争消息求均值。')
+ L('sum','share');L('sum','port')
+ L('t','port',[[1018,1799],[1018,1205]],'tr')
+ L('e','share',[[780,1740],[780,1212],[471,1212]])
+ L('e','port',[[780,1740],[780,1212],[703,1212]])
+ N('res',535,973,'竞争融合  φr',[148,64,64],'共享均值 64 ＋ 端口均值 64 ＋ 原始边 18 ＋ 两个 log(1＋竞争流数)。输出层归一化。')
+ L('share','res');L('port','res');L('e','res',[[780,1740],[780,973]],'tr')
+ O('count',900,1053,'竞争流索引计数','log(1+n) × 2','同边竞争流数与端口竞争流数，后者按竞争业务流去重。',172)
+ // 两个计数从图的关联索引得到，不依赖六维需求特征的具体数值。
+ L('count','res',[[774,1053],[710,1000]],'lr',true)
+ N('path',308,816,'路径更新  φp',[192,64,64],'P₀ 64 ＋ 流 64 ＋ 逐跳聚合的竞争向量 64。最终输出为 LN(P₀ ＋ φp)。')
+ O('hop',535,851,'逐跳池化','沿路径聚合 → 64','按每条候选路径汇聚该路径所经各跳的需求上下文。',174)
+ L('res','hop');L('hop','path',[],'rl')
+ L('flow','path',[[270,1455],[200,1400],[200,904]])
+ L('p0','path',[[109,816]],'tl')
+ O('final',308,690,'残差 ＋ LN','P₀ ＋ φp → 64','路径特征加回初始路径表示，再做层归一化。',176)
+ L('path','final');L('p0','final',[[109,816],[109,690]],'tl',true)
+ N('edge',918,1643,prefix==='a'?'边 E₀ · 未读出':'初始边  E₀',[18,64,64],'独立的边编码分支，层归一化后返回。Actor 不直接读取此输出，Critic 用于全局均值。')
+ L('e','edge',[[820,1788],[918,1788]])
+ // 流表示旁路保留直接到各头的连接，不需要等路径更新后再回传。
+ O('F',109,615,'流  F · 64','','来自 φf 的单流表示。',155)
+ L('flow','F',[[45,1545],[45,669]],'lb')
+ text(o+318,935,'P₀、F、逐跳池',16,c,600)
+ text(o+318,962,'64 ＋ 64 ＋ 64',16,c)
+ text(o+269,1260,'流表示旁路',15,c)
+ text(o+899,1360,'均值 ＋ 残差',18,c,600)
+ text(o+899,1392,'注意力 64 → 1',16,c)
+ text(o+899,1420,'极值差与加权差拼接',15,c)
+ text(o+899,1448,'128 → 64 → 64',16,c)
+ text(o+899,1325,'池化器内部',18,c,700)
+}
+encoder('a',20,blue);encoder('v',1450,green)
+
+// KEEP 和 CANCEL 各有完整的一组独立参数。统一打分器与所有真实路径共享，不能在参数总数中重复计入。
+net('base',130,413,'基础头 × 2',[64,64,1],'KEEP 和 CANCEL 分别将归一化流向量映射成一个基础分，独立权重。')
+add('ctx',481,586,'在服 ＋ 在建 ＋ 可行候选','64 ＋ 64 ＋ 64 → 192','先按流分别池化持有的在服、在建资源，再汇聚更新后的可行路径向量。',blue,278)
+wire('aF','base');wire('afinal','ctx')
+wire('ares','ctx',[[685,899],[685,650],[528,650]],'rb')
+net('context',357,413,'上下文头 × 2',[192,64,1],'在服、在建、候选三组上下文分别送入 KEEP 和 CANCEL 专用的打分头。')
+net('project',580,413,'动作投影 × 2',[256,64,64],'流 64 ＋ 三组上下文 192。生成两个独立的 64 维虚拟动作表示，做层归一化。')
+wire('ctx','context');wire('ctx','project');wire('aF','project',[[269,511],[535,511]],'rb')
+add('score',819,414,'共享打分器  ·  ROUTE','', 'F 与路径或虚拟动作各自做 LN 和 64→64 线性投影。相加后 LN、tanh，再用无偏置 64→1 线性层打分。',blue,218,[128,64,1])
+add('scin',819,586,'流 ＋ 路径 / 虚拟动作','64 ⊕ 64 · 分别投影','128 表示输入总宽度。两个 64 维向量分别投影再相加，虚拟动作和真实路径复用同一套权重。',blue,229)
+wire('aF','scin',[[269,511],[693,511],[693,586]],'rl')
+wire('afinal','scin',[[332,639],[741,639]])
+wire('scin','score');wire('project','score',[],'rl')
+// 输出端按实际动作拆开。下方成对的三组头中，索引 0 供保持使用，索引 1 供取消使用。
+for(const [k,x,title] of [['keep',215,'KEEP · 1'],['cancel',455,'CANCEL · 0 或 1']]){
+ add(k,x,270,title,'基础 ＋ 上下文 ＋ α × 共享分','α 为独立可学习标量，初值为 1。没有在建目标时不设置 CANCEL 槽。',blue,226)
+ wire('base',k,[[130,321],[x-49,321]])
+ wire('context',k)
+ wire('score',k,[[819,332],[x+68,332]])
+}
+add('RP',819,270,'ROUTE  ·  K 个分数','路径分 ＋ 同伴修正 ＋ 门控偏移','所有合法候选共用打分器。无合法路径时不会产生可执行的 ROUTE。',blue,288)
+wire('score','RP')
+add('pi',608,167,'动作概率  π  ·  1 ＋ 可选的 1 ＋ K','合法性掩码 → Softmax → 采样 / 分层选择','训练从统一分布采样。确定性评估先比较 KEEP、CANCEL、ROUTE 总概率，再选最高分路径。',blue,435)
+wire('keep','pi',[[280,219],[495,219]]);wire('cancel','pi');wire('RP','pi')
+text(620,323,'虚拟分',15,blue)
+text(899,508,'投影和 → LN',15,blue)
+text(899,533,'tanh → 1',15,blue)
+// 同伴代价和状态门控只消费决策时已经可见的信息，均不读取 Critic 的估值。
+add('peerIn',1230,1852,'动作级特征 13','每个合法候选一组','0–7 为自身就绪、同伴等待与候选损失、临期和解堵。8–12 为速率满足、耗时、浪费、同伴降速和自身升级。',gold,253)
+add('peerVec',1230,1410,'PeerOpp  ·  13 维','前 8 维 ＋ 带宽 5 维','KEEP、CANCEL 和强迫动作对应全零特征。使用当前资源与尚未决策同伴的候选信息。',gold,243)
+wire('peerIn','peerVec')
+net('peerMLP',1131,1025,'非线性支路',[13,16,1],'无偏置，隐藏层 LeakyReLU，末层权重从零开始。',gold)
+add('peerLin',1324,1025,'线性支路','13 → 1','无偏置。第 0、8、9、12 列的初始系数分别为 −0.3、+0.5、−1、+0.8。',gold,153)
+wire('peerVec','peerMLP');wire('peerVec','peerLin')
+add('peer',1129,795,'PeerOpp 头  ·  1','两路相加 · 临期中心化','对临期流的合法路径修正分减去均值。总参数量 13 ＋ 208 ＋ 16 ＝ 237。',gold,215)
+wire('peerMLP','peer');wire('peerLin','peer',[[1324,896],[1190,896]])
+add('reg',1231,622,'情境判断  ·  六选一','流状态 ＋ 合法候选特征 ＋ 掩码','依次判断在建、待接入或中断、临期、带宽升级、同伴解堵，否则稳态。规则决定索引。',purple,312)
+wire('peerVec','reg',[[1412,1410],[1412,691]],'rb',true)
+wire('af','reg',[[290,1812],[1036,1812],[1036,855],[1009,835],[1009,678],[1160,678]],'tb',true)
+add('bias',1241,414,'六态门控  ·  6 选 1','初值见下方 · 偏移 bₛ − ln K','状态 0 至 5 的可学习初值依次为 −3.5、+3、+2、−2.5、+0.5、−1。K 为合法路径数，下限取 1。',purple,292)
+wire('reg','bias');wire('bias','RP',[[1241,270]],'tr')
+wire('peer','RP',[[992,739],[992,324],[940,324]])
+// 六个圆分别对应偏置表的六个独立标量；此处仅作参数表的局部展开。
+const gate=nodes.get('bias').g
+;['稳态','临期','等待','在建','升级','解堵'].forEach((label,i)=>{
+ const x=1084+i*54+(i>2?37:0)
+ dot(x,511,23,purple,'#f6f1ff',gate)
+ text(x,517,['−3.5','+3','+2','−2.5','+0.5','−1'][i],15,purple,700,gate)
+ text(x,558,label,15,purple,600,gate)
+})
+text(1318,1580,'就绪与紧迫度',17,gold)
+text(1318,1613,'同伴损失与解堵',17,gold)
+text(1318,1646,'速率满足与升级',17,gold)
+
+// Critic 的四个标量分别对应全局基值与三种逐流残差。只有逐流分支需要跨流求和。
+const V=(k,x,y,t,s,d,w=190)=>add(k,x,y,t,s,d,green,w)
+V('compIn',1834,581,'可行路径 ＋ 需求','分别均值、LN → 128','对每条流的可行路径与需求上下文分别求均值并归一化。没有相应输入时置零。',223)
+wire('vfinal','compIn');wire('vres','compIn',[[2092,903],[2092,652],[1915,652]],'rb')
+V('globalIn',2358,581,'全局汇聚','流均值 ＋ 边均值 ＋ 10','64 ＋ 64 ＋ 10。先按图求流和边的均值，再拼接全局状态。',222)
+V('global',2358,818,'全局特征 10','','轮首全网统计，只输入全局价值头。',172)
+V('bw',2210,731,'带宽特征 4','','在服速率满足比、实际剩余时长、瓶颈额外时长、最佳候选速率满足比。',164)
+wire('vF','globalIn',[[1680,509],[2200,509],[2200,581]],'rl')
+wire('vedge','globalIn',[[2483,1550],[2483,650],[2431,650]])
+wire('global','globalIn')
+net('self',1559,407,'自身价值头',[64,32,1],'按流预测自身价值。',green)
+net('comp',1834,407,'竞争价值头',[128,32,1],'从可行路径和资源竞争上下文预测逐流价值残差。',green)
+net('bwH',2100,407,'带宽价值头',[4,16,1],'用真实瓶颈带宽信息预测额外的逐流价值残差。',green)
+net('globalH',2358,407,'全局价值头',[138,64,1],'由全局汇聚特征产生每张图的基础价值。',green)
+wire('vF','self');wire('compIn','comp');wire('bw','bwH',[[2130,640],[2130,495]]);wire('globalIn','globalH')
+V('sumV',1834,262,'逐流相加，再对全部流求和','Σᵢ (自身ᵢ ＋ 竞争ᵢ ＋ 带宽ᵢ)','三种读出共用总价值监督。分支数值本身不等同于可单独解释的物理成本。',357)
+wire('self','sumV');wire('comp','sumV');wire('bwH','sumV')
+V('value',2075,171,'V(S)  ·  1 个标量','全局基值 ＋ 逐流总和','每个决策轮开始时估计全网价值。训练用于优势和回报计算，不作为 Actor 的输入。',316)
+wire('sumV','value');wire('globalH','value',[[2358,241],[2177,241]])
+// 在空白区展开三个池化器共用的结构说明。各个池化器具有相同形状和独立参数。
+// 图例并排标注各分支的视觉编码。
+text(278,1954,'输入层  /  物理观测与关联特征',23,gray,700)
+text(918,1954,'蓝色  Actor　　 绿色  Critic　　 橙色  同伴修正　　 紫色  状态门控',20)
+text(1960,1954,'两套独立编码器，各 131,456 参数　 ·　 LN = 层归一化　 ·　 虚线 = 旁路或条件输入',19)
+text(1260,1990,'隐藏层默认 LeakyReLU(0.1)　 ·　 共享打分器使用 tanh　 ·　 ×2 表示 KEEP 与 CANCEL 各一套权重　 ·　 维度均按单个对象标注　 ·　 2026-12-17   /   472c02a',17)
+// 高亮分别向上追踪所有用途、向下追踪全部来源；只沿原方向递归，避免把兄弟分支误判成依赖。
+const hint='从底部向上读。点选任一层追踪输入与输出，拖动画布平移，滚轮缩放，双击空白恢复全图。'
+function trace(id){
+ const keep=new Set([id]),used=new Set()
+ for(const dir of ['a','b']){
+  const visited=new Set()
+  function walk(k){if(visited.has(k))return;visited.add(k)
+   for(const l of links)if(l[dir]===k){const next=dir==='a'?l.b:l.a;used.add(l);keep.add(next);walk(next)}
+  }walk(id)
+ }
+ for(const [k,n] of nodes){n.g.classList.toggle('dim',!!id&&!keep.has(k));n.g.classList.toggle('chosen',k===id)}
+ for(const l of links)l.line.classList.toggle('dim',!!id&&!used.has(l))
+ $('info').textContent=id?nodes.get(id).title+'　'+nodes.get(id).desc:hint
+}
+$('reset').onclick=()=>trace(null);trace(null)
+let scale=1,mode='fit'
+function size(z){scale=Math.max(.11,Math.min(3.5,z));map.style.width=W*scale+'px';map.style.height=H*scale+'px';$('zoom').textContent=Math.round(100*scale)+'%'}
+function frame(k){
+ mode=k
+ const [x,y,w,h]={fit:[0,0,W,H],actor:[0,58,1440,856],critic:[1435,57,1085,805],enc:[0,637,1050,1280]}[k]
+ size(Math.min(view.clientWidth/w,view.clientHeight/h))
+ view.scrollTo((x+w/2)*scale-view.clientWidth/2,(y+h/2)*scale-view.clientHeight/2)
+}
+for(const k of ['fit','actor','critic','enc'])$(k).onclick=()=>frame(k)
+// 让指针下方的图纸坐标在缩放前后尽量保持原位，避免用户丢失当前查看的连线。
+function zoomBy(f,x=view.clientWidth/2,y=view.clientHeight/2){
+ mode=null
+ const u=(x+view.scrollLeft-Math.max(0,(view.clientWidth-W*scale)/2))/scale,v=(y+view.scrollTop)/scale
+ size(scale*f);view.scrollTo(u*scale-x,v*scale-y)
+}
+$('plus').onclick=()=>zoomBy(1.25);$('minus').onclick=()=>zoomBy(.8)
+view.onwheel=e=>{e.preventDefault();zoomBy(Math.exp(-e.deltaY*.0015),e.clientX,e.clientY-view.getBoundingClientRect().top)}
+let drag=null,moved=false
+view.onpointerdown=e=>{drag=[e.clientX,e.clientY,view.scrollLeft,view.scrollTop];moved=false}
+view.onpointermove=e=>{if(!drag)return
+ const dx=e.clientX-drag[0],dy=e.clientY-drag[1]
+ if(Math.hypot(dx,dy)>4){moved=true;view.setPointerCapture(e.pointerId);view.scrollTo(drag[2]-dx,drag[3]-dy)}
+}
+view.onpointerup=view.onpointercancel=()=>{drag=null}
+view.addEventListener('click',e=>{if(moved&&e.detail)e.stopPropagation();else if(!e.target.closest('.module'))trace(null)},true)
+view.ondblclick=e=>{if(!e.target.closest('.module'))frame('fit')}
+window.onresize=()=>{if(mode)frame(mode)}
+window.onkeydown=e=>{if(e.key==='Escape')trace(null)}
+// 导出整张图，不保留临时选中态、屏幕缩放和键盘焦点，SVG 可直接放大或用于排版。
+$('save').onclick=()=>{
+ const copy=map.cloneNode(true);copy.removeAttribute('style')
+ copy.setAttribute('width',W);copy.setAttribute('height',H)
+ copy.querySelectorAll('.chosen,.dim').forEach(n=>n.classList.remove('chosen','dim'))
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(copy)],{type:'image/svg+xml'}))
+ a.download='hetero-mappo-network.svg';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)
+}
+// 保证各类网络分支和图形尺寸均可通过同一个页面访问。
+frame('fit')
+</script>
+</html>
