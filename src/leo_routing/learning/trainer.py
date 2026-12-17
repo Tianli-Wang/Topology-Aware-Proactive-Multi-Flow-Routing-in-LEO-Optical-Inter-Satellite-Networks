@@ -633,6 +633,7 @@ def sample_round(
     save_forced_graph: bool = True,
     use_local_actor_graph: bool = True,
     decision_observer=None,
+    replay_intervention=None,
     btrdr_residual_prior: float = 0.0,
     btrdr_proactive_trigger_s: float = 5.0,
     safe_keep_min_life_s: float | None = None,
@@ -863,6 +864,19 @@ def sample_round(
                 peer_opp_features=peer_opp,
             )
         )
+        # 只允许确定性反事实评估在资源提交前替换单流动作。后续流必须基于
+        # 新占用重新推理，不能直接改整轮输出字典，否则可能产生端口冲突。
+        if replay_intervention is not None:
+            if not deterministic or decision_observer is not None:
+                raise ValueError("回放干预须独立于训练采样和正式追踪")
+            alt = replay_intervention(snapshot, options, samples[-1],
+                                      None if forced else distribution.probs)
+            if alt is not None:
+                if forced or not 0 <= alt < len(options) or not valid_flags[alt]:
+                    raise ValueError("反事实动作不可行")
+                action_index = alt
+                samples[-1].action_index = alt
+                samples[-1].old_log_prob = float(distribution.logits[alt].detach())
         actions[fid] = options[action_index]
         next_snapshot = (
             env.preview_action(snapshot, fid, options[action_index])
@@ -1476,6 +1490,7 @@ class LoadedPolicy:
                 compact_edges=(len(snapshot.links) > 500),
                 save_forced_graph=False,
                 decision_observer=self.decision_observer,
+                replay_intervention=getattr(self, "replay_intervention", None),
                 btrdr_residual_prior=self.btrdr_residual_prior,
                 btrdr_proactive_trigger_s=self.btrdr_proactive_trigger_s,
                 safe_keep_min_life_s=self.safe_keep_min_life_s,

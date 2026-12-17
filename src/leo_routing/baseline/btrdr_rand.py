@@ -92,6 +92,10 @@ class BTRDRRandPolicy:
                 else:
                     masked_cand += 1
 
+            # 仅在逐流诊断时读取当前顺位的真实候选与掩码；不改变候选排序或随机数。
+            observer = getattr(self, "candidate_observer", None)
+            if observer is not None:
+                observer(work_snap, fid, cands, valid_cands)
             if not valid_cands:
                 only_kc_cnt += 1
                 if flow.target_path is None:

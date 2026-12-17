@@ -129,6 +129,11 @@ def clone_env_for_counterfactual(env: RoutingEnv) -> RoutingEnv:
     clone._fou_model = env._fou_model
     clone._seed = env._seed
     clone.pat_seed = env.pat_seed
+    # 场景 B 的带宽配置和缓存也参与后续传输结算；不能遗漏或让分支写回原轨迹。
+    clone._bw_profile = copy.deepcopy(env._bw_profile)
+    clone._edge_bw_overrides = dict(env._edge_bw_overrides)
+    clone._planes, clone._sats_per_plane = env._planes, env._sats_per_plane
+    clone._edge_bw_cache = dict(env._edge_bw_cache)
     clone.channel_slots = env.channel_slots
     clone._ground_nodes = getattr(env, "_ground_nodes", getattr(env.geometry, "ground_nodes", frozenset()))
     clone._has_edge = getattr(env, "_has_edge", getattr(env.geometry, "has_edge", None))
@@ -164,6 +169,12 @@ def clone_env_for_counterfactual(env: RoutingEnv) -> RoutingEnv:
     clone.waiting_seconds = env.waiting_seconds
     clone.flow_waiting_seconds = defaultdict(float, env.flow_waiting_seconds)
     clone.interruption_seconds = env.interruption_seconds
+    clone.effective_rate_seconds_integral = env.effective_rate_seconds_integral
+    clone.active_tx_flow_seconds = env.active_tx_flow_seconds
+    clone.elephant_completion_times = list(env.elephant_completion_times)
+    clone.mice_completion_times = list(env.mice_completion_times)
+    clone._non_exempt_pat_starts = env._non_exempt_pat_starts
+    clone._step_flow_switches = Counter(env._step_flow_switches)
     clone.integration_observer = None
     clone.active_slot_seconds = env.active_slot_seconds
     clone.used_slot_seconds = env.used_slot_seconds
