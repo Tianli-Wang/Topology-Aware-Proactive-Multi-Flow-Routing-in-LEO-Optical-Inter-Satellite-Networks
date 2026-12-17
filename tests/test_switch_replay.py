@@ -9,6 +9,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from audit_hetbw import compare, matrix, summarize_waiting
 from hetbw_switch_replay import branch, fit, label, route_logit
+from run_hetbw_p1_audit import summarize_p1
 from trace_stage_interruptions import InterruptionTrace
 from test_hetbw_hotspot import _BottleneckTestGeometry
 from leo_routing.baseline.btrdr_rand import BTRDRRandPolicy
@@ -233,3 +234,120 @@ def test_service_bw_and_mbb_edge_seconds():
     assert tr.service_bw["elephant_throttled_s"] == pytest.approx(2.0)
     assert tr.service_bw["mbb_proactive_flow_s"] == pytest.approx(2.0)
     assert tr.service_bw["mbb_proactive_extra_edge_s"] == pytest.approx(2.0)
+
+
+def test_p1_self_peer_decomposition_and_horizons():
+    """验证 P1 自身/同伴分解、大象/小鼠归类、多窗口截获与 PAT 种子偏移严格隔离且守恒。"""
+    torch.manual_seed(7)
+    direct, a, b = Edge(0, 3, 4, 2), Edge(0, 0, 1, 1), Edge(1, 3, 4, 1)
+    geom = _BottleneckTestGeometry((direct, a, b), planes=8, sats_per_plane=4)
+    cfg = EnvConfig(delta_t=1.0, pat_duration=0.0, event_driven=True, pat_mode="deterministic",
+                    weights=CostWeights(switch=0.0, pat_start=0.0, rejection=0.0, invalid=0.0),
+                    max_paths=4, link_bandwidth_profile={"intra_plane_bps": 2e6, "inter_plane_bps": 1e6})
+    f0 = Flow(0, 0, 4, 0.0, 20e6, 20e6, 2.0e6)
+    f1 = Flow(1, 0, 4, 0.0, 10e6, 10e6, 0.8e6)
+    env = RoutingEnv(cfg, geom, ScriptedTraffic([f0, f1]))
+    env.step({0: Action.route((direct,)), 1: Action.keep()}, order=(0, 1))
+
+    model = build_actor_critic("r3_hetero", 16, enable_peer_opp_head=True, peer_opp_dim=12,
+                               enable_hierarchical_head=True)
+    policy = LoadedPolicy(model.eval(), False, True)
+    rng = copy.deepcopy(policy.order_rng)
+    orig_seed = env._seed
+    orig_totals = copy.deepcopy(env.totals)
+
+    k, r = [
+        branch(env, policy, rng, 0, act, 2.0, 17, horizons=(1.0, 2.0, 3.0), pat_seed_offset=1009)
+        for act in (Action.keep(), Action.route((a, b)))
+    ]
+    assert env._seed == orig_seed and env.totals == orig_totals
+    for res in (k, r):
+        assert set(res["by_horizon"].keys()) == {"1", "2", "3"}
+        for h_key in ("1", "2", "3"):
+            snap = res["by_horizon"][h_key]
+            assert snap["own"] + snap["peer"] == pytest.approx(snap["cost"], abs=1e-5)
+            assert snap["own_wait"] + snap["own_intr"] + snap["own_delay"] == pytest.approx(snap["own"], abs=1e-5)
+            assert snap["peer_wait"] + snap["peer_intr"] + snap["peer_delay"] == pytest.approx(snap["peer"], abs=1e-5)
+            assert snap["peer_elephant_wait"] + snap["peer_mice_wait"] == pytest.approx(snap["peer_wait"], abs=1e-5)
+            assert snap["peer_elephant_intr"] + snap["peer_mice_intr"] == pytest.approx(snap["peer_intr"], abs=1e-5)
+
+    lbl = label(k, r, 0.25, 0.05)
+    assert lbl["self_gain"] + lbl["peer_gain"] == pytest.approx(lbl["gain"], abs=1e-5)
+    assert lbl["peer_wait_gain"] + lbl["peer_intr_gain"] + lbl["peer_delay_gain"] == pytest.approx(
+        lbl["peer_gain"], abs=1e-5
+    )
+    assert "quadrant" in lbl
+
+
+def test_p1_summary_aggregation():
+    """验证 P1 聚合器的四象限分类、分层统计、窗口符号一致率与多未来稳定性计算。"""
+    def make_rec(model, seed, switched, self_g, peer_g, gains3, ctx):
+        gain = self_g + peer_g
+        ex_sw, ex_pat = 1, 2
+        net = gain - 0.25 * ex_sw - 0.05 * ex_pat
+        from hetbw_switch_replay import _classify_quadrant
+        return {
+            "model": model,
+            "seed": seed,
+            "time": 100.0,
+            "flow": 1,
+            "switched": switched,
+            "context": ctx,
+            "gain": gain,
+            "self_gain": self_g,
+            "peer_gain": peer_g,
+            "self_wait_gain": 0.0,
+            "self_intr_gain": self_g,
+            "self_delay_gain": 0.0,
+            "peer_wait_gain": peer_g,
+            "peer_elephant_wait_gain": peer_g,
+            "peer_mice_wait_gain": 0.0,
+            "peer_intr_gain": 0.0,
+            "peer_elephant_intr_gain": 0.0,
+            "peer_mice_intr_gain": 0.0,
+            "peer_delay_gain": 0.0,
+            "extra_switches": ex_sw,
+            "extra_pat": ex_pat,
+            "net": net,
+            "quadrant": _classify_quadrant(self_g, peer_g),
+            "by_horizon_labels": {
+                "30": {"gain": gains3[0], "self_gain": self_g, "peer_gain": peer_g, "net": gains3[0] - 0.35},
+                "60": {"gain": gain, "self_gain": self_g, "peer_gain": peer_g, "net": net},
+                "120": {"gain": gains3[2], "self_gain": self_g, "peer_gain": peer_g, "net": gains3[2] - 0.35},
+            },
+            "stability": {
+                "gains": list(gains3),
+                "nets": [g - 0.35 for g in gains3],
+                "mean_gain": sum(gains3) / 3.0,
+                "std_gain": 0.5,
+                "mean_net": sum(gains3) / 3.0 - 0.35,
+                "std_net": 0.5,
+                "all_same_sign_gain": all(g > 0 for g in gains3) or all(g < 0 for g in gains3),
+                "all_same_sign_net": all(g - 0.35 > 0 for g in gains3) or all(g - 0.35 < 0 for g in gains3),
+            },
+        }
+
+    ctx_exp = {"is_expiring_necessary": True, "flow_class": "elephant", "flow_is_throttled": True, "target_is_wider": True}
+    ctx_non = {"is_expiring_necessary": False, "flow_class": "mice", "flow_is_throttled": False, "target_is_wider": False}
+    recs = [
+        # win_win (self=+2, peer=+1)
+        make_rec("m1", 1102, True, 2.0, 1.0, [2.0, 3.0, 4.0], ctx_exp),
+        # selfish_harmful (self=+1, peer=-3 -> total=-2)
+        make_rec("m1", 4001, True, 1.0, -3.0, [-1.0, -2.0, -3.0], ctx_non),
+        # lose_lose (self=-1, peer=-1 -> total=-2, horizon 120 翻正)
+        make_rec("m2", 1108, False, -1.0, -1.0, [-2.0, -2.0, 1.0], ctx_non),
+    ]
+    res = summarize_p1(recs, margin=0.5)
+    assert res["total_records"] == 3
+    sw = res["overall"]["switched_true"]
+    assert sw["count"] == 2
+    assert sw["quadrants"]["counts"]["win_win"] == 1
+    assert sw["quadrants"]["counts"]["selfish_harmful"] == 1
+    assert sw["rates"]["selfish_harmful_rate"] == pytest.approx(0.5)
+    assert sw["rates"]["harmful_gain_rate"] == pytest.approx(0.5)
+    hs_all = res["horizon_sensitivity"]["all"]
+    assert hs_all["sign_agreements"]["sign_agree_30_60"] == pytest.approx(1.0)
+    assert hs_all["sign_agreements"]["sign_agree_60_120"] == pytest.approx(2.0 / 3.0)
+    rs = res["replica_stability"]["all"]["all"]
+    assert rs["same_sign_gain_rate"] == pytest.approx(2.0 / 3.0)
+    assert res["price_sensitivity"]["sw_0_pat_0"]["switched_true"]["net_pos_rate"] == pytest.approx(0.5)
