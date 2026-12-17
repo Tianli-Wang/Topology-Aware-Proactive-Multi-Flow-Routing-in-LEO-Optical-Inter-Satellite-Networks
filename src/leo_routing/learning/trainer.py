@@ -185,8 +185,9 @@ class TrainConfig:
     peer_expiring_trigger_s: float = 10.0
     # 分层动作概率分解头：保持大类探索概率与候选路径数量解耦，无硬掩码下消除初始切换风暴
     enable_hierarchical_head: bool = False
-    # 分层动作类别偏置初值，依次对应：稳态留守、临期切换、待接入建链、其余备用状态
-    hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5)
+    # 分层动作类别偏置初值，4 态依次为：稳态留守、临期切换、待接入建链、已有目标在建；
+    # 6 态额外补充：[4] 降速可扩带宽迁移态、[5] 同伴解堵协同让路态
+    hier_route_bias_init: tuple[float, ...] = (-3.5, 1.5, 2.0, -2.5)
     # 场景 B Wave 2 扩展开关：Critic 真实瓶颈带宽支路、PeerOpp 线性先验尺度、临期主动预切 PAT 塑形豁免
     enable_critic_bw_head: bool = False
     peer_opp_bw_prior_scale: float = 0.0
@@ -439,8 +440,8 @@ class TrainConfig:
             raise ValueError("ablate_peer_opp_peer_cols 必须是布尔值")
         if isinstance(self.hier_route_bias_init, (str, bytes)) or not isinstance(
             self.hier_route_bias_init, (tuple, list)
-        ) or len(self.hier_route_bias_init) != 4:
-            raise ValueError("hier_route_bias_init 必须是长度为 4 的数值序列")
+        ) or len(self.hier_route_bias_init) not in (4, 6):
+            raise ValueError("hier_route_bias_init 必须是长度为 4 或 6 的数值序列")
         parsed_biases: list[float] = []
         for item in self.hier_route_bias_init:
             if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
@@ -710,7 +711,7 @@ def sample_round(
         peer_in_dim = (
             int(model.actor_peer_head.in_dim)
             if getattr(model, "actor_peer_head", None) is not None
-            else 8
+            else int(getattr(model, "peer_opp_dim", 8))
         )
         peer_opp = (
             compute_peer_opp_features(
@@ -1730,6 +1731,10 @@ def load_policy(
     # 兼容历史 5 维同伴头检查点与当前 8 维检查点：从权重矩阵自动推断输入维度
     peer_w = state_dict.get("actor_peer_head.linear.weight")
     inferred_peer_dim = int(peer_w.shape[1]) if peer_w is not None else int(config.peer_opp_dim)
+    hier_b = state_dict.get("actor_hier_route_bias")
+    inferred_hier_bias = (
+        tuple(float(x) for x in hier_b.tolist()) if hier_b is not None else config.hier_route_bias_init
+    )
     inferred_critic_bw = any(k.startswith("critic_bw_flow_head.") for k in state_dict)
     target_device = _resolve_device(device)
     model = build_actor_critic(
@@ -1745,7 +1750,7 @@ def load_policy(
         peer_opp_dim=inferred_peer_dim,
         center_expiring_peer_opp=config.center_expiring_peer_opp,
         enable_hierarchical_head=config.enable_hierarchical_head,
-        hier_route_bias_init=config.hier_route_bias_init,
+        hier_route_bias_init=inferred_hier_bias,
         enable_critic_bw_head=inferred_critic_bw,
         ablate_peer_opp_peer_cols=config.ablate_peer_opp_peer_cols,
     ).to(target_device)

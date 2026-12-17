@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 import os
 import torch
@@ -68,11 +69,14 @@ class PeerOppResidualHead(nn.Module):
             self.linear.weight.zero_()
             self.mlp[2].weight.zero_()
             if self.bw_prior_scale != 0.0 and self.in_dim >= 10:
-                # 所有线性权重保持完全可训练；仅为就绪增量 [0]、带宽满足比 [8] 与传输耗时惩罚 [9] 提供温和起点
+                # 所有线性权重保持完全可训练；仅为就绪增量 [0]、带宽满足比 [8] 与传输耗时惩罚 [9] 提供温和起点；
+                # 当启用 13 维协同带宽升级特征 [12] 时同步赋予温和正向带宽升级先验
                 s = float(self.bw_prior_scale)
                 self.linear.weight[0, 0] = -0.3 * s
                 self.linear.weight[0, 8] = 0.5 * s
                 self.linear.weight[0, 9] = -1.0 * s
+                if self.in_dim >= 13:
+                    self.linear.weight[0, 12] = 0.8 * s
 
     def forward(self, peer_opp_features: torch.Tensor) -> torch.Tensor:
         return (self.linear(peer_opp_features) + self.mlp(peer_opp_features)).squeeze(-1)
@@ -873,7 +877,7 @@ class HeteroFlowActorCritic(nn.Module):
         peer_opp_dim: int = PEER_OPP_DIM,
         center_expiring_peer_opp: bool = False,
         enable_hierarchical_head: bool = False,
-        hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5),
+        hier_route_bias_init: Sequence[float] = (-3.5, 1.5, 2.0, -2.5),
         enable_critic_bw_head: bool = False,
         peer_opp_bw_prior_scale: float = 0.0,
         ablate_peer_opp_peer_cols: bool = False,
@@ -992,10 +996,10 @@ class HeteroFlowActorCritic(nn.Module):
             if self.enable_peer_opp_head
             else None
         )
-        # 分层动作概率分解头：以 4 维分状态可学习路由偏置 b_regime 配合 -log(|V_R|) 常数偏移，
-        # 使 P(ROUTE | s_i) = sigmoid(b_regime + delta_base) 与候选路径数量完全解耦，零改动复用 C++17 主干
+        # 分层动作概率分解头：支持 4 态（稳态/临期/待入网/在建）与 6 态（追加带宽升级机会与同伴解堵协同态），
+        # 通过分状态可学习路由偏置 b_regime 配合 -log(|V_R|) 偏移使 P(ROUTE | s_i) 与候选路径数完全解耦
         self.actor_hier_route_bias: nn.Parameter | None = (
-            nn.Parameter(torch.tensor(hier_route_bias_init, dtype=torch.float32))
+            nn.Parameter(torch.tensor(tuple(hier_route_bias_init), dtype=torch.float32))
             if self.enable_hierarchical_head
             else None
         )
@@ -1406,7 +1410,34 @@ def apply_peer_and_hierarchical_logits(
             is_expiring = (x_f[:, 10] <= (10.0 / 300.0)) & (
                 torch.expm1(x_f[:, 2].clamp(min=0.0)) > x_f[:, 10] * 300.0
             )
-        # 按当前业务流物理态划分为 4 类（0=稳态在服，1=临期预切，2=待接入/中断，3=已有目标在建）
+        # 稳态非临期子分支：4 态时全归为 0；6 态时拆为纯稳态(0)、带宽升级机会态(4)与同伴解堵让路态(5)
+        steady_regime = torch.zeros((batch_sz,), dtype=torch.long, device=dev)
+        if model.actor_hier_route_bias.numel() >= 6:
+            has_bw_upgrade = (
+                ((peer_t[..., 12] > 1e-4) & valid_route_mask).any(dim=-1)
+                if (peer_t is not None and peer_t.shape[-1] >= 13)
+                else torch.zeros((batch_sz,), dtype=torch.bool, device=dev)
+            )
+            # 当开启同伴维度公平消融时严格禁止触发 regime 5，严防同伴竞争信号泄漏到门控分支
+            has_peer_unblock = (
+                ((peer_t[..., 7] > 1e-4) & valid_route_mask).any(dim=-1)
+                if (
+                    not getattr(model, "ablate_peer_opp_peer_cols", False)
+                    and peer_t is not None
+                    and peer_t.shape[-1] >= 8
+                )
+                else torch.zeros((batch_sz,), dtype=torch.bool, device=dev)
+            )
+            steady_regime = torch.where(
+                has_bw_upgrade,
+                torch.full((batch_sz,), 4, dtype=torch.long, device=dev),
+                torch.where(
+                    has_peer_unblock,
+                    torch.full((batch_sz,), 5, dtype=torch.long, device=dev),
+                    steady_regime,
+                ),
+            )
+        # 按当前业务流物理态划分为 4/6 类（0=纯稳态留守，1=临期预切，2=待接入/中断，3=已有目标在建，4=带宽升级，5=同伴解堵让路）
         regime = torch.where(
             has_tar,
             torch.full((batch_sz,), 3, dtype=torch.long, device=dev),
@@ -1416,7 +1447,7 @@ def apply_peer_and_hierarchical_logits(
                 torch.where(
                     is_expiring,
                     torch.ones((batch_sz,), dtype=torch.long, device=dev),
-                    torch.zeros((batch_sz,), dtype=torch.long, device=dev),
+                    steady_regime,
                 ),
             ),
         )
@@ -1554,7 +1585,7 @@ def build_actor_critic(
     peer_opp_dim: int = PEER_OPP_DIM,
     center_expiring_peer_opp: bool = False,
     enable_hierarchical_head: bool = False,
-    hier_route_bias_init: tuple[float, float, float, float] = (-3.5, 1.5, 2.0, -2.5),
+    hier_route_bias_init: Sequence[float] = (-3.5, 1.5, 2.0, -2.5),
     enable_critic_bw_head: bool = False,
     peer_opp_bw_prior_scale: float = 0.0,
     ablate_peer_opp_peer_cols: bool = False,

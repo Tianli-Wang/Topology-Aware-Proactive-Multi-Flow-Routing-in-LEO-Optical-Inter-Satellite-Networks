@@ -17,14 +17,18 @@ import json
 from pathlib import Path
 import sys
 
-from leo_routing.learning.peer_opp import HETBW_PEER_OPP_DIM, PEER_OPP_DIM
+from leo_routing.learning.peer_opp import (
+    COOP_HETBW_PEER_OPP_DIM,
+    HETBW_PEER_OPP_DIM,
+    PEER_OPP_DIM,
+)
 
 
-def infer_default_peer_opp_dim(base_raw: dict) -> int:
-    """根据基础配置是否启用异构瓶颈带宽自动选择 12 维或 8 维同伴机会成本特征。"""
+def infer_default_peer_opp_dim(base_raw: dict, *, coop_hier_gating: bool = False) -> int:
+    """根据基础配置是否启用异构瓶颈带宽与协同门控自动选择 8 / 12 / 13 维同伴特征。"""
     env_cfg = base_raw.get("environment") or {}
     if env_cfg.get("link_bandwidth_profile") is not None:
-        return HETBW_PEER_OPP_DIM
+        return COOP_HETBW_PEER_OPP_DIM if coop_hier_gating else HETBW_PEER_OPP_DIM
     return PEER_OPP_DIM
 
 
@@ -50,6 +54,9 @@ def build_hetbw_train_config(
     learning_rate: float = 3e-4,
     peer_head_lr_scale: float = 1.0,
     ablate_peer_opp_peer_cols: bool = False,
+    coop_hier_gating: bool = False,
+    hier_bw_upgrade_bias: float = 0.5,
+    hier_peer_unblock_bias: float = -1.0,
 ) -> dict:
     """构造同时兼容场景 A 与场景 B 的纯 RL 双轨训练配置字典。"""
     cfg_raw = deepcopy(base_raw)
@@ -60,8 +67,11 @@ def build_hetbw_train_config(
         updates = 180 if arm == "t1_anneal" else 160
 
     has_hetbw = (cfg_raw.get("environment") or {}).get("link_bandwidth_profile") is not None
+    use_coop_hier = bool(coop_hier_gating and arm == "t2_hier_anneal")
     resolved_peer_dim = (
-        int(peer_opp_dim) if peer_opp_dim is not None else infer_default_peer_opp_dim(cfg_raw)
+        int(peer_opp_dim)
+        if peer_opp_dim is not None
+        else infer_default_peer_opp_dim(cfg_raw, coop_hier_gating=use_coop_hier)
     )
     resolved_critic_bw = (
         bool(enable_critic_bw_head) if enable_critic_bw_head is not None else has_hetbw
@@ -124,11 +134,23 @@ def build_hetbw_train_config(
             }
         )
     elif arm == "t2_hier_anneal":
+        hier_bias = (
+            [
+                -3.5,
+                float(hier_expiring_bias),
+                2.0,
+                -2.5,
+                float(hier_bw_upgrade_bias),
+                float(hier_peer_unblock_bias),
+            ]
+            if use_coop_hier
+            else [-3.5, float(hier_expiring_bias), 2.0, -2.5]
+        )
         tr.update(
             {
                 "safe_keep_min_life_s": None,
                 "enable_hierarchical_head": True,
-                "hier_route_bias_init": [-3.5, float(hier_expiring_bias), 2.0, -2.5],
+                "hier_route_bias_init": hier_bias,
                 "train_switch_weight": float(switch_weight),
                 "train_switch_exempt_proactive_s": 10.0,
                 # 按每事件活跃流数自适应缩放熵系数，防止高熵正则压过协作梯度
@@ -198,6 +220,23 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="公平消融：仅清零 12 维同伴特征中的同伴竞争维度 [1,2,3,4,7,11]，保留自身带宽与临期信号",
     )
+    parser.add_argument(
+        "--coop-hier-gating",
+        action="store_true",
+        help="启用 6 态协同机会感知分层门控，并伴随场景 B 自动开启 13 维带宽升级特征",
+    )
+    parser.add_argument(
+        "--hier-bw-upgrade-bias",
+        type=float,
+        default=0.5,
+        help="6 态分层门控中“带宽升级迁出机会态”初始路由偏置",
+    )
+    parser.add_argument(
+        "--hier-peer-unblock-bias",
+        type=float,
+        default=-1.0,
+        help="6 态分层门控中“同伴解堵协同让路态”初始路由偏置",
+    )
     parser.add_argument("--checkpoint-updates", type=int, nargs="*", default=None)
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args(argv)
@@ -245,6 +284,9 @@ def main(argv: list[str] | None = None) -> None:
         learning_rate=args.learning_rate,
         peer_head_lr_scale=args.peer_head_lr_scale,
         ablate_peer_opp_peer_cols=bool(args.ablate_peer_opp_peer_cols),
+        coop_hier_gating=bool(args.coop_hier_gating),
+        hier_bw_upgrade_bias=args.hier_bw_upgrade_bias,
+        hier_peer_unblock_bias=args.hier_peer_unblock_bias,
     )
     args.output_config.parent.mkdir(parents=True, exist_ok=True)
     args.output_config.write_text(
@@ -257,10 +299,12 @@ def main(argv: list[str] | None = None) -> None:
     eff_lr = patched["training"]["learning_rate"]
     eff_peer_lr = patched["training"]["actor_peer_head_lr_scale"]
     eff_abl_cols = patched["training"]["ablate_peer_opp_peer_cols"]
+    eff_hier_bias = patched["training"].get("hier_route_bias_init")
     has_hetbw = patched.get("environment", {}).get("link_bandwidth_profile") is not None
     print(
         f"[hetbw_prepare] scenario={'B_hetbw_hotspot' if has_hetbw else 'A_uniform'} "
         f"arm={args.arm} method={train_method} seed={args.seed} updates={updates} peer_dim={eff_peer_dim} "
+        f"coop_hier={bool(args.coop_hier_gating)} hier_bias={eff_hier_bias} "
         f"lr={eff_lr} peer_lr_scale={eff_peer_lr} critic_bw={eff_critic_bw} pat_exempt_proactive={eff_pat_ex} "
         f"bw_prior={eff_bw_prior} ablate_peer_cols={eff_abl_cols} "
         f"pat={args.pat_start_weight}->{args.pat_start_weight_final}@{args.pat_anneal_start_ratio} "

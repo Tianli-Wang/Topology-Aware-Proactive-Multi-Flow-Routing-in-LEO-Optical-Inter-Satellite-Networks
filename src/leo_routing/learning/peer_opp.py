@@ -34,6 +34,7 @@ from .graph import _cached_path_readiness
 LEGACY_PEER_OPP_DIM: int = 5
 PEER_OPP_DIM: int = 8
 HETBW_PEER_OPP_DIM: int = 12
+COOP_HETBW_PEER_OPP_DIM: int = 13
 CRITIC_BW_FLOW_DIM: int = 4
 
 
@@ -108,10 +109,15 @@ def compute_peer_opp_features(
     expiring_trigger_s: float = 10.0,
     out_dim: int = PEER_OPP_DIM,
 ) -> torch.Tensor:
-    """提取流 `fid` 各动作槽位的因果同伴机会成本与自身紧迫度特征，返回 `(len(options), out_dim)` FP32 张量。"""
+    """提取流 `fid` 各动作槽位的因果同伴机会成本与自身紧迫度特征，返回 `(len(options), out_dim)` FP32 张量。
+
+    当 `out_dim >= 13`（`COOP_HETBW_PEER_OPP_DIM`）时，额外追加第 13 维 `[12] bw_upgrade_gain`：
+    仅当当前流已有在服路径、无在建目标、且切换到严格提升有效速率（`> 1.01 * eff_srv`）的新路径时激活，
+    取值 `min(1.0, (eff_rate_p - eff_srv_a) / flow.rate)`；其余槽位恒为 `0.0`。
+    """
     feat_dim = int(out_dim)
-    if feat_dim <= 0 or feat_dim > HETBW_PEER_OPP_DIM:
-        raise ValueError(f"out_dim 必须位于 [1, {HETBW_PEER_OPP_DIM}]，当前为 {feat_dim}")
+    if feat_dim <= 0 or feat_dim > COOP_HETBW_PEER_OPP_DIM:
+        raise ValueError(f"out_dim 必须位于 [1, {COOP_HETBW_PEER_OPP_DIM}]，当前为 {feat_dim}")
     alloc_dim = max(PEER_OPP_DIM, feat_dim)
     num_opts = len(options)
     full = torch.zeros((num_opts, alloc_dim), dtype=torch.float32)
@@ -324,6 +330,15 @@ def compute_peer_opp_features(
         unchanged = path == flow_a.target_path or (
             path == flow_a.service_path and flow_a.target_path is None
         )
+        if (
+            feat_dim >= COOP_HETBW_PEER_OPP_DIM
+            and flow_a.service_path is not None
+            and flow_a.target_path is None
+            and not unchanged
+            and eff_rate_p > 1.01 * eff_srv_a
+        ):
+            # [12] bw_upgrade_gain：降速在服流切至更高有效交付速率路径时的严格因果带宽收益占比
+            full[idx, 12] = min(1.0, (eff_rate_p - eff_srv_a) / req_rate_a)
         if unchanged:
             added_edges_a: set = set()
             added_term_owner: dict[tuple[int, int], object] = {}

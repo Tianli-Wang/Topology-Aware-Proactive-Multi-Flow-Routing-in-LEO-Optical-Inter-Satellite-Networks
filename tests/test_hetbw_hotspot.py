@@ -29,9 +29,14 @@ from leo_routing.learning.batching import (
     is_trainable_actor_sample,
 )
 from leo_routing.learning.graph import build_hetero_graph
-from leo_routing.learning.hetero_model import PEER_OPP_PEER_COLS, build_actor_critic
+from leo_routing.learning.hetero_model import (
+    PEER_OPP_PEER_COLS,
+    apply_peer_and_hierarchical_logits,
+    build_actor_critic,
+)
 from leo_routing.learning.parallel import _actor_groups, apply_training_shaping_weights, build_env_from_raw
 from leo_routing.learning.peer_opp import (
+    COOP_HETBW_PEER_OPP_DIM,
     CRITIC_BW_FLOW_DIM,
     HETBW_PEER_OPP_DIM,
     PEER_OPP_DIM,
@@ -583,4 +588,140 @@ def test_actor_peer_head_lr_scale_and_zero_peer_col_leak(tmp_path: Path):
     )
     loaded = load_policy(ckpt_p, deterministic=True, device="cpu")
     assert loaded.model.ablate_peer_opp_peer_cols is True
+
+
+def test_coop_hier_gating_6regimes_13dim_and_roundtrip(tmp_path: Path):
+    """验证第 13 维 bw_upgrade_gain、6 态协同分层门控映射、零同伴泄漏与检查点往返。"""
+    # 1) 验证 compute_peer_opp_features(..., out_dim=13) 对降速大象流扩带宽候选精确给出 0.8
+    e_narrow = Edge(0, 3, 1, 2)
+    e_wide = Edge(0, 0, 1, 1)
+    geom = _BottleneckTestGeometry((e_narrow, e_wide), planes=8, sats_per_plane=4)
+    cfg = EnvConfig(
+        delta_t=1.0,
+        pat_duration=0.0,
+        event_driven=True,
+        pat_mode="deterministic",
+        max_paths=4,
+        link_bandwidth_profile={
+            "intra_plane_bps": 2_000_000.0,
+            "inter_plane_bps": 1_000_000.0,
+            "edge_overrides": {f"{e_narrow.i}:{e_narrow.k}-{e_narrow.j}:{e_narrow.m}": 400_000.0},
+        },
+    )
+    f_ele = Flow(0, 0, 1, 0.0, 20_000_000.0, 20_000_000.0, 2_000_000.0)
+    env = RoutingEnv(cfg, geom, ScriptedTraffic([f_ele]))
+    env.step({0: Action.route((e_narrow,))}, order=(0,))
+    snap = btrdr_candidate_snapshot(env.observe(), use_lookahead=True)
+    opts = [Action.keep(), Action.route((e_narrow,)), Action.route((e_wide,))]
+    vflags = env.can_preview_actions(snap, 0, opts)
+    feats13 = compute_peer_opp_features(env, snap, 0, opts, vflags, out_dim=COOP_HETBW_PEER_OPP_DIM)
+    assert feats13.shape == (3, 13)
+    assert float(feats13[0, 12]) == pytest.approx(0.0)
+    assert float(feats13[1, 12]) == pytest.approx(0.0)
+    assert float(feats13[2, 12]) == pytest.approx(0.8)
+
+    # 2) 验证 6 态 _apply_action_logit_residuals 分别命中全部 0..5 状态并施加精确偏置
+    biases = (-3.5, 3.0, 2.0, -2.5, 0.5, -1.0)
+    model = build_actor_critic(
+        "r3_hetero",
+        16,
+        enable_peer_opp_head=True,
+        peer_opp_dim=13,
+        enable_hierarchical_head=True,
+        hier_route_bias_init=biases,
+        peer_opp_bw_prior_scale=0.0,
+    ).eval()
+    assert model.actor_hier_route_bias is not None and model.actor_hier_route_bias.numel() == 6
+
+    logits = torch.zeros((3,), dtype=torch.float32)
+    mask = torch.tensor([True, True, True], dtype=torch.bool)
+    shift_expected = lambda r: biases[r] - math.log(2.0)
+
+    def mk_flow(has_srv: float, has_tar: float) -> torch.Tensor:
+        xf = torch.zeros((20,), dtype=torch.float32)
+        xf[5] = has_srv
+        xf[7] = has_tar
+        return xf
+
+    def mk_peer(exp_flag: float = 0.0, unblock_val: float = 0.0, upg_val: float = 0.0) -> torch.Tensor:
+        pt = torch.zeros((3, 13), dtype=torch.float32)
+        pt[1, 5] = exp_flag
+        pt[1, 7] = unblock_val
+        pt[2, 12] = upg_val
+        return pt
+
+    cases = [
+        (0, mk_flow(1.0, 0.0), mk_peer(0.0, 0.0, 0.0)),
+        (1, mk_flow(1.0, 0.0), mk_peer(1.0, 1.0, 1.0)),  # 临期优先于扩带宽与让路
+        (2, mk_flow(0.0, 0.0), mk_peer(0.0, 0.0, 1.0)),  # 待入网优先
+        (3, mk_flow(1.0, 1.0), mk_peer(0.0, 0.0, 1.0)),  # 在建优先
+        (4, mk_flow(1.0, 0.0), mk_peer(0.0, 1.0, 0.5)),  # 扩带宽优先于解堵让路
+        (5, mk_flow(1.0, 0.0), mk_peer(0.0, 0.69, 0.0)), # 纯非临期同伴解堵让路态
+    ]
+    for expected_regime, xf, pt in cases:
+        with torch.no_grad():
+            out_l = apply_peer_and_hierarchical_logits(
+                model, logits, mask, has_cancel=False, peer_opp_features=pt, flow_feat=xf
+            )
+        assert float(out_l[0]) == pytest.approx(0.0, abs=1e-6)
+        assert float(out_l[1]) == pytest.approx(shift_expected(expected_regime), abs=1e-5)
+        assert float(out_l[2]) == pytest.approx(shift_expected(expected_regime), abs=1e-5)
+
+    # 3) 验证同伴消融开关下，[7] 同伴解堵列不得触发 regime 5（零同伴泄漏），而 [12] 仍正常触发 regime 4
+    model_abl = build_actor_critic(
+        "r3_hetero",
+        16,
+        ablate_share=True,
+        ablate_port=True,
+        enable_peer_opp_head=True,
+        peer_opp_dim=13,
+        enable_hierarchical_head=True,
+        hier_route_bias_init=biases,
+        ablate_peer_opp_peer_cols=True,
+    ).eval()
+    with torch.no_grad():
+        out_r0 = apply_peer_and_hierarchical_logits(
+            model_abl, logits, mask, has_cancel=False, peer_opp_features=mk_peer(0.0, 0.0, 0.0), flow_feat=mk_flow(1.0, 0.0)
+        )
+        out_r5_blocked = apply_peer_and_hierarchical_logits(
+            model_abl, logits, mask, has_cancel=False, peer_opp_features=mk_peer(0.0, 1.0, 0.0), flow_feat=mk_flow(1.0, 0.0)
+        )
+        assert torch.allclose(out_r0, out_r5_blocked)
+        out_r4_allowed = apply_peer_and_hierarchical_logits(
+            model_abl, logits, mask, has_cancel=False, peer_opp_features=mk_peer(0.0, 0.0, 0.5), flow_feat=mk_flow(1.0, 0.0)
+        )
+    assert float(out_r4_allowed[1]) == pytest.approx(shift_expected(4), abs=1e-5)
+
+    # 4) 验证 train_config 构建开关及 checkpoint 保存/加载往返一致
+    raw_b = json.loads((ROOT / "configs" / "v12_phase3_mega_hotspot_hetbw.json").read_text(encoding="utf-8-sig"))
+    cfg_default = build_hetbw_train_config(raw_b, "t2_hier_anneal")
+    assert cfg_default["training"]["peer_opp_dim"] == 12
+    assert len(cfg_default["training"]["hier_route_bias_init"]) == 4
+    cfg_coop = build_hetbw_train_config(raw_b, "t2_hier_anneal", coop_hier_gating=True, hier_expiring_bias=3.0)
+    assert cfg_coop["training"]["peer_opp_dim"] == 13
+    assert cfg_coop["training"]["hier_route_bias_init"] == [-3.5, 3.0, 2.0, -2.5, 0.5, -1.0]
+
+    tr_cfg = TrainConfig(
+        arch="r3_hetero",
+        hidden_dim=16,
+        enable_peer_opp_head=True,
+        peer_opp_dim=13,
+        enable_hierarchical_head=True,
+        hier_route_bias_init=biases,
+        peer_opp_bw_prior_scale=1.0,
+    )
+    ckpt_path = tmp_path / "coop6_ckpt.pt"
+    torch.save(
+        {
+            "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "config": asdict(tr_cfg),
+            "allow_rejection": False,
+        },
+        ckpt_path,
+    )
+    loaded = load_policy(ckpt_path, deterministic=True, device="cpu")
+    assert loaded.model.peer_opp_dim == 13
+    assert loaded.model.actor_hier_route_bias is not None
+    assert loaded.model.actor_hier_route_bias.detach().tolist() == pytest.approx(list(biases))
+
 
