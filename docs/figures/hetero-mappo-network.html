@@ -10,20 +10,76 @@ header strong{font-size:17px;margin-right:auto}button{font:inherit;color:inherit
 button:hover,button:focus{color:#055eac;background:#edf6ff}#view{overflow:auto;flex:1;touch-action:none;cursor:grab}body{display:flex;flex-direction:column;height:100dvh}
 #map{display:block;margin:auto;box-shadow:0 3px 18px #32495f22;background:white}
 footer{border-top:1px solid #cad4dd;line-height:1.6}#info{flex:1;min-width:240px}#zoom{min-width:48px;text-align:center}
+#demo,#next{background:#105b94;color:white;border-color:#105b94;font-weight:600}
+main{display:flex;flex:1;min-height:0}#lesson{width:365px;max-width:40vw;display:flex;flex-direction:column;min-height:0;background:white;border-left:1px solid #cbd8e4}
+#lesson[hidden], [hidden]{display:none!important}
+#lesson nav,#lesson article,#lesson section{padding:14px 17px}#lesson article{overflow:auto;flex:1;line-height:1.55}
+#lesson nav{border-bottom:1px solid #dde5ed}#lesson section{border-top:1px solid #dde5ed}
+#lesson select{width:100%;font:inherit;padding:7px;border-radius:6px;border:1px solid #bbccde;color:inherit;background:white}
+#lesson h2{font-size:20px;margin:0 0 8px;line-height:1.4}#lesson p{margin:5px 0 8px}
+#lesson small{font-size:12px;color:#51697e}#lesson progress{accent-color:#137d73;width:100%;height:7px;display:block;margin:9px 0}
+#lesson .row{display:flex;align-items:center;gap:6px;justify-content:space-between}
+#lesson button:disabled{opacity:.45;cursor:default}#lesson .row button{flex:1}
+#lesson #shape{color:#135e9a;font-weight:600}#lesson #math{font:14px/1.55 Consolas,"Microsoft YaHei",sans-serif;white-space:pre-line;background:#eff5fa;padding:9px;border-radius:6px}
+#lesson #out{border-left:3px solid #148268;color:#115d50;padding-left:10px}
+#compare{display:grid;grid-template-columns:1fr 1fr;gap:12px;font-size:13px;color:#33526b;font-variant-numeric:tabular-nums}#compare .bar{flex:1;height:9px;border-radius:4px;background:#e5edf5;overflow:hidden}#compare .bar i{display:block;height:100%;background:#2775ae}#compare .row{margin:4px 0}#compare .row span{width:33px}#compare .row b{width:48px;text-align:right}
+#compare strong{font-size:12px}#compare .row{gap:3px}#compare>div:only-child{grid-column:1/-1}
+#lesson #units{font-variant-numeric:tabular-nums;font-size:13px;color:#405771;overflow-wrap:anywhere}
+#lesson #phase button{font-size:13px;padding:4px}#phase .on{background:#fff2d5;color:#7c4400;border-color:#ce8c29}
+#case{display:block;width:100%;max-height:102px;margin:0 auto}#lesson #status{font-size:13px;color:#51697e;margin:0 0 8px}
+#lesson .footnote{display:block;margin-top:10px}#lesson #stepnum{font-weight:600;color:#196793}
+@media(max-width:800px){main{flex-direction:column}#lesson{width:100%;max-width:none;height:54%;border-top:1px solid #bbcbd8}#lesson nav,#lesson article,#lesson section{padding:7px 12px}header,footer{padding:6px;font-size:12px;gap:4px}header strong{font-size:14px}button{padding:5px 7px}body.playing footer,body.playing header button:not(#demo):not(#plus):not(#minus){display:none}#lesson h2{font-size:17px}#case{max-height:95px}#lesson .footnote{margin-top:3px}}
+@media print{#lesson{display:none}main{display:block}}
 @page{size:A2 landscape;margin:7mm}@media print{header,footer{display:none}body,#view{height:auto;overflow:visible;background:white}#map{height:402mm!important;width:auto!important;box-shadow:none}}
 </style>
 <header><strong>Hetero-MAPPO　网络全图</strong>
-<button id="fit">全图</button><button id="enc">图编码器</button><button id="actor">Actor</button><button id="critic">Critic</button>
+<button id="demo">逐步演示</button><button id="fit">全图</button><button id="enc">图编码器</button><button id="actor">Actor</button><button id="critic">Critic</button>
 <button id="minus" aria-label="缩小">−</button><span id="zoom"></span><button id="plus" aria-label="放大">＋</button><button id="save">导出 SVG</button></header>
-<div id="view"><svg id="map" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2520 2010" aria-label="Hetero-MAPPO 策略与价值网络神经元结构图">
+<main><div id="view"><svg id="map" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2520 2010" aria-label="Hetero-MAPPO 策略与价值网络神经元结构图">
 <style>
 text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#193249;text-anchor:middle}
 .module{cursor:pointer}.module:hover .plate,.module:focus .plate,.chosen .plate{stroke:#e57624;stroke-width:3}
+.playing .module{transition:none}.off{opacity:.19}.near{opacity:.68}.focus .plate{stroke-width:3.5;fill:#fffef7}
+.pulse{stroke:#087d88;stroke-width:3.3;opacity:1;stroke-dasharray:10 4;animation:flow 1.2s linear infinite}
+@keyframes flow{to{stroke-dashoffset:-28}}@media(prefers-reduced-motion:reduce){.pulse{animation:none}}
+circle.lit,.selectedGate{fill:#ffe08a;stroke:#ae5900;stroke-width:2.4}line.lit{stroke:#c76b0a;stroke-width:1.9;opacity:1}
 .dim{opacity:.13}.link,.module{transition:opacity .12s}
 </style>
 <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#59728b"/></marker></defs>
 </svg></div>
+<aside id="lesson" aria-label="分步演示" hidden>
+<nav>
+<div class="row"><strong>场景 B　两流竞争同一终端</strong><span id="stepnum"></span></div>
+<progress id="progress"></progress>
+<select id="jump" aria-label="跳到演示步骤"></select>
+</nav>
+<article>
+<svg id="case" viewBox="0 0 320 118" aria-label="甲的 P 和乙的 R 争用终端 T，甲的 Q 使用独立终端 U">
+<g fill="none" stroke-width="2.6" stroke-linecap="round">
+<path id="pPath" d="M53 31 L146 54" stroke="#b56517"/>
+<path id="rPath" d="M53 89 L146 66" stroke="#13766b"/>
+<path id="qPath" d="M53 22 Q150 -9 249 23" stroke="#1768b1"/>
+</g>
+<g font-family="Microsoft YaHei,sans-serif" font-size="13" fill="#1b3950" text-anchor="middle">
+<circle cx="33" cy="26" r="19" fill="#e2effc"/><text x="33" y="31">甲</text>
+<circle cx="33" cy="93" r="19" fill="#dcf4ef"/><text x="33" y="98">乙</text>
+<circle cx="166" cy="60" r="20" stroke="#bd7724" fill="#fff2da"/><text x="166" y="65">T</text>
+<circle cx="269" cy="26" r="19" stroke="#306ba6" fill="#edf6ff"/><text x="269" y="31">U</text>
+<text x="86" y="62">P · 2</text><text x="98" y="98">R · 2</text><text x="164" y="26">Q · 1</text>
+<text id="resource" x="242" y="68">T 只能选一个方向</text><text x="251" y="106" fill="#60768a" font-size="12">瓶颈速率 · Mbps</text>
+</g></svg>
+<p id="status"></p>
+<div aria-live="polite"><h2 id="stepTitle"></h2><div id="shape"></div><p id="explain"></p><p id="math"></p><p id="out"></p></div>
+<div id="phase" class="row"><button>输入层</button><button>隐藏层</button><button>输出层</button></div>
+<p id="units"></p><div id="compare" hidden></div>
+</article>
+<section>
+<div class="row"><button id="prev">上一步</button><button id="auto">自动播放</button><button id="next">下一步</button></div>
+<small class="footnote">教学前向 · 合成输入，随机种子 17，手设受困权重 −1.2。非训练结果。← → 翻步，Esc 退出。</small>
+</section>
+</aside></main>
 <footer><button id="reset">清除高亮</button><div id="info" aria-live="polite"></div></footer>
+<script id="example" type="application/json">{"layers":{"vedge":[[1.0,0.0,0.0,0.0,0.0],[-0.10081055015325546,-0.10716109722852707,0.8114136457443237,1.1753758192062378,0.34447306394577026],[1.4698011875152588,0.854134202003479,-0.44602882862091064,-0.8367908596992493,1.7416167259216309]],"vp0":[[0.10000000149011612,0.10000000149011612,0.0033400000538676977,0.0,0.0],[1.447195053100586,-0.048173774033784866,-0.011931014247238636,-0.08901158720254898,-0.27411603927612305],[0.7676063776016235,-1.1363446712493896,-2.2598602771759033,-0.3936294615268707,-1.0167890787124634]],"vflow":[[1.0,0.6796184182167053,2.7725887298583984,0.0,1.0],[-0.11034049093723297,0.25043296813964844,0.31980955600738525,-0.03804340958595276,0.725544273853302],[1.4528237581253052,-0.9822413921356201,-0.7550454139709473,0.7410156726837158,0.7886921167373657]],"vz":[[0.5864459872245789,-1.207378625869751,-2.26590895652771,-0.5076227784156799,-1.094738245010376],[0.2742408514022827,0.8154019117355347,-0.025172948837280273,-0.2427300065755844,1.9505093097686768],[0.8692060708999634,1.4161959886550903,3.066898822784424,0.8378840088844299,-1.2778844833374023]],"vrel":[[1.2141327857971191,-0.7114295959472656,-0.5317711234092712,0.6512604355812073,0.6889612674713135],[-0.01517497655004263,-0.20577959716320038,0.800516664981842,0.3933526277542114,-0.11746614426374435],[0.22435736656188965,0.29574698209762573,-1.6152918338775635,0.45104020833969116,0.5478411316871643]],"vshare":[[0.5092934370040894,0.8094279766082764,0.6830722689628601,0.6041131019592285,-0.37580591440200806],[-0.04541854187846184,0.35499686002731323,-0.14042465388774872,-0.011768817901611328,-0.1572214514017105],[0.8396435976028442,-0.3382272720336914,2.3532907962799072,1.6651263236999512,-1.6483652591705322]],"vport":[[0.5092934370040894,0.8094279766082764,0.6830722689628601,0.6041131019592285,-0.37580591440200806],[-0.21265216171741486,0.8916217684745789,1.7468496561050415,-0.03958086296916008,-0.023268749937415123],[-0.16207355260849,2.2178478240966797,-0.7253344655036926,0.44509196281433105,0.6007139086723328]],"vres":[[1.0,0.0,0.0,0.0,0.0],[-0.028621090576052666,-0.05997437238693237,0.0963962972164154,0.4728337526321411,1.6127996444702148],[0.2180340588092804,1.4653302431106567,-0.38836055994033813,2.3003315925598145,-1.9816200733184814]],"vpath":[[0.5864459872245789,-1.207378625869751,-2.26590895652771,-0.5076227784156799,-1.094738245010376],[-0.1458989530801773,-0.017015600576996803,-0.23592518270015717,-0.0530826710164547,0.5588536262512207],[1.5640441179275513,-0.7861274480819702,-0.30518805980682373,-2.3986563682556152,1.877382755279541]],"globalH":[[1.2618062496185303,-0.872822105884552,-0.4347080886363983,0.4012470841407776,0.6884264945983887],[-0.006765753962099552,0.48744693398475647,0.33730366826057434,0.6638500094413757,0.9605697393417358],[0.38173186779022217]],"self":[[1.2141327857971191,-0.7114295959472656,-0.5317711234092712,0.6512604355812073,0.6889612674713135],[0.8311377167701721,-0.06190875917673111,0.5380264520645142,0.15471160411834717,-0.03580206260085106],[0.03912914916872978]],"bwH":[[0.0,2.7725887298583984,0.0,1.0],[-0.14272798597812653,0.44755518436431885,-0.049506016075611115,0.057599663734436035,-0.0599525049328804],[0.0]],"comp":[[1.3715895414352417,-0.518833339214325,-1.4091484546661377,-1.1535996198654175,0.5326994061470032],[0.5446626543998718,-0.11718082427978516,0.018235478550195694,0.5424250960350037,0.09980512410402298],[-0.0003269915468990803]],"aedge":[[1.0,0.0,0.0,0.0,0.0],[0.2243531495332718,-0.060951124876737595,0.6328460574150085,-0.020764539018273354,1.0062958002090454],[1.2241370677947998,0.08112019300460815,-0.7708311080932617,0.24840787053108215,-0.48472756147384644]],"ap0":[[0.10000000149011612,0.10000000149011612,0.0033400000538676977,0.0,0.0],[0.5400823354721069,-0.11497737467288971,-0.06466665118932724,1.298642635345459,-0.04852614179253578],[-1.6915161609649658,0.07350616902112961,1.1427359580993652,-0.46047449111938477,-0.70559161901474]],"aflow":[[1.0,0.6796184182167053,2.7725887298583984,0.0,1.0],[1.0805273056030273,0.04077482223510742,2.012875556945801,-0.2774377763271332,-0.14132218062877655],[2.6698975563049316,-0.9296011924743652,0.20140230655670166,0.7098307609558105,-1.5835285186767578]],"az":[[-2.0849504470825195,-0.0011338063050061464,1.2612179517745972,-0.6315609216690063,-0.9209505319595337],[0.5167640447616577,0.3020718991756439,-0.037856098264455795,0.4014472961425781,0.07473963499069214],[1.1268253326416016,0.1267845630645752,0.44479140639305115,0.1380893886089325,-2.0135104656219482]],"arel":[[1.695838451385498,-0.419878751039505,0.24490369856357574,0.5437483191490173,-0.8042448163032532],[-0.11328928917646408,-0.11019988358020782,-0.05467572808265686,2.968717336654663,1.758821725845337],[0.4801619052886963,-1.6759202480316162,1.3731032609939575,-3.811248779296875,1.3036712408065796]],"ashare":[[0.7426378130912781,-0.7170749306678772,0.840182900428772,-1.6994397640228271,-0.32889875769615173],[1.6121973991394043,1.1367835998535156,-0.061725497245788574,3.629023551940918,-0.11074038594961166],[-1.7128918170928955,3.737501859664917,2.6912736892700195,-1.519728422164917,-0.10598844289779663]],"aport":[[0.7426378130912781,-0.7170749306678772,0.840182900428772,-1.6994397640228271,-0.32889875769615173],[0.09376917779445648,-0.014984220266342163,-0.3407483994960785,0.6502683162689209,-0.09189765900373459],[-0.6995255351066589,-1.2680683135986328,-1.3458280563354492,-0.2726384401321411,-0.7153198719024658]],"ares":[[1.0,0.0,0.0,0.0,0.0],[0.636127233505249,-0.17636919021606445,0.6358810663223267,-0.0555703304708004,0.012875944375991821],[0.3249460756778717,1.9989211559295654,-0.5640386939048767,-0.7617661356925964,-0.33268415927886963]],"apath":[[-2.0849504470825195,-0.0011338063050061464,1.2612179517745972,-0.6315609216690063,-0.9209505319595337],[0.992151141166687,0.41295960545539856,-0.13252216577529907,-0.1755693405866623,0.7837744951248169],[-0.6931580305099487,0.6944717168807983,-0.9225316047668457,1.4137787818908691,-2.3429741859436035]],"base":[[1.6958332061767578,-0.41987746953964233,0.24490290880203247,0.5437465906143188,-0.8042423725128174],[-0.007034278009086847,-0.008283435367047787,-0.06487567722797394,-0.04346410185098648,1.053245186805725],[-0.11769606173038483]],"project":[[1.695838451385498,-0.419878751039505,0.24490369856357574,0.5437483191490173,-0.8042448163032532],[1.9884893894195557,0.34410858154296875,-0.034537266939878464,-0.11696843057870865,-0.012003088369965553],[-1.8210759162902832,-1.0717829465866089,0.37059199810028076,0.8765995502471924,1.0585622787475586]],"context":[[0.0,0.0,0.0,0.0,0.0],[0.2605888247489929,0.7559422850608826,0.7742056846618652,0.4366079568862915,-0.04329325631260872],[-0.6326684355735779]],"peerMLP":[[0.0,2.890371799468994,1.0,1.0,1.0],[1.1012574434280396,-0.04480506107211113,-0.354745477437973,-0.15545319020748138,-0.27093881368637085],[0.0]],"score":[[],[-0.6581313610076904,0.9888845086097717,0.8907539248466492,0.24860596656799316,-0.05463552102446556],[-0.5707058906555176]]},"values":{"globalH":[0.38173186779022217],"self":[0.03912914916872978,0.02203514613211155],"bwH":[0.0,0.0],"comp":[-0.0003269915468990803,0.0033705690875649452]},"total":0.4459397494792938,"steps":[{"raw":[-1.0567773580551147,-0.5707058906555176,-0.6010952591896057],"delta":[0.0,-0.7000000476837158,0.5],"scores":[-1.0567773580551147,0.03614687919616699,1.2057576179504395],"prob":[0.07358136028051376,0.21949206292629242,0.7069265842437744]},{"raw":[-0.9225761890411377,-0.4524972140789032],"delta":[0.0,0.5],"scores":[-0.9225761890411377,2.0475027561187744],"prob":[0.04879606142640114,0.9512040019035339]}]}</script>
 <script>
 'use strict';
 // 所有位置使用图纸坐标。缩放只改变画布的显示尺寸，下载时仍保留全部矢量细节。
@@ -52,6 +108,29 @@ text(267,121,'Actor　逐流决策   /   227,385 参数',27,blue,700)
 text(1715,121,'Critic　全网估值   /   147,044 参数',27,green,700)
 text(1170,119,'轮内更新快照  ·  所有流共用策略',19,blue)
 text(2280,119,'轮首完整快照  ·  每轮一个价值',19,green)
+// 分框与连线分层绘制。每个框的标签放在模块间的留白中，不改变节点坐标或前向逻辑。
+const boxes=el('g')
+function box(x,y,w,h,label,c,tx,ty){
+ const r=rect(x,y,w,h,c,c,17,boxes)
+ r.setAttribute('fill-opacity','.029');r.setAttribute('stroke-opacity','.5')
+ const width=label.length*16+20
+ rect(tx-width/2,ty-17,width,25,'white',c,6,boxes)
+ text(tx,ty+1,label,15,c,700,boxes)
+}
+for(const [o,c] of [[20,blue],[1450,green]]){
+ box(o+16,1818,1012,68,'输入特征',c,o+647,1886)
+ box(o+16,1476,1012,324,'初始编码',c,o+643,1582)
+ box(o+310,1218,454,242,'需求构造',c,o+365,1265)
+ box(o+310,900,678,307,'双通路竞争',c,o+881,940)
+ box(o+76,649,565,242,'路径回融',c,o+486,725)
+}
+box(30,340,930,298,'动作打分',blue,180,529)
+box(76,128,891,183,'策略输出',blue,221,174)
+box(1071,1334,336,560,'动作特征',gold,1140,1520)
+box(1015,749,397,430,'同伴修正',gold,1213,932)
+box(1044,353,367,320,'六态门控',purple,1110,354)
+box(1458,134,1030,194,'价值合成',green,1615,192)
+box(1458,333,1030,303,'价值读出',green,1718,539)
 const wires=el('g'),parts=el('g')
 // 圆点之间画出所示单元的稠密连接。标量输出只画一个圆，省略的通道由右侧维度标注。
 function neurons(g,x,y,dims,c){
@@ -60,9 +139,9 @@ function neurons(g,x,y,dims,c){
   return Array.from({length:n},(_,j)=>[x-16+(j-(n-1)/2)*25,y+42-i*31])
  })
  rows.forEach((row,i)=>{if(i)for(const a of rows[i-1])for(const b of row)
-  el('line',{x1:a[0],y1:a[1],x2:b[0],y2:b[1],stroke:'#8296aa','stroke-width':1.1,opacity:.75},g)})
+  el('line',{'data-row':i,x1:a[0],y1:a[1],x2:b[0],y2:b[1],stroke:'#8296aa','stroke-width':1.1,opacity:.75},g)})
  rows.forEach((row,i)=>{
-  for(const [u,v] of row)dot(u,v,6.7,i===0?gray:i===1?c:green,i===0?'white':i===1?'#e1effa':'#e0f5e5',g)
+  for(const [u,v] of row){dot(u,v,6.7,i===0?gray:i===1?c:green,i===0?'white':i===1?'#e1effa':'#e0f5e5',g);g.lastElementChild.dataset.row=i}
   text(x+64,row[0][1]+5,dims[i],15,gray,600,g)
  })
 }
@@ -75,7 +154,8 @@ function add(id,x,y,title,sub,desc,c=blue,w=188,dims=null){
  if(dims)neurons(g,x,y,dims,c)
  else if(sub)text(x,y+19,sub,15,gray,500,g)
  el('title',{},g).textContent=desc
- g.onclick=()=>trace(id);g.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();trace(id)}}
+ g.onclick=()=>{if(current<0)trace(id);else{pause();if(steps[current].ids.includes(id)&&demo.layers[id]){inspect=id;phase(activeLayer)}$('info').textContent=title+'　'+desc}}
+ g.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();g.onclick()}}
 }
 function net(id,x,y,title,dims,desc,c=blue){add(id,x,y,title,'',dims.join(' → ')+'。'+desc,c,184,dims)}
 // 默认自下向上，从输出边界连到下一个输入边界。中间转折点为跳连和跨层信号保留走线空间。
@@ -221,7 +301,6 @@ V('sumV',1834,262,'逐流相加，再对全部流求和','Σᵢ (自身ᵢ ＋ �
 wire('self','sumV');wire('comp','sumV');wire('bwH','sumV')
 V('value',2075,171,'V(S)  ·  1 个标量','全局基值 ＋ 逐流总和','每个决策轮开始时估计全网价值。训练用于优势和回报计算，不作为 Actor 的输入。',316)
 wire('sumV','value');wire('globalH','value',[[2358,241],[2177,241]])
-// 在空白区展开三个池化器共用的结构说明。各个池化器具有相同形状和独立参数。
 // 图例并排标注各分支的视觉编码。
 text(278,1954,'输入层  /  物理观测与关联特征',23,gray,700)
 text(918,1954,'蓝色  Actor　　 绿色  Critic　　 橙色  同伴修正　　 紫色  状态门控',20)
@@ -241,7 +320,7 @@ function trace(id){
  for(const l of links)l.line.classList.toggle('dim',!!id&&!used.has(l))
  $('info').textContent=id?nodes.get(id).title+'　'+nodes.get(id).desc:hint
 }
-$('reset').onclick=()=>trace(null);trace(null)
+$('reset').onclick=()=>current>=0?exitDemo():trace(null);trace(null)
 let scale=1,mode='fit'
 function size(z){scale=Math.max(.11,Math.min(3.5,z));map.style.width=W*scale+'px';map.style.height=H*scale+'px';$('zoom').textContent=Math.round(100*scale)+'%'}
 function frame(k){
@@ -268,13 +347,231 @@ view.onpointermove=e=>{if(!drag)return
 view.onpointerup=view.onpointercancel=()=>{drag=null}
 view.addEventListener('click',e=>{if(moved&&e.detail)e.stopPropagation();else if(!e.target.closest('.module'))trace(null)},true)
 view.ondblclick=e=>{if(!e.target.closest('.module'))frame('fit')}
-window.onresize=()=>{if(mode)frame(mode)}
-window.onkeydown=e=>{if(e.key==='Escape')trace(null)}
+// 从项目模型导出的数值随页面保存；翻页和回退只读缓存，不采样新权重或修改环境。
+const demo=JSON.parse($('example').textContent),[A,B]=demo.steps,val=demo.values
+const fmt=x=>x.toFixed(4),pct=x=>(x*100).toFixed(2)+'%',pair=xs=>xs.map(fmt).join(' / ')
+const steps=[]
+function step(ids,title,shape,explain,math,out,scene=0){
+ steps.push({ids:ids.split(' '),title,shape,explain,math,out,scene})
+}
+step('af ap ape ad ae at','谁在争用终端 T？','2 条流 × 20 维 · 3 条路径 × 18 维',
+ '甲是小流，乙是大流，都在等待接入。甲可走 P 或 Q，乙只有 R。P 和 R 需要 T 指向不同卫星，即使链路还有空槽也不能同时建链。',
+ '甲  12 Mbit ÷ 0.8 Mbps = 15 s\n乙  50 Mbit ÷ 2 Mbps = 25 s',
+ '只保留三条路径的关键一跳。假设就绪均需 2 秒，甲先决策。Critic 会先读取这个轮首快照，最后再展开估值。')
+step('ap0 aedge','将路径和边分别编码','路径 18 → 64 → 64 · 边 18 → 64 → 64',
+ '每个圆代表一个通道。第一层把原始特征加权求和，再给负值乘 0.1。第二层重新组合，随后按行归一化。下方可分层查看抽样数值。',
+ 'h = LeakyReLU(W₁x + b₁)\nP₀ = LN(W₂h + b₂)',
+ '得到 3 × 64 的初始路径表示。Actor 也计算边编码，但后续竞争模块直接读取 18 维原始边。')
+step('aalt aflow aF','把备选路径汇入业务流','候选池 64 ＋ 流 20 → 84 → 64 → 64',
+ '甲汇聚 P 和 Q，乙只有 R。多条候选时，均值加上由最大值、注意力加权值与均值之差产生的修正。单条候选直接取自身。',
+ '注意力 64 → 1，组内 Softmax\n残差 128 → 64 → 64\nF = LN(φf([流, 候选池]))',
+ '每条流得到 64 维 F，后面同时送往路径更新和动作打分。')
+step('az','描述候选经过某条边的需求','64 ＋ 64 ＋ 18 ＋ 4 = 150 → 64 → 64',
+ '将初始路径、所属流、物理边和路径上的位置拼接。P 和 R 分别绑定不同物理边。',
+ 'z候选 = Pool(φz([P₀, F, 边, 位置]))',
+ '按流与物理边的组合聚合。此例每个组合只有一个候选。')
+step('arel asum','合并候选需求和已有占用','64 ＋ 18 ＋ 6 = 88 → 64 → 64',
+ '另一条支路单独读取流、边和 6 维需求关系。两条流尚未持有边，但都有候选使用需求。',
+ 'z = LN(z候选 + φd([F, 边, 关系]))',
+ '两个 64 维向量逐项相加，维度保持 64。')
+step('ashare','检查同边共享','64 ＋ 18 = 82 → 64 → 64',
+ '先对每个需求产生消息，再按物理边分组排除自己。P 和 R 是两条不同的边，所以这一路找不到对方。',
+ '同边竞争流数 = 0\n共享聚合向量 = 0₆₄',
+ '神经元可输出非零消息，但没有其他流的消息可聚合。')
+step('aport acount','找到同一终端的异向争用','64 ＋ 18 ＋ 7 = 89 → 64 → 64',
+ '检查边的两端，排除同流及同边消息。P 的终端 T 上还有乙的 R，而 Q 使用独立的 U。',
+ 'P 的异向竞争流数 = 1\nQ 的异向竞争流数 = 0',
+ '端口通路识别出 P 和 R 的冲突。选择 Q 可避开这次竞争。')
+step('ares','合并两类竞争信号','18 ＋ 64 ＋ 64 ＋ 2 = 148 → 64 → 64',
+ '原始边、两类消息均值和两路竞争流数一起输入。对计数取 log(1+n)，让网络区分竞争规模。',
+ 'P 的计数特征 = [0, ln 2]\nQ 的计数特征 = [0, 0]',
+ '每个流–边组合得到 64 维资源上下文。')
+step('ahop apath afinal','把竞争信息送回路径','64 × 3 = 192 → 64 → 64',
+ '先沿整条路径汇聚逐跳资源信息，再拼上初始路径和所属流。保留原始路径表示作为残差。',
+ 'P最终 = LN(P₀ + φp([P₀, F, 逐跳池]))',
+ '三条路径各获得 64 维表示。甲的动作头只比较 P 与 Q。')
+step('ctx base context project','计算甲继续等待的分数','基础 64 → 64 → 1 · 上下文 192 → 64 → 1',
+ '甲没有在服和在建路径，两组上下文均为零。第三组汇聚可行候选。把三组与 F 拼接，投影为虚拟动作，再送入共享打分器。',
+ '虚拟动作 256 → 64 → 64\nKEEP = 基础 + 上下文 + α × 虚拟分\n'+fmt(demo.layers.base[2][0])+' + ('+fmt(demo.layers.context[2][0])+') + ('+fmt(A.raw[0]-demo.layers.base[2][0]-demo.layers.context[2][0])+')',
+ 'KEEP 表示继续等待。没有正在建立的目标，CANCEL 无动作槽。')
+step('scin score keep','比较 KEEP、P 与 Q 的基础分','两路 64 各自投影 → 相加 → 64 → 1',
+ '对流和路径分别归一化、投影，再相加、归一化并通过 tanh。虚拟动作也使用同一个打分器。下方展示 P 的打分。',
+ 'KEEP  '+fmt(A.raw[0])+'\nP / Q  '+pair(A.raw.slice(1)),
+ '只看路径基础分，甲稍微偏向占用 T 的 P。')
+step('peerIn peerVec','如果甲占用 T，乙会怎样？','每个动作 13 维 · 前 8 维加 5 个带宽特征',
+ '甲使用 P 或 Q 都能达到 0.8 Mbps。若占用 T，乙会丢失唯一候选。用预计建链时间加传输时间估算资源占用。',
+ 'P  预计占用 2 + 15 = 17 s\n同伴延迟特征 ln(1+17) ≈ 2.890\n候选损失比例 / 受困流数  P 1/1，Q 0/0',
+ 'P 的受困流数为 1，Q 为 0。这里用教学快照构造特征，不读取未来事件。')
+step('peerMLP peerLin peer','同伴修正改变路径排序','线性 13 → 1 · 非线性 13 → 16 → 1',
+ '两路相加。线性头中，带宽满足比的系数是 +0.5，教学用受困惩罚设为 −1.2。非线性末层初始化为零。甲未临期，无需中心化。',
+ 'P  0.5 × 1 − 1.2 × 1 = '+fmt(A.delta[1])+'\nQ  0.5 × 1 − 1.2 × 0 = '+fmt(A.delta[2]),
+ '甲让出 T 的原因来自设定的受困惩罚。不能据此判断训练效果。')
+step('reg bias','确定是否应当选路','6 个可学习偏置 → 选 1 个标量',
+ '甲无在建目标，也无在服路径，归入状态 2「待接入」。合法候选 K = 2。共同偏移只加到路径上。',
+ 'b₂ = +2.0\n偏移 = 2 − ln 2 ≈ 1.3069',
+ '门控同时提高 P 和 Q 相对 KEEP 的分数，不改变两条路径彼此的排序。')
+step('RP keep pi','甲先选动作类别，再选 Q','3 个合法分数 → Softmax → 3 个概率',
+ '把修正和偏移加入路径分数。确定性评估先把两条路径的概率相加，与 KEEP 比较。ROUTE 胜出才比较 P 和 Q。',
+ '分数  '+pair(A.scores)+'\nKEEP / P / Q  '+A.prob.map(pct).join(' / ')+'\nROUTE 合计  '+pct(A.prob[1]+A.prob[2]),
+ '甲选择 Q，预留 U，终端 T 仍然空闲。',1)
+step('af ad ae at','更新快照，轮到乙','2 条流 · 1 条待决候选 · 2 个流–边需求',
+ '甲的在建占用保留，已决甲的候选退出候选池。乙仍然只有 R。重新运行同一套 Actor，不能复用甲的概率。',
+ 'R 瓶颈 2 Mbps，满足比 1\n未决同伴数 0，受困惩罚 0',
+ '若甲改走 P，R 会因终端冲突失效，乙就只能等待。',1)
+step('score peer bias RP pi','乙获得唯一可行路径 R','KEEP 和 R 两个槽 → 2 个概率',
+ '乙同样处于待接入状态，K = 1。门控偏移为 +2，速率满足修正为 +0.5。无其他未决流。',
+ 'KEEP  '+fmt(B.raw[0])+'\nR  '+fmt(B.raw[1])+' + 0.5 + 2 = '+fmt(B.scores[1])+'\nKEEP / R  '+B.prob.map(pct).join(' / '),
+ '乙选择 R，预留 T。两条流可同时建立路径，仍需等待链路就绪。',2)
+
+step('vf vp vpe vd ve vt','回到轮首，查看 Critic 的输入','轮首全图 · 两流、三路径、三边、五终端',
+ '为便于阅读，最后展示此前保留的估值。实际计算在抽取决策顺序之前完成。此时 P、Q、R 都可行，甲乙均未占用终端。',
+ 'S₀ → Critic → V(S₀)',
+ '这不是对甲选 Q、乙选 R 后的即时奖励。Critic 和 Actor 使用独立权重。',3)
+step('vp0 vedge valt vflow vF','独立编码全网状态','路径、边 18 → 64 → 64 · 流 84 → 64 → 64',
+ 'Critic 重新编码两条流和全部边。左侧 Actor 主要消费路径和需求表示，右侧 Critic 还直接使用初始边向量。',
+ '可行路径池 64 ＋ 流特征 20 → 84\n2 × 64 流表示，3 × 64 边表示',
+ '流表示供全局、单流和竞争计算使用。',3)
+step('vz vrel vsum vshare vport vcount vres','重新计算全图竞争','需求 150 / 88 → 64 · 共享 82 / 端口 89 → 64',
+ '与 Actor 结构相同，权重独立。先融合路径需求和持有关系，再分别收集同边共享与异向端口消息。',
+ '边 18 ＋ 两路各 64 ＋ 计数 2\nφr  148 → 64 → 64',
+ '在轮首，P 和 R 仍然争用 T。',3)
+step('vhop vpath vfinal compIn','按流汇聚可行路径与需求','路径更新 192 → 64 → 64 · 两组均值 → 128',
+ '结合初始路径、所属流和逐跳池更新路径。每条流分别对可行路径、资源需求求均值，做层归一化。',
+ '甲  mean(P,Q) ⊕ mean(两项需求)\n乙  R ⊕ 单项需求',
+ '两条流各有 128 维竞争输入。⊕ 表示拼接。',3)
+step('global globalIn globalH','全局价值头','64 ＋ 64 ＋ 10 = 138 → 64 → 1',
+ '全图的流均值和边均值拼接 10 维全局特征，其中包括两条流都在初次等待的统计量。',
+ 'V全局 = '+fmt(val.globalH[0]),
+ '全图只算一次基础价值。',3)
+step('self','单流自身价值头','2 × 64 → 2 × 32 → 2 × 1',
+ '用同一套小网络分别读取两个流向量。每条流各产生一个标量，保留并发流数的影响。',
+ '自身  甲 / 乙\n'+pair(val.self),
+ '这两项在最后按流求和。',3)
+step('comp','单流竞争价值头','2 × 128 → 2 × 32 → 2 × 1',
+ '读取各自的路径和资源上下文。甲有两种选择，乙没有备路。',
+ '竞争  甲 / 乙\n'+pair(val.comp),
+ '这些是联合价值预测的组成项，不能单独解释成真实损失。',3)
+step('bw bwH','带宽价值头','每条流 4 → 16 → 1',
+ '四维依次为在服速率满足比、剩余耗时对数、额外耗时对数、最佳候选满足比。两流均未在服，按标称耗时计。',
+ '甲 [0, ln 16, 0, 1]\n乙 [0, ln 26, 0, 1]\n带宽  '+pair(val.bwH),
+ '该头末层初始化为零，所以本次贡献为零。',3)
+const terms=val.self.map((v,i)=>v+val.comp[i]+val.bwH[i])
+step('sumV value','合成轮首状态价值','全局 1 ＋ 两流各 3 项 → 1 个标量',
+ '把每条流的自身、竞争、带宽读出相加，再将所有流的贡献加到全局基值上。计算使用未舍入数值。',
+ '甲 '+fmt(terms[0])+'　乙 '+fmt(terms[1])+'\nV(S₀) = '+fmt(val.globalH[0])+' + Σ 单流项\n       = '+fmt(demo.total),
+ '本轮动作是甲选 Q、乙选 R。轮首估值作为训练基准，不参与动作打分，数值没有实际性能含义。',3)
+
+// 状态仅由步号决定。前进、倒退、跳转、重播都从固定的轮首快照或乙决策快照恢复。
+let current=-1,playing=false,timer=0,phaseTimers=[],activeLayer=0,inspect=null
+const phases=[...$('phase').children]
+steps.forEach((s,i)=>$('jump').add(new Option(String(i+1).padStart(2,'0')+'　'+s.title,i)))
+$('progress').max=steps.length
+function stopLayers(){phaseTimers.forEach(clearTimeout);phaseTimers=[]}
+function pause(){clearTimeout(timer);playing=false;$('auto').textContent='自动播放'}
+function clearStep(){
+ stopLayers()
+ map.querySelectorAll('.lit,.pulse,.focus,.near,.off,.selectedGate').forEach(n=>n.classList.remove('lit','pulse','focus','near','off','selectedGate'))
+}
+// 隐藏层激活在前，接着显示线性输出。仅在数值可对应到当前流时展示通道切片。
+function phase(k){
+ activeLayer=k
+ const s=steps[current]
+ if(!s)return
+ const picks=s.ids.filter(id=>demo.layers[id])
+ $('phase').hidden=!picks.length
+ phases.forEach((b,i)=>{b.classList.toggle('on',k===i);b.setAttribute('aria-pressed',String(k===i))})
+ for(const id of picks){
+  const g=nodes.get(id).g
+  g.querySelectorAll('[data-row]').forEach(e=>e.classList.toggle('lit',+e.dataset.row===k))
+ }
+ const chosen=inspect||picks[0]
+ $('units').textContent=!picks.length?'':s.scene===2?'乙复用同一套权重，数值见上方。':demo.layers[chosen][k].length?
+  nodes.get(chosen).title+' · '+['输入','隐藏','线性输出'][k]+'抽样  '+demo.layers[chosen][k].slice(0,3).map(fmt).join('，'):'两组 64 维向量分别做线性投影。'
+}
+function focusStep(){
+ const group=steps[current].ids.map(id=>nodes.get(id))
+ const x=Math.min(...group.map(n=>n.x-n.w/2))-48,y=Math.min(...group.map(n=>n.y-n.h/2))-83
+ const w=Math.max(...group.map(n=>n.x+n.w/2))-x+48,h=Math.max(...group.map(n=>n.y+n.h/2))-y+118
+ mode='step'
+ size(Math.min(1.85,view.clientWidth/w,view.clientHeight/h))
+ view.scrollTo((x+w/2)*scale-view.clientWidth/2,(y+h/2)*scale-view.clientHeight/2)
+}
+function showStep(i){
+ clearTimeout(timer);clearStep();trace(null)
+ current=i;inspect=null
+ const s=steps[i],ids=new Set(s.ids),near=new Set()
+ for(const {a,b,line} of links){
+  const incoming=ids.has(b)
+  if(incoming)near.add(a)
+  line.classList.add(incoming?'pulse':'off')
+ }
+ for(const [id,n] of nodes)n.g.classList.add(ids.has(id)?'focus':near.has(id)?'near':'off')
+ if(ids.has('bias'))gate.querySelectorAll('circle')[2].classList.add('selectedGate')
+ $('jump').selectedIndex=i;$('progress').value=i+1;$('stepnum').textContent=(i+1)+' / '+steps.length
+ for(const key of ['shape','explain','math','out'])$(key).textContent=s[key]
+ $('stepTitle').textContent=s.title
+ $('prev').disabled=i===0;$('next').textContent=i===steps.length-1?'重播':'下一步'
+ $('pPath').setAttribute('opacity',[1,.15,.15,1][s.scene])
+ $('qPath').setAttribute('stroke-width',[2.6,5,5,2.6][s.scene])
+ $('rPath').setAttribute('stroke-width',s.scene===2?5:2.6)
+ $('resource').textContent=['T 只能选一个方向','T 留给乙','乙已预留 T','轮首 · T 空闲'][s.scene]
+ $('status').textContent=['甲先决策　P 和 R 互斥，Q 可绕行','甲已选择 Q　乙尚未决策','甲 → Q　乙 → R　两路在建','Critic 读取轮首快照　甲乙均未决策'][s.scene]
+ $('info').textContent='金色圆点为当前层，蓝绿色粗线为本步依赖。可点讲解区的层名重看；点击图中模块可查看其说明。'
+ phase(0)
+ if(!matchMedia('(prefers-reduced-motion: reduce)').matches){
+  phaseTimers=[setTimeout(()=>phase(1),1150),setTimeout(()=>phase(2),2450)]
+ }else phase(2)
+ // 并排对照的两个分布只移除教学惩罚，保留同一组其余分数和门控偏移。
+ const compare=$('compare');compare.replaceChildren();compare.hidden=true
+ function bars(title,labels,probs){
+  compare.hidden=false
+  const col=document.createElement('div');compare.append(col)
+  const head=document.createElement('strong');head.textContent=title;col.append(head)
+  labels.forEach((label,j)=>{
+   const row=document.createElement('div');row.className='row'
+   row.innerHTML='<span>'+label+'</span><div class="bar"><i></i></div><b>'+pct(probs[j])+'</b>'
+   const bar=row.querySelector('i');bar.style.width=pct(probs[j]);bar.style.background=['#6c7f92','#b46b24','#146cab'][j];if(label==='R')bar.style.background='#13766b'
+   col.append(row)
+  })
+ }
+ if(ids.has('peerMLP')||s.scene===1&&ids.has('pi')){
+  const e=A.scores.map((x,j)=>Math.exp(x+(j===1?1.2:0)))
+  bars('去掉受困惩罚',['KEEP','P','Q'],e.map(x=>x/e.reduce((a,b)=>a+b,0)))
+  bars('加入受困惩罚',['KEEP','P','Q'],A.prob)
+ }else if(s.scene===2)bars('乙的动作概率',['KEEP','R'],B.prob)
+ $('lesson').querySelector('article').scrollTop=0;focusStep()
+ if(playing&&i<steps.length-1)timer=setTimeout(()=>showStep(i+1),11000)
+ else pause()
+}
+function exitDemo(){
+ pause();clearStep();current=-1;$('lesson').hidden=true;document.body.classList.remove('playing')
+ $('demo').textContent='逐步演示';trace(null);frame('fit')
+}
+$('demo').onclick=()=>{
+ if(current>=0)return exitDemo()
+ $('lesson').hidden=false;document.body.classList.add('playing');$('demo').textContent='退出演示';showStep(0)
+}
+$('prev').onclick=()=>{pause();showStep(Math.max(0,current-1))}
+$('next').onclick=()=>{pause();showStep((current+1)%steps.length)}
+$('auto').onclick=()=>{
+ if(playing)return pause()
+ playing=true;$('auto').textContent='暂停';showStep(current===steps.length-1?0:current)
+}
+$('jump').onchange=()=>{pause();showStep($('jump').selectedIndex)}
+phases.forEach((b,i)=>b.onclick=()=>{pause();stopLayers();phase(i)})
+window.onresize=()=>{if(mode==='step')focusStep();else if(mode)frame(mode)}
+window.onkeydown=e=>{
+ if(e.key==='Escape')return current>=0?exitDemo():trace(null)
+ if(current<0||e.target.tagName==='SELECT')return
+ if(e.key==='ArrowRight')$('next').click()
+ if(e.key==='ArrowLeft')$('prev').click()
+}
+
 // 导出整张图，不保留临时选中态、屏幕缩放和键盘焦点，SVG 可直接放大或用于排版。
 $('save').onclick=()=>{
  const copy=map.cloneNode(true);copy.removeAttribute('style')
  copy.setAttribute('width',W);copy.setAttribute('height',H)
- copy.querySelectorAll('.chosen,.dim').forEach(n=>n.classList.remove('chosen','dim'))
+ copy.querySelectorAll('.chosen,.dim,.lit,.pulse,.focus,.near,.off,.selectedGate').forEach(n=>n.classList.remove('chosen','dim','lit','pulse','focus','near','off','selectedGate'))
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(copy)],{type:'image/svg+xml'}))
  a.download='hetero-mappo-network.svg';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)
 }
