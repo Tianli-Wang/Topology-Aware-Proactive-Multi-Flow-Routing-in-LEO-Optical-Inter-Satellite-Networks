@@ -56,7 +56,7 @@ def _evaluate_node(script: str, payload=None):
         (
             ConstellationConfig(
                 planes=3, satellites_per_plane=5, phase_factor=2,
-                altitude_km=800, inclination_deg=97.6, earth_radius_km=6400,
+                altitude_km=800, inclination_deg=97.6, earth_radius_km=6400, use_j2=True,
             ),
             37.5,
             1.1e-4,
@@ -68,12 +68,14 @@ def test_satellite_ecef_matches_simulation(config, initial_angle, rotation_rate)
     geometry = WalkerMegaGeometry(
         config, [], geometry_step_seconds=5.0, precompute_horizon_s=20.0,
         initial_greenwich_angle_deg=initial_angle, earth_rotation_rate=rotation_rate,
+        start_time_offset_s=125.0,
     )
     times = [0.0, 5.0, 100.125, 6000.0]
     payload = {
         'c': asdict(config),
         'scenario': {
             'initial_greenwich_angle_deg': initial_angle,
+            'start_time_offset_s': 125.0,
             'earth_rotation_rate': rotation_rate,
         },
         'times': times,

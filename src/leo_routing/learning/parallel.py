@@ -3773,9 +3773,20 @@ def _eval_single_seed_worker(args: tuple) -> dict:
     torch.manual_seed(seed)
 
     env = build_env_from_raw(seed, raw_config, shared_table_spec=shared_table_spec)
+    replay = None
     try:
+        # 仅显式指定回放目录时写盘。各进程独占自己的顺序种子和业务种子目录，
+        # 用排他创建防止误覆盖历史结果。保存展开后的站点与业务对，离线查看无需 CSV。
+        if policy_spec.get("replay_dir"):
+            folder = Path(policy_spec["replay_dir"]) / f"order_{order_seed}" / f"seed_{seed}"
+            folder.mkdir(parents=True, exist_ok=False)
+            metadata = dict(scenario=env.scenario_config, policy=method_name, seed=seed,
+                            order_seed=order_seed, environment=asdict(env.config))
+            (folder / "config.json").write_text(
+                json.dumps(metadata, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+            replay = (folder / "steps.jsonl").open("x", encoding="utf-8")
         return _eval_single_seed_with_env(
-            env=env,
+            env=env, replay=replay,
             method_name=method_name,
             policy_spec=policy_spec,
             seed=seed,
@@ -3790,6 +3801,8 @@ def _eval_single_seed_worker(args: tuple) -> dict:
             max_replans=max_replans,
         )
     finally:
+        if replay is not None:
+            replay.close()
         if hasattr(env.geometry, "close"):
             env.geometry.close()
 
@@ -3797,6 +3810,7 @@ def _eval_single_seed_worker(args: tuple) -> dict:
 def _eval_single_seed_with_env(
     *,
     env: RoutingEnv,
+    replay=None,
     method_name: str,
     policy_spec: dict,
     seed: int,
@@ -3944,6 +3958,17 @@ def _eval_single_seed_with_env(
             if cur_until is not None
             else env.step(actions, order=order)
         )
+        if replay is not None:
+            # 在环境执行后记录仍存活的流，保留无向边两端的终端号。空列表也必须写入，
+            # 使浏览器能在业务结束时清除上一帧的路径，不对已完成的业务做插值。
+            flows = [
+                dict(id=f.id, source_node=f.source, destination_node=f.destination,
+                     service_path=[[e.i, e.k, e.j, e.m] for e in f.service_path or ()],
+                     target_path=[[e.i, e.k, e.j, e.m] for e in f.target_path or ()])
+                for f in env.flows.values()
+            ]
+            replay.write(json.dumps(dict(time=env.time, flows=flows),
+                                    separators=(",", ":"), allow_nan=False) + "\n")
         total_cost += res.cost
         for ck, cv in res.components.items():
             comp_totals[ck] += cv

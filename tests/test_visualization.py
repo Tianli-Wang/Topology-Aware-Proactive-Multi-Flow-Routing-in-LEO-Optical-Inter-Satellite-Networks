@@ -151,3 +151,30 @@ currentTime=new Date(10000);updateFrame();assert.equal(flowMap.get('0').current,
     x, y, z = geometry.positions(5)[0]
     assert satellite['lon'] == pytest.approx(math.atan2(y, x))
     assert satellite['lat'] == pytest.approx(math.atan2(z, math.hypot(x, y)))
+
+def test_compact_replay_keeps_lifetimes_and_paths(tmp_path):
+    """三维导出按完整状态去重，目标变更和流结束不得丢失，也不能覆盖同种子的其他方法。"""
+    root = tmp_path / 'replay'
+    for label in ('Hetero-MAPPO', 'BTRDR-BW'):
+        folder = root / label / 'order_17' / 'seed_1101'
+        write_run(folder)
+        config = folder / 'config.json'
+        data = json.loads(config.read_text(encoding='utf-8'))
+        data.update(policy=label, seed=1101)
+        data['scenario']['kind'] = 'mega_constellation'
+        config.write_text(json.dumps(data), encoding='utf-8')
+        path = folder / 'steps.jsonl'
+        flow = json.loads(path.read_text(encoding='utf-8'))['flows'][0]
+        # 回放不保存每步变化的剩余比特数，去重键只包含路由与端点。
+        flow.pop('remaining_bits')
+        changed = dict(flow, target_path=flow['service_path'])
+        frames = [dict(time=t, flows=active) for t, active in
+                  [(1.1, [flow]), (2, [flow]), (3, [changed]), (4, [])]]
+        path.write_text(''.join(json.dumps(f) + '\n' for f in frames), encoding='utf-8')
+        run = load_run(folder, compact=True)
+        assert [f['flows'] for f in run['frames']] == [[0], [0], [1], []]
+        assert run['states'] == [flow, changed]
+    output = tmp_path / 'preview.html'
+    assert export_routes([root], output, '3d', preview=(2, 0)) == 2
+    with pytest.raises(ValueError, match='没有流'):
+        export_routes([root], tmp_path / 'invalid.html', '3d', preview=(4, 0))
