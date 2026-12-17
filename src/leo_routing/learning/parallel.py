@@ -3849,6 +3849,16 @@ def _eval_single_seed_with_env(
     else:
         raise ValueError(f"未知评测策略类型：{kind}")
 
+    if replay is not None:
+        # 将物理区间与决策证据分别接入只读回调，未请求导出时不触发额外计算。
+        from leo_routing.learning.resource_replay import ResourceReplay
+        recorder = ResourceReplay(replay)
+        env.integration_observer = recorder.capture
+        if kind == "checkpoint":
+            policy.decision_observer = recorder.learned
+        else:
+            policy.candidate_observer = recorder.baseline
+
     observed: dict[int, tuple] = {}
     # 仅按需记录无延迟轨迹的动作指纹，将序列化留在决策计时区间之外。
     action_digest = hashlib.sha256() if policy_spec.get("action_digest") else None
@@ -3958,17 +3968,6 @@ def _eval_single_seed_with_env(
             if cur_until is not None
             else env.step(actions, order=order)
         )
-        if replay is not None:
-            # 在环境执行后记录仍存活的流，保留无向边两端的终端号。空列表也必须写入，
-            # 使浏览器能在业务结束时清除上一帧的路径，不对已完成的业务做插值。
-            flows = [
-                dict(id=f.id, source_node=f.source, destination_node=f.destination,
-                     service_path=[[e.i, e.k, e.j, e.m] for e in f.service_path or ()],
-                     target_path=[[e.i, e.k, e.j, e.m] for e in f.target_path or ()])
-                for f in env.flows.values()
-            ]
-            replay.write(json.dumps(dict(time=env.time, flows=flows),
-                                    separators=(",", ":"), allow_nan=False) + "\n")
         total_cost += res.cost
         for ck, cv in res.components.items():
             comp_totals[ck] += cv
@@ -4016,6 +4015,9 @@ def _eval_single_seed_with_env(
             rank_wait_bins["mid"] += float(wait_s)
         else:
             rank_wait_bins["late"] += float(wait_s)
+    if replay is not None:
+        # 积分回调仅覆盖左端点，补齐窗口终点，保留最后一次完成和释放后的资源状态。
+        recorder.capture(env, 0.0)
     return {
         "method": method_name,
         "seed": int(seed),
