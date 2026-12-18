@@ -76,13 +76,13 @@ Let $\mathcal B_j$ be the currently feasible candidates for such a peer $j$. For
 \begin{align}
  a_j&=\min_{q\in\mathcal B_j}\widehat R_q,\qquad
  a'_j(p)=\min_{q\in\mathcal B_j(p)}\widehat R_q,\\
- u_i(p)&=\min\{H,L_p,\widehat R_p+T_i(p)\},\\
- d_j(p)&=\min\{u_i(p),\pos{a'_j(p)-a_j}\},
+ \tau_i(p)&=\min\{H,L_p,\widehat R_p+T_i(p)\},\\
+ d_j(p)&=\min\{\tau_i(p),\pos{a'_j(p)-a_j}\},
  \label{eq:peer}
 \end{align}
-where the empty minimum is $+\infty$. The release proxy $u_i$ caps the cost of losing a path at the estimated time until the contested resource becomes available. It ignores future cancellations and delivery during concurrent setup. Equation~\eqref{eq:peer} approximates the waiting alternative in Proposition~1 without rolling out the simulator.
+where the empty minimum is $+\infty$. The release proxy $\tau_i$ caps the cost of losing a path at the estimated time until the contested resource becomes available. It ignores future cancellations and delivery during concurrent setup. Equation~\eqref{eq:peer} approximates the waiting alternative in Proposition~1 without rolling out the simulator.
 
-For example, if $a_j=0.4$~s, the surviving alternative takes $2.1$~s, and $u_i=5$~s, the predicted delay is $1.7$~s. If the last alternative disappears it becomes $5$~s. A distinct relief feature counts peers for which relinquishing old resources would restore an option without the new path blocking it again. It describes potential relief at cutover. Under make-before-break, those old resources remain reserved during acquisition.
+For example, if $a_j=0.4$~s, the surviving alternative takes $2.1$~s, and $\tau_i=5$~s, the predicted delay is $1.7$~s. If the last alternative disappears it becomes $5$~s. A distinct relief feature counts peers for which relinquishing old resources would restore an option without the new path blocking it again. It describes potential relief at cutover. Under make-before-break, those old resources remain reserved during acquisition.
 
 \begin{table}[t]
 \caption{Inputs to the Opportunity-Cost Residual}\label{tab:residual}
@@ -118,32 +118,32 @@ For feature vector $c_{ip}$ the learned correction is
 A 16-unit hidden layer and bias-free maps preserve zero corrections for keep and cancel. The output weights start at zero except for an optional rate-aware initialization described in Section~\ref{sec:training}. The correction is learned from the team objective. It estimates a useful score adjustment and has no guaranteed calibration in seconds.
 
 \subsection{Cooperative Opportunity-Aware Group Decoding}
-Let $\mathcal P_i$ denote the $M_i$ legal route actions. A four-state gate groups all nonexpiring live transfers together, forcing a trade-off between suppressing unnecessary churn and allowing rate upgrades or peer-yielding handovers. We extend the group state $g\in\{0,\dots,5\}$ in strict priority order:
+Let $\mathcal P_i$ denote the $M_i$ legal route actions. A four-state gate groups all nonexpiring live transfers together, forcing a trade-off between suppressing unnecessary churn and allowing rate upgrades or peer-yielding handovers. We extend the group state $\gamma\in\{0,\dots,5\}$ in strict priority order:
 \begin{enumerate}
-\item pending target ($g=3$), if $T_i$ is in acquisition;
-\item no service ($g=2$), if the flow is unserved or interrupted;
-\item expiring service ($g=1$), if $L_{S_i}\le10$~s and $T_i(S_i)>L_{S_i}$;
-\item bandwidth-upgrade opportunity ($g=4$), if at least one legal candidate strictly improves effective delivery rate ($c_{ip,12}>10^{-4}$);
-\item peer-unblocking opportunity ($g=5$), if no upgrade exists but at least one legal candidate can relieve a blocked peer ($c_{ip,7}>10^{-4}$);
-\item redundant steady service ($g=0$), otherwise.
+\item pending target ($\gamma=3$), if $Q_i$ is in acquisition;
+\item no service ($\gamma=2$), if the flow is unserved or interrupted;
+\item expiring service ($\gamma=1$), if $L_{S_i}\le10$~s and $T_i(S_i)>L_{S_i}$;
+\item bandwidth-upgrade opportunity ($\gamma=4$), if at least one legal candidate strictly improves effective delivery rate ($c_{ip,12}>10^{-4}$);
+\item peer-unblocking opportunity ($\gamma=5$), if no upgrade exists but at least one legal candidate can relieve a blocked peer ($c_{ip,7}>10^{-4}$);
+\item redundant steady service ($\gamma=0$), otherwise.
 \end{enumerate}
 Under the peer-ablation control (\emph{w/o Peer}), state~$5$ is disabled so peer relief signals cannot leak through the discrete gate while own-rate upgrade state~$4$ remains active. For the expiring state~$1$ only, we subtract the mean residual over legal paths,
 \begin{equation}
- \tilde r_{ip}=r_{ip}-\ind\{g=1\}
+ \tilde r_{ip}=r_{ip}-\ind\{\gamma=1\}
  \frac{1}{M_i}\sum_{q\in\mathcal P_i}r_{iq}.
 \end{equation}
 If $M_i>0$, the final route logits are
 \begin{equation}
- l_{ip}=z_{ip}+\tilde r_{ip}+b_g-\log M_i.\label{eq:route}
+ l_{ip}=z_{ip}+\tilde r_{ip}+b_\gamma-\log M_i.\label{eq:route}
 \end{equation}
-All legal actions share a softmax. Illegal actions have zero probability. If $M_i=0$, only the legal nonroute options participate. The six trainable biases $b_g$ allow the controller to encourage rate upgrades and peer-unblocking handovers without weakening its restraint on redundant steady-state switching, and without imposing a lifetime-based hard prohibition.
+All legal actions share a softmax. Illegal actions have zero probability. If $M_i=0$, only the legal nonroute options participate. The six trainable biases $b_\gamma$ allow the controller to encourage rate upgrades and peer-unblocking handovers without weakening its restraint on redundant steady-state switching, and without imposing a lifetime-based hard prohibition.
 
 \emph{Proposition 2.} The unnormalized mass assigned to routing is
 \begin{equation}
- Z_R=e^{b_g}\frac{1}{M_i}\sum_{p\in\mathcal P_i}
+ Z_R=e^{b_\gamma}\frac{1}{M_i}\sum_{p\in\mathcal P_i}
              e^{z_{ip}+\tilde r_{ip}}.\label{eq:mass}
 \end{equation}
-It is unchanged by uniform replication of a fixed list of scores. Conditional on routing, the common bias and cardinality correction cancel. For expiring service, $Z_R\ge\exp(b_g+\bar z_i)$, where $\bar z_i$ is the mean base logit.
+It is unchanged by uniform replication of a fixed list of scores. Conditional on routing, the common bias and cardinality correction cancel. For expiring service, $Z_R\ge\exp(b_\gamma+\bar z_i)$, where $\bar z_i$ is the mean base logit.
 
 \emph{Proof.} Sum the exponentials in \eqref{eq:route}. Replicating every entry the same number of times leaves their exponential mean unchanged. Dividing each exponential by $Z_R$ gives the conditional softmax. For expiring service the residuals sum to zero, so Jensen's inequality gives the lower bound. \hfill$\square$
 

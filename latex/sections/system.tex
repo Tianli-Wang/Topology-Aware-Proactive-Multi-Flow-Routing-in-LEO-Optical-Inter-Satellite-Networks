@@ -1,4 +1,27 @@
 \section{Optical Network and Service Model}\label{sec:system}
+\begin{table}[t]
+\caption{Summary of Key Mathematical Notations}\label{tab:notation}
+\centering\footnotesize
+\begin{tabular}{@{}lp{5.95cm}@{}}
+\toprule
+Symbol & Meaning\\
+\midrule
+$\mathcal{E}(t),\, L_p(t)$ & Visible links at time $t$; common contact lifetime of path $p$\\
+$S_i,\, Q_i,\, b_i$ & Active serving path, acquiring target path, residual flow bits\\
+$R_i(p),\, T_i(p)$ & Bottleneck delivery rate and projected duration on path $p$\\
+$\chi_e,\, a_e,\, \widehat R_p$ & Link setup success indicator, elapsed scan age, mean readiness\\
+$c_s(t),\, J_T$ & Instantaneous cost rate; integrated service cost over $[0,T]$\\
+$J_W, J_I, J_D$ & Waiting, weighted ($2\times$) interruption, and delay cost terms\\
+$\mathcal S_{ie},\, \mathcal C_{ie}$ & Same-edge sharing and terminal-conflict peer demand sets\\
+$n^s, n^c,\, m^s, m^c$ & Distinct peer counts and pooled messages for the two channels\\
+$d_j(p),\, \tau_i(p)$ & Estimated peer delay induced by candidate $p$; release time cap\\
+$c_{ip},\, r_{ip},\, \tilde r_{ip}$ & Candidate opportunity vector (13-D), raw and centered residual\\
+$\gamma \in \{0,\dots,5\},\, b_\gamma$ & Six-state cooperative group index and trainable route bias\\
+$\beta,\, \eta,\, \nu_n$ & Discount rate, GAE trace decay ($\mathrm{s}^{-1}$), event training charge\\
+\bottomrule
+\end{tabular}
+\end{table}
+
 \subsection{From Visibility to Usable Channels}
 Let $\mathcal V$ contain satellites and ground stations. An inter-satellite link (ISL) joins two satellites. A physical edge $e=(u,k,v,m)$ connects terminal $k$ of node $u$ to terminal $m$ of node $v$. Its endpoint set is $\partial e=\{(u,k),(v,m)\}$. We store each bidirectional edge once. Geometric visibility at time $t$ defines the potential edge set $\mathcal E(t)$. Distance, line of sight, terminal assignment, and the elevation constraint for ground access restrict this set. The controller receives an ephemeris-based lifetime $L_e(t)$ capped at lookahead $H$. For a path $p$ the common contact window is
 \begin{equation}
@@ -45,12 +68,12 @@ The three terms represent attitude error, angular position error, and angular di
 \end{align}
 Here $q_e$ is the single-scan success probability for a circular Gaussian uncertainty region, and $D_e$ is the duration of an unsuccessful scan. The finite grid can reduce the covered radius below $3\sigma_e$.
 
-Each scan succeeds independently with probability $q_e$. Conditional on success in scan $k$, the stopping time is uniform on $((k-1)D_e,kD_e]$. The mass of this interval is $(1-q_e)^{k-1}q_e$. After $K$ unsuccessful scans the process stops with failure at $KD_e$. Write $U_e$ for the stopping time and $J_e$ for its success indicator. A flow joining an existing acquisition shares both the outcome and its residual time.
+Each scan succeeds independently with probability $q_e$. Conditional on success in scan $k$, the stopping time is uniform on $((k-1)D_e,kD_e]$. The mass of this interval is $(1-q_e)^{k-1}q_e$. After $K$ unsuccessful scans the process stops with failure at $KD_e$. Write $U_e$ for the stopping time and $\chi_e$ for its success indicator. A flow joining an existing acquisition shares both the outcome and its residual time.
 
 The simulator knows the sampled outcome. The routing policy observes only the frozen descriptor and elapsed scan age $a_e$. For a residual window $x\ge0$ define the defective cumulative distribution
 \begin{equation}
  F_e(x\mid a_e)=
- \frac{\Pr(a_e<U_e\le a_e+x,\ J_e=1)}
+ \frac{\Pr(a_e<U_e\le a_e+x,\ \chi_e=1)}
  {\Pr(U_e>a_e)}. \label{eq:defective}
 \end{equation}
 An active link has $F_e(x)=1$ for $x\ge0$ and a new attempt uses $a_e=0$. The denominator includes eventual failures. Conditioning on eventual success before computing this denominator would give the policy information that is unavailable while a scan is running.

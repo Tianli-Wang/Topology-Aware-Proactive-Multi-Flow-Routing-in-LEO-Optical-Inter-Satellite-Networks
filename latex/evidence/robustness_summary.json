@@ -1,0 +1,121 @@
+{
+  "unseen_20": {
+    "Hetero-MAPPO": {
+      "mean": 49.1051,
+      "sd": 8.6265,
+      "se": 1.9289
+    },
+    "w/o Peer": {
+      "mean": 56.3332,
+      "sd": 8.5839,
+      "se": 1.9194
+    },
+    "w/o PeerOpp": {
+      "mean": 60.1229,
+      "sd": 9.4187,
+      "se": 2.1061
+    },
+    "BTRDR-BW": {
+      "mean": 61.1714,
+      "sd": 9.5649,
+      "se": 2.1388
+    },
+    "BTRDR-Rand": {
+      "mean": 68.4146,
+      "sd": 9.9621,
+      "se": 2.2276
+    }
+  },
+  "sensitivity": {
+    "load_0.7x": {
+      "Hetero-MAPPO": {
+        "mean": 22.0211,
+        "sd": 2.5862
+      },
+      "w/o Peer": {
+        "mean": 24.64,
+        "sd": 2.9867
+      },
+      "BTRDR-BW": {
+        "mean": 25.8134,
+        "sd": 3.3811
+      },
+      "BTRDR-Rand": {
+        "mean": 33.0845,
+        "sd": 6.2351
+      }
+    },
+    "load_1.3x": {
+      "Hetero-MAPPO": {
+        "mean": 87.7801,
+        "sd": 10.8016
+      },
+      "w/o Peer": {
+        "mean": 101.0327,
+        "sd": 12.0414
+      },
+      "BTRDR-BW": {
+        "mean": 103.8759,
+        "sd": 13.2445
+      },
+      "BTRDR-Rand": {
+        "mean": 117.2167,
+        "sd": 13.9614
+      }
+    },
+    "pat_fast_0.5x": {
+      "Hetero-MAPPO": {
+        "mean": 57.545,
+        "sd": 11.2958
+      },
+      "w/o Peer": {
+        "mean": 67.4948,
+        "sd": 10.3913
+      },
+      "BTRDR-BW": {
+        "mean": 69.4299,
+        "sd": 12.511
+      },
+      "BTRDR-Rand": {
+        "mean": 78.1858,
+        "sd": 11.6674
+      }
+    },
+    "pat_slow_2.0x": {
+      "Hetero-MAPPO": {
+        "mean": 45.8841,
+        "sd": 8.5067
+      },
+      "w/o Peer": {
+        "mean": 53.5527,
+        "sd": 9.258
+      },
+      "BTRDR-BW": {
+        "mean": 60.6564,
+        "sd": 12.6985
+      },
+      "BTRDR-Rand": {
+        "mean": 67.5463,
+        "sd": 9.7123
+      }
+    },
+    "order_multi": {
+      "Hetero-MAPPO": {
+        "mean": 47.6917,
+        "sd": 8.5588
+      },
+      "w/o Peer": {
+        "mean": 56.1914,
+        "sd": 9.0979
+      },
+      "BTRDR-BW": {
+        "mean": 60.4082,
+        "sd": 10.5968
+      },
+      "BTRDR-Rand": {
+        "mean": 66.4319,
+        "sd": 9.7918
+      }
+    }
+  }
+}

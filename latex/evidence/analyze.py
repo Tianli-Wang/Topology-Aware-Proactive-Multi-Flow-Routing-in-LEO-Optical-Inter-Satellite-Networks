@@ -48,7 +48,7 @@ def runs(scene, method, train=None, batch=None):
         assert sorted(frame.seed) == list(range(1101, 1121))
     if scene == "B" and method == M and train is None:
         assert set(sub.training_seed) == {"7", "17", "27"} and len(sub) == 60
-    if scene == "B" and method == P and train is None:
+    if scene == "B" and method in (P, "w/o PeerOpp") and train is None:
         assert set(sub.training_seed) == {"7", "17", "27"} and len(sub) == 60
     x = sub.groupby("seed")[cols].mean()
     assert len(x) == 20
@@ -94,11 +94,16 @@ order = np.argsort(pvals)
 print("Holm", np.maximum.accumulate(pvals[order] * [2, 1])[np.argsort(order)])
 pair("B vs Rand", full, rand)
 pair("B ablation vs BW", peer, bw)
-opp = runs("B", "w/o PeerOpp", 7)
+opp = runs("B", "w/o PeerOpp")
 print("w/o PeerOpp", opp.mean().round(4).to_dict(), "SD", opp.J.std())
-pair("B 7 vs w/o PeerOpp", runs("B", M, 7), opp)
+p_opp = pair("B vs w/o PeerOpp", full, opp)
 pair("B w/o PeerOpp vs BW", opp, bw)
-pair("B w/o PeerOpp vs w/o Peer 7", opp, runs("B", P, 7))
+pair("B w/o PeerOpp vs w/o Peer", opp, peer)
+for seed in m_seeds:
+    pair(f"B {seed} vs w/o PeerOpp", runs("B", M, seed), runs("B", "w/o PeerOpp", seed))
+pvals3 = np.array([pvals[0], pvals[1], p_opp])
+ord3 = np.argsort(pvals3)
+print("Holm(3) [BW, Peer, PeerOpp]", np.maximum.accumulate(pvals3[ord3] * [3, 2, 1])[np.argsort(ord3)])
 for name in ("w/o PeerOpp", P, RAND):
     pair("A matched vs " + name, runs("A", M, 7, 2), runs("A", name))
 pair("A earlier vs Rand", runs("A", M, 7, 1), runs("A", RAND))
