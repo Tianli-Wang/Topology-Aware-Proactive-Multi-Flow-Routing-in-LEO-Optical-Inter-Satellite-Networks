@@ -49,7 +49,7 @@ def runs(scene, method, train=None, batch=None):
     if scene == "B" and method == M and train is None:
         assert set(sub.training_seed) == {"7", "17", "27"} and len(sub) == 60
     if scene == "B" and method == P and train is None:
-        assert set(sub.training_seed) in ({"7", "17"}, {"7", "17", "27"})
+        assert set(sub.training_seed) == {"7", "17", "27"} and len(sub) == 60
     x = sub.groupby("seed")[cols].mean()
     assert len(x) == 20
     return x
@@ -73,7 +73,7 @@ def pair(label, a, b):
 for key, frame in data.groupby(["scenario", "method", "training_seed", "A_batch"]):
     print(key, *[f"{v:.3f}" for v in frame[cols].mean()], f"SD={frame.J.std():.3f}")
 # 按原始评测口径先统计每条轨迹中已经完成的两类业务，再对轨迹和训练种子等权平均。
-for name in (M, P, BW):
+for name in (M, P, "w/o PeerOpp", BW):
     times = data[(data.scenario == "B") & (data.method == name)]
     print(name, times[["mice_mean_completion_seconds", "elephant_mean_completion_seconds"]].mean())
 for name in (M, P):
@@ -94,6 +94,11 @@ order = np.argsort(pvals)
 print("Holm", np.maximum.accumulate(pvals[order] * [2, 1])[np.argsort(order)])
 pair("B vs Rand", full, rand)
 pair("B ablation vs BW", peer, bw)
+opp = runs("B", "w/o PeerOpp", 7)
+print("w/o PeerOpp", opp.mean().round(4).to_dict(), "SD", opp.J.std())
+pair("B 7 vs w/o PeerOpp", runs("B", M, 7), opp)
+pair("B w/o PeerOpp vs BW", opp, bw)
+pair("B w/o PeerOpp vs w/o Peer 7", opp, runs("B", P, 7))
 for name in ("w/o PeerOpp", P, RAND):
     pair("A matched vs " + name, runs("A", M, 7, 2), runs("A", name))
 pair("A earlier vs Rand", runs("A", M, 7, 1), runs("A", RAND))

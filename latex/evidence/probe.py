@@ -1,7 +1,7 @@
 """检查验证集挑点，并用入选权重计算同伴打分头的固定输入响应。
 
-这里不包含环境、候选生成、图网络或闭环重放。只取四个检查点中的小型
-残差头，对构造的十二维输入做前向计算，不能据此推断整网动作或实际收益。
+这里不包含环境、候选生成、图网络或闭环重放。只取六个检查点中的小型
+残差头，对构造的十三维输入做前向计算，不能据此推断整网动作或实际收益。
 """
 import json
 from pathlib import Path
@@ -15,7 +15,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent
 heads = json.loads((ROOT / "heads.json").read_text(encoding="utf-8"))
 val = pd.read_csv(ROOT / "validation.csv")
-assert len(val) in (80, 100, 120) and (val.time_seconds == 600).all() and (val.invalid == 0).all()
+assert len(val) in (80, 100, 120, 140) and (val.time_seconds == 600).all() and (val.invalid == 0).all()
 assert (val.groupby("seed").actual_arrivals_sha256.nunique() == 1).all()
 for _, group in val.groupby(["method", "training_seed", "update"]):
     assert sorted(group.seed) == list(range(301, 306))

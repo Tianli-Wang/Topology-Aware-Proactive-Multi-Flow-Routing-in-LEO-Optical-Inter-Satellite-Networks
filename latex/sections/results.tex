@@ -41,12 +41,12 @@ Table~\ref{tab:train} reports the training settings for the matched comparisons.
 \subsection{Comparators and Experimental Controls}
 The four heuristics use the same physical preview and randomized flow ordering. \emph{Reactive-SP} keeps a working path until failure and takes the first feasible candidate without future lifetime information. Its ordering still includes setup and acquisition risk. \emph{BTRDR-Reactive} uses the lifetime term in \eqref{eq:search} but does not initiate a preemptive handover. \emph{BTRDR-Rand} also starts a replacement when the serving lifetime is at most 5~s and the remaining transmission exceeds that lifetime. Randomness refers to flow order. It takes the first feasible path in the ranked list. \emph{BTRDR-BW} uses the same trigger but minimizes $\widehat R_p+T_i(p)$ over feasible routes. It can distinguish a short setup on a narrow channel from a longer setup followed by fast delivery.
 
-In Scenario B we retrain \emph{w/o Peer} with both message channels and their counts disabled in the actor and critic. We zero features 1, 2, 3, 4, 7, and 11 in Table~\ref{tab:residual}. All six own-flow features, their initialization, the critic rate branch, the residual network, and the learning rates remain unchanged. Each seed's training configuration differs from the full policy only in these three ablation switches. This isolates the joint contribution of the explicit peer channels. Physical occupancy, local feasibility, and team feedback can still convey congestion. The comparison does not separate the two message types or the actor and critic effects.
+In Scenario B we retrain \emph{w/o Peer} across all three seeds under the exact six-state training configuration with both message channels and their counts disabled in the actor and critic, and with features 1, 2, 3, 4, 7, and 11 in Table~\ref{tab:residual} zeroed. All seven own-flow features (including upgrade gain feature~12), gate state~4 for own bandwidth upgrades, the critic rate branch, the residual network, and all learning rates remain active, while gate state~5 (peer unblocking) stays inactive at its fixed initial bias ($-1.000$ at convergence across all three seeds). Each seed's training configuration differs from the full policy only in these ablation switches. This isolates the joint contribution of the explicit peer channels from own-rate gating. Physical occupancy, local feasibility, and team feedback can still convey congestion. The comparison does not separate the two message types or the actor and critic effects. To isolate the action-level opportunity residual itself under the same six-state decoder, we also evaluate a single-seed \emph{w/o PeerOpp} control (seed~7) that retains both graph message channels and six-state gate while removing the 13-feature residual.
 
 Scenario A includes \emph{w/o PeerOpp}, which removes the entire opportunity residual, and \emph{w/o Peer}, which additionally disables both graph message channels. These earlier ablations also remove own-flow inputs to the residual. Scenario B provides the more selective control. \emph{Hetero-MAPPO (Zero-Shot)} applies a frozen eight-feature policy from Scenario A to Scenario B without target-domain updates.
 
 \subsection{Selection, Pairing, and Metrics}
-For Scenario B, we compare updates 80, 120, 160, and 200 on five validation traces (seeds 301--305). Selection minimizes the mean 600-s cost with a 0.25 charge on nonexempt switches. Across three independent training seeds (7, 17, and 27), the cooperative six-state policies select updates 200, 80, and 80, respectively. As a historical ablation reference prior to six-state retraining, the two-seed four-state \emph{w/o Peer} policies both select update 160; matched six-state ablation controls are left for concurrent retraining completion. Test scoring always removes both training charges. We include the validation history to distinguish selection from the reported cost.
+For Scenario B, we compare updates 80, 120, 160, and 200 on five validation traces (seeds 301--305). Selection minimizes the mean 600-s cost with a 0.25 charge on nonexempt switches. Across three independent training seeds (7, 17, and 27), the cooperative six-state policies select updates 200, 80, and 80, respectively. Across the matched six-state \emph{w/o Peer} controls, seeds 7, 17, and 27 select updates 200, 80, and 80, respectively, while the single-seed \emph{w/o PeerOpp} control (seed~7) selects update 200. Test scoring always removes both training charges. We include the validation history to distinguish selection from the reported cost.
 
 \begin{table}[t]
 \caption{Scenario B Validation Cost per Second, Five Traces}\label{tab:val}
@@ -59,15 +59,17 @@ Method & Seed & 80 & 120 & 160 & 200\\
 \ours{} & 17 & \textbf{49.931} & 50.582 & 51.446 & 50.557\\
 \ours{} & 27 & \textbf{44.830} & 47.021 & 47.694 & 47.222\\
 \midrule
-w/o Peer (4-state ref.) & 7 & 56.007 & 57.141 & \textbf{55.573} & 57.805\\
-w/o Peer (4-state ref.) & 17 & 59.333 & 57.456 & \textbf{56.646} & 59.409\\
+w/o Peer & 7 & 355.476 & 355.476 & 355.476 & \textbf{60.415}\\
+w/o Peer & 17 & \textbf{50.841} & 54.020 & 54.255 & 54.571\\
+w/o Peer & 27 & \textbf{51.253} & 55.210 & 54.460 & 53.052\\
+w/o PeerOpp & 7 & 64.905 & 66.970 & 61.843 & \textbf{55.130}\\
 \bottomrule
 \end{tabular*}
 \end{table}
 
-We evaluate each setting for 600~s on traffic seeds 1101--1120 with ordering seed 17. We verify matching arrival fingerprints within each scenario and trace. Different decisions can change the number and timing of events, so the same seed does not force identical action orders or realized link attempts. The 360 method--trace records used here all reach 600~s with no invalid actions. The test seeds are disjoint from the checkpoint selection seeds. Aggregate results on these traffic seeds were examined in earlier development rounds (including the four-state diagnostic audit below). They therefore constitute a reused benchmark rather than a final untouched sample.
+We evaluate each setting for 600~s on traffic seeds 1101--1120 with ordering seed 17. We verify matching arrival fingerprints within each scenario and trace. Different decisions can change the number and timing of events, so the same seed does not force identical action orders or realized link attempts. The 400 method--trace records used here all reach 600~s with no invalid actions. The test seeds are disjoint from the checkpoint selection seeds. Aggregate results on these traffic seeds were examined in earlier development rounds (including the four-state diagnostic audit below) and in the six-state ablations. They therefore constitute a reused benchmark rather than a final untouched sample.
 
-For trained variants in Scenario B we first average the training-seed measurements on each trace (three seeds for \ours{}, two for the historical \emph{w/o Peer} reference). This estimates the mean performance across fixed policies deployed separately and does not implement an ensemble policy. For methods $a$ and $b$, let $D_j=J_{T,j}^{a}-J_{T,j}^{b}$. We report $\bar D$, a paired interval $\bar D\pm t_{0.975,19}s_D/\sqrt{20}$, and the number of traces with $D_j<0$. We use two-sided paired tests and apply Holm's procedure \cite{holm} to the two main Scenario B comparisons. The intervals are marginal and conditional on the trained policies. They do not account for model development across rounds or uncertainty over all possible training seeds.
+For multi-seed trained variants in Scenario B we first average the training-seed measurements on each trace (three seeds each for \ours{} and \emph{w/o Peer}; single seed~7 for \emph{w/o PeerOpp}). This estimates the mean performance across fixed policies deployed separately and does not implement an ensemble policy. For methods $a$ and $b$, let $D_j=J_{T,j}^{a}-J_{T,j}^{b}$. We report $\bar D$, a paired interval $\bar D\pm t_{0.975,19}s_D/\sqrt{20}$, and the number of traces with $D_j<0$. We use two-sided paired tests and apply Holm's procedure \cite{holm} to the two main Scenario B comparisons. The intervals are marginal and conditional on the trained policies. They do not account for model development across rounds or uncertainty over all possible training seeds.
 
 Completion is the fraction of arrivals completed by the deadline. We measure timely readiness as the ratio of timely target activations to their sum with missed expiries. An activation counts when the old path fails at that instant or has at most 15~s remaining and cannot complete the transfer. An expiry without a ready target is a miss. This diagnostic uses a wider window than either action trigger. Its denominator depends on the policy. A higher ratio alone need not imply fewer seconds of interruption.
 
@@ -85,20 +87,21 @@ BTRDR-Rand & $69.132\pm9.937$ & 33.963 & 12.201 & 22.968 & 82.95 & 60.7 & 58.22 
 BTRDR-BW & $61.265\pm8.911$ & 28.730 & 10.073 & 22.462 & 84.89 & 62.2 & 58.95 & 0.746 & 108.6 & 1064.9\\
 \midrule
 \ours{} (Zero-Shot) & $66.466\pm8.389$ & 33.343 & 9.645 & 23.478 & 83.86 & 35.2 & 58.57 & 0.694 & 65.8 & 1100.8\\
-w/o Peer (4-state ref.) & $61.504\pm8.961$ & 28.843 & 10.280 & 22.382 & 84.72 & 42.5 & 59.01 & 0.747 & 83.0 & 1178.2\\
+w/o PeerOpp (s7) & $60.186\pm9.137$ & 27.090 & 10.040 & 23.055 & 85.31 & 64.8 & 59.00 & 0.729 & 330.5 & 1428.6\\
+w/o Peer & $58.947\pm7.809$ & 27.570 & 8.988 & 22.389 & 85.69 & 54.7 & 59.28 & 0.757 & 135.6 & 1208.5\\
 \ours{} & $\mathbf{51.441}\pm7.586$ & \textbf{23.071} & \textbf{6.355} & \textbf{22.016} & \textbf{87.48} & \textbf{69.1} & 59.11 & \textbf{0.776} & 299.6 & 1320.0\\
 \bottomrule
 \end{tabular*}
 \par\smallskip
 \begin{minipage}{.98\textwidth}\footnotesize
-$J_I$ includes the factor of two. Delay and rate average over transmitting flow time. Switches count replacement requests on a live route. ISL starts count new inter-satellite acquisitions, excluding ground links. \ours{} averages training seeds 7, 17, and 27 within trace; w/o Peer averages the earlier four-state ablation seeds 7 and 17.
+$J_I$ includes the factor of two. Delay and rate average over transmitting flow time. Switches count replacement requests on a live route. ISL starts count new inter-satellite acquisitions, excluding ground links. \ours{} and w/o Peer each average training seeds 7, 17, and 27 within trace; w/o PeerOpp reports single training seed 7.
 \end{minipage}
 \end{table*}
 
 \begin{figure*}[t]
 \centering
 \includegraphics[width=.97\textwidth]{figures/paired.pdf}
-\caption{Scenario B paired differences. Each vertical segment connects training seeds for the same traffic realization (seeds 7, 17, and 27 against BTRDR-BW; common seeds 7 and 17 against the four-state w/o Peer reference). A diamond below zero indicates lower mean cost for \ours{}.}
+\caption{Scenario B paired differences across training seeds 7, 17, and 27. Each vertical segment connects the three seeds for the same traffic realization against BTRDR-BW (left) and matched six-state w/o Peer (right). A diamond below zero indicates lower mean cost for \ours{}.}
 \label{fig:paired}
 \end{figure*}
 
@@ -128,19 +131,22 @@ BTRDR-BW & 7 & $-10.305$ & $[-12.14,-8.48]$ & 20\\
  & 27 & $-11.039$ & $[-13.09,-8.99]$ & 20\\
  & All & $-9.824$ & $[-11.45,-8.20]$ & 20\\
 \midrule
-w/o Peer (4-state ref.) & 7 & $-10.406$ & $[-12.24,-8.57]$ & 20\\
- & 17 & $-8.506$ & $[-10.51,-6.50]$ & 20\\
- & Both & $-10.063$ & $[-11.37,-8.75]$ & 20\\
+w/o Peer & 7 & $-12.279$ & $[-15.30,-9.26]$ & 20\\
+ & 17 & $-4.222$ & $[-6.45,-1.99]$ & 14\\
+ & 27 & $-6.016$ & $[-8.18,-3.86]$ & 18\\
+ & All & $-7.506$ & $[-8.93,-6.08]$ & 20\\
+\midrule
+w/o PeerOpp & 7 & $-9.226$ & $[-11.43,-7.02]$ & 20\\
 \midrule
 BTRDR-Rand & All & $-17.691$ & $[-19.72,-15.66]$ & 20\\
 \bottomrule
 \end{tabular*}
 \end{table}
 
-Table~\ref{tab:stats} and Fig.~\ref{fig:paired} show consistent gains across all three training seeds and all 20 traffic realizations. Against BTRDR-BW, seeds 7, 17, and 27 achieve mean costs of 50.960, 53.137, and 50.226/s, winning 20, 19, and 20 out of 20 traces respectively ($59/60$ overall; $t=-11.78$, $-7.30$, and $-11.29$). None of the 95\% confidence intervals include zero. On the three-seed trace average, $t=-12.64$ with Holm-adjusted $p=1.07\times 10^{-10}$, winning all 20 traces (two-sided sign test $p<10^{-4}$). Removing any single traffic trace leaves the mean difference within $[-10.10,-9.55]$/s against BTRDR-BW and $[-10.32,-9.70]$/s against w/o Peer.
+Table~\ref{tab:stats} and Fig.~\ref{fig:paired} show consistent gains across all three training seeds and all 20 traffic realizations. Against BTRDR-BW, seeds 7, 17, and 27 achieve mean costs of 50.960, 53.137, and 50.226/s, winning 20, 19, and 20 out of 20 traces respectively ($59/60$ overall; $t=-11.78$, $-7.30$, and $-11.29$). None of the 95\% confidence intervals include zero. On the three-seed trace average, $t=-12.64$ with Holm-adjusted $p=2.14\times 10^{-10}$, winning all 20 traces (two-sided sign test $p<10^{-4}$). Removing any single traffic trace leaves the mean difference within $[-10.10,-9.55]$/s against BTRDR-BW and $[-7.66,-7.02]$/s against matched six-state w/o Peer.
 
 \subsection{What Do the Peer Channels Contribute?}
-The rate-aware four-state peer ablation averages 61.504/s, nearly indistinguishable from BTRDR-BW ($+0.239$/s, $t=0.25$). Relative to this reference, the cooperative \ours{} reduces mean cost by 16.36\% ($t=-16.08$, adjusted $p=3.23\times 10^{-12}$) and wins all 20 paired traces, raising timely readiness from 42.5\% to 69.1\%. The earlier four-state full policies (trained with seeds 7 and 17 without the cooperative gate breakdown) averaged 58.730/s and won 14 of 20 traces against BTRDR-BW. Separating state~4 (bandwidth upgrades) and state~5 (peer unblocking) from redundant steady-state switching therefore yields an additional 12.4\% cost reduction while cutting optical link acquisitions from 1,614.4 to 1,320.0 per trace. Controlled weight sweeps in Fig.~\ref{fig:probe} confirm that all three seeds acquire consistent negative responses to lost peer options and consistent trade-offs between peer relief and own setup latency.
+Under the matched six-state configuration, \emph{w/o Peer} already improves over the historical four-state peer ablation ($58.947$ vs.\ $61.504$/s) and outperforms BTRDR-BW by $2.318$/s ($-3.78\%$, $t=-3.51$, $p=2.35\times 10^{-3}$, 15 wins) because own-flow rate-upgrade gating (feature~12 and state~4) remains active. Restoring explicit peer awareness in \ours{} reduces mean cost by a further $7.506$/s ($-12.73\%$, $t=-11.02$, Holm-adjusted $p=1.07\times 10^{-9}$) and wins all 20 trace averages (52 of 60 per-seed pairs; $p=6.49\times 10^{-8}$, $8.28\times 10^{-4}$, and $1.30\times 10^{-5}$ for seeds 7, 17, and 27), raising timely readiness from 54.7\% to 69.1\%, cutting large-flow completion from 75.91 to 71.24~s, and accounting for 76.4\% of the total 9.824/s improvement over BTRDR-BW. By contrast, removing the candidate-level opportunity residual while retaining both graph message channels (\emph{w/o PeerOpp}, seed~7) leaves mean cost at 60.186/s—9.226/s worse than seed-7 \ours{} ($-15.33\%$, $t=-8.75$, $p=4.33\times 10^{-8}$, 20/20 wins)—even though \emph{w/o PeerOpp} issues more switches (330.5 vs.\ 210.1) and more optical starts (1,428.6 vs.\ 1,220.4). Earlier four-state full policies without the cooperative gate breakdown averaged 58.730/s across seeds 7 and 17 (14 of 20 wins vs.\ BTRDR-BW). Explicit candidate-level peer-opportunity scoring and six-state cooperative gating are therefore both required to convert competitor information into productive reconfigurations. Controlled weight sweeps in Fig.~\ref{fig:probe} confirm that all three seeds acquire consistent negative responses to lost peer options and consistent trade-offs between peer relief and own setup latency.
 
 \subsection{Flow-Level Blocking Attribution and Counterfactual Stability}
 To understand why separating states~4 and~5 works—and why single-future counterfactual supervision failed to stabilize four-state policies—we conducted two targeted post-hoc diagnostics on representative traces.
@@ -189,11 +195,11 @@ To quantify this tradeoff without assuming a hardware power model, let $c_s'$ an
  \Delta J'=-9.82404+(191.0c_s'+255.1c_a')/600.
  \label{eq:prices}
 \end{equation}
-With no charge for switching, the mean advantage disappears at about 23.10 cost units per optical start. With free acquisition the threshold is 30.86 per switch. Fig.~\ref{fig:price} also shows the boundary relative to w/o Peer. These are accounting thresholds, not energy measurements or results after retraining.
+With no charge for switching, the mean advantage disappears at about 23.10 cost units per optical start. With free acquisition the threshold is 30.86 per switch. Fig.~\ref{fig:price} also shows the boundary relative to matched six-state w/o Peer ($164.0$ additional switches and $111.5$ additional optical starts, breaking even at 27.45 units per switch or 40.38 units per optical start). These are accounting thresholds, not energy measurements or results after retraining.
 
-The mean wall time of the policy decision call in the parallel evaluation is 94.6~ms for \ours{}, 94.9~ms for w/o Peer, and 47.9~ms for BTRDR-BW. These measurements include candidate handling and sequential previews under shared server load. They do not measure isolated neural inference. The service simulation does not advance its clock during these computations or charge signaling delays. A deployment study would need to include controller latency, resource changes during computation, and the distribution of slow rounds.
+The mean wall time of the policy decision call in the parallel evaluation is 94.6~ms for \ours{}, 102.8~ms for w/o Peer, 84.9~ms for w/o PeerOpp, and 47.9~ms for BTRDR-BW. These measurements include candidate handling and sequential previews under shared server load. They do not measure isolated neural inference. The service simulation does not advance its clock during these computations or charge signaling delays. A deployment study would need to include controller latency, resource changes during computation, and the distribution of slow rounds.
 
 \section{Conclusion}\label{sec:end}
 A proactive optical reservation changes which paths other flows can still use. \ours{} represents that change through separate sharing and terminal-conflict messages, an estimate of lost or restored alternatives, and a six-state cooperative gate that separates rate-upgrade and peer-unblocking opportunities from redundant steady-state switching. On the heterogeneous benchmark across three training seeds, the policy lowers mean waiting, interruption, and delay simultaneously, reducing total service cost by 16.04\% relative to bandwidth-aware greedy routing while winning 59 of 60 model--trace pairs at the expense of 24.0\% more inter-satellite acquisitions. The homogeneous benchmark provides no clear advantage over proactive heuristic routing.
 
-The most consequential deployment question is how often a controller should spend another acquisition to avoid an interruption or free a throttled corridor. A measured terminal energy model and delayed reservation feedback would allow that decision to be trained against an operational cost. A fresh traffic set, matched six-state peer ablations, and separate controls for the two graph channels would further isolate which part of the observed improvement stems from explicit peer messages versus rate-aware switching.
+The most consequential deployment question is how often a controller should spend another acquisition to avoid an interruption or free a throttled corridor. A measured terminal energy model and delayed reservation feedback would allow that decision to be trained against an operational cost. A fresh traffic set, multi-seed replication of w/o PeerOpp, and separate controls for the two graph channels would further refine how much of the remaining difference between graph routing and candidate-level peer scoring stems from each message type.
