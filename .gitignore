@@ -14,6 +14,8 @@ __pycache__/
 outputs/
 build/
 dist/
+# LaTeX 编译产物目录（aux/log/pdf/synctex 等中间文件），不纳入版本库。
+latex/out/
 # 本地参考文献、草稿目录与未引用原图不纳入版本库。
 myPapers/
 workingPaper/
