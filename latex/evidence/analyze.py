@@ -46,8 +46,10 @@ def runs(scene, method, train=None, batch=None):
         sub = sub[sub.A_batch == str(batch)]
     for _, frame in sub.groupby(["training_seed", "A_batch"]):
         assert sorted(frame.seed) == list(range(1101, 1121))
-    if scene == "B" and method in (M, P) and train is None:
-        assert set(sub.training_seed) == {"7", "17"} and len(sub) == 40
+    if scene == "B" and method == M and train is None:
+        assert set(sub.training_seed) == {"7", "17", "27"} and len(sub) == 60
+    if scene == "B" and method == P and train is None:
+        assert set(sub.training_seed) in ({"7", "17"}, {"7", "17", "27"})
     x = sub.groupby("seed")[cols].mean()
     assert len(x) == 20
     return x
@@ -78,10 +80,14 @@ for name in (M, P):
     x = runs("B", name)
     print(name, x.mean().round(4).to_dict(), "SD", x.J.std())
 full, peer, bw, rand = [runs("B", name) for name in (M, P, BW, RAND)]
-for seed in (7, 17):
+m_seeds = sorted(data[(data.scenario == "B") & (data.method == M)].training_seed.unique(), key=int)
+p_seeds = sorted(data[(data.scenario == "B") & (data.method == P)].training_seed.unique(), key=int)
+common_seeds = sorted(set(m_seeds) & set(p_seeds), key=int)
+for seed in m_seeds:
     trial = runs("B", M, seed)
     pair(f"B {seed} vs BW", trial, bw)
-    pair(f"B {seed} vs ablation", trial, runs("B", P, seed))
+    if seed in p_seeds:
+        pair(f"B {seed} vs ablation", trial, runs("B", P, seed))
 # 论文聚焦两组比较，按 Holm 顺序校正。后续其他对照仅作描述性分析。
 pvals = np.array([pair("B vs BW", full, bw), pair("B vs ablation", full, peer)])
 order = np.argsort(pvals)
@@ -99,23 +105,31 @@ print("B minus BW", (full - bw).mean().round(5).to_dict())
 mpl.rcParams.update({"font.family": "DejaVu Sans", "pdf.fonttype": 42, "font.size": 8,
                      "axes.spines.top": False, "axes.spines.right": False,
                      "axes.linewidth": .55, "xtick.major.width": .55, "ytick.major.width": .55})
-blue, rust, gray = "#125475", "#a94721", "#52616e"
-fig, axes = plt.subplots(1, 2, figsize=(7.06, 2.34), sharey=True)
-for ax, name, ref in zip(axes, [BW, P], [bw, peer]):
-    # 横坐标按原始业务种子排列，线段连接同一业务轨迹的两个训练结果。
+blue, rust, green, gray = "#125475", "#a94721", "#2a7f62", "#52616e"
+seed_styles = {
+    "7": dict(s=14, color=blue, marker="o", label="Seed 7"),
+    "17": dict(s=17, edgecolors=rust, facecolors="white", marker="^", label="Seed 17"),
+    "27": dict(s=14, edgecolors=green, facecolors="white", marker="s", label="Seed 27"),
+}
+fig, axes = plt.subplots(1, 2, figsize=(7.06, 2.42), sharey=True)
+for ax, name, ref, seeds_used in zip(axes, [BW, P], [bw, peer], [m_seeds, common_seeds]):
+    # 横坐标按原始业务种子排列，线段连接同一业务轨迹上所有配对训练种子极值。
     x = np.arange(1, 21)
-    d7 = runs("B", M, 7).J - (ref if name == BW else runs("B", name, 7)).J
-    d17 = runs("B", M, 17).J - (ref if name == BW else runs("B", name, 17)).J
+    diffs = {
+        s: (runs("B", M, s).J - (ref if name == BW else runs("B", name, s)).J).to_numpy()
+        for s in seeds_used
+    }
+    arr = np.vstack([diffs[s] for s in seeds_used])
     ax.axhline(0, color="#192f40", lw=.8)
-    ax.vlines(x, d7, d17, color="#919ca6", lw=.8)
-    ax.scatter(x, d7, s=13, color=blue, label="Seed 7", zorder=3)
-    ax.scatter(x, d17, s=17, edgecolors=rust, facecolors="white", marker="^", label="Seed 17", zorder=3)
-    ax.scatter(x, (d7+d17)/2, s=10, color="black", marker="D", label="Mean", zorder=4)
-    ax.set(xticks=[1,5,10,15,20], xlabel="Traffic seed minus 1100", xlim=(.2,20.8))
+    ax.vlines(x, arr.min(axis=0), arr.max(axis=0), color="#919ca6", lw=.8)
+    for s in seeds_used:
+        ax.scatter(x, diffs[s], zorder=3, **seed_styles[s])
+    ax.scatter(x, arr.mean(axis=0), s=11, color="black", marker="D", label="Mean", zorder=4)
+    ax.set(xticks=[1, 5, 10, 15, 20], xlabel="Traffic seed minus 1100", xlim=(.2, 20.8))
     ax.set_title("Hetero-MAPPO minus " + name, fontsize=8.5)
     ax.grid(axis="y", color="#dde2e5", lw=.4)
 axes[0].set_ylabel("Paired cost difference (/s)")
-fig.legend(*axes[0].get_legend_handles_labels(), loc="upper center", ncol=3, frameon=False)
+fig.legend(*axes[0].get_legend_handles_labels(), loc="upper center", ncol=4, frameon=False)
 fig.subplots_adjust(left=.093, right=.991, bottom=.22, top=.76, wspace=.11)
 fig.savefig(FIG / "paired.pdf", metadata={"CreationDate": None})
 plt.close(fig)

@@ -103,11 +103,12 @@ Index & Source & Quantity for route $p$\\
 9 & Own & Excess $T_i(p)$ over fastest feasible transfer\\
 10 & Own & Normalized excess capacity above $r_i$\\
 11 & Peer & Summed increase in fastest surviving transfer time\\
+12 & Own & Effective rate gain over serving path $\pos{R_i(p)-R_i(S_i)}/r_i$\\
 \bottomrule
 \end{tabular}
 \end{table}
 
-Table~\ref{tab:residual} distinguishes self and peer quantities. The first eight apply to both scenarios. The last four distinguish rate-limited paths. We log-transform nonnegative time differences using $\log(1+x)$ with time in seconds. Lost fractions and stranded counts are capped at four. Relief is capped at eight before the log transform. When no option survives, the stranded and delay features record the loss and the bandwidth-degradation term is omitted for that peer.
+Table~\ref{tab:residual} distinguishes self and peer quantities. The first eight apply to both scenarios. The last five distinguish rate-limited paths. Feature~12 activates only when a flow currently holding a working path $S_i$ without a pending target considers a candidate $p$ that strictly increases its effective delivery rate ($R_i(p)>1.01\,R_i(S_i)$), and vanishes otherwise. We log-transform nonnegative time differences using $\log(1+x)$ with time in seconds. Lost fractions and stranded counts are capped at four. Relief is capped at eight before the log transform. When no option survives, the stranded and delay features record the loss and the bandwidth-degradation term is omitted for that peer.
 
 For feature vector $c_{ip}$ the learned correction is
 \begin{equation}
@@ -116,17 +117,26 @@ For feature vector $c_{ip}$ the learned correction is
 \end{equation}
 A 16-unit hidden layer and bias-free maps preserve zero corrections for keep and cancel. The output weights start at zero except for an optional rate-aware initialization described in Section~\ref{sec:training}. The correction is learned from the team objective. It estimates a useful score adjustment and has no guaranteed calibration in seconds.
 
-\subsection{Route Group, Urgency, and Deterministic Decoding}
-Let $\mathcal P_i$ denote the $M_i$ legal route actions. We assign a state $g$ in priority order: pending target, no service, expiring service, or stable service. Expiring service requires $L_{S_i}\le10$~s and $T_i(S_i)>L_{S_i}$. For this state only we subtract the mean residual over legal paths,
+\subsection{Cooperative Opportunity-Aware Group Decoding}
+Let $\mathcal P_i$ denote the $M_i$ legal route actions. A four-state gate groups all nonexpiring live transfers together, forcing a trade-off between suppressing unnecessary churn and allowing rate upgrades or peer-yielding handovers. We extend the group state $g\in\{0,\dots,5\}$ in strict priority order:
+\begin{enumerate}
+\item pending target ($g=3$), if $T_i$ is in acquisition;
+\item no service ($g=2$), if the flow is unserved or interrupted;
+\item expiring service ($g=1$), if $L_{S_i}\le10$~s and $T_i(S_i)>L_{S_i}$;
+\item bandwidth-upgrade opportunity ($g=4$), if at least one legal candidate strictly improves effective delivery rate ($c_{ip,12}>10^{-4}$);
+\item peer-unblocking opportunity ($g=5$), if no upgrade exists but at least one legal candidate can relieve a blocked peer ($c_{ip,7}>10^{-4}$);
+\item redundant steady service ($g=0$), otherwise.
+\end{enumerate}
+Under the peer-ablation control (\emph{w/o Peer}), state~$5$ is disabled so peer relief signals cannot leak through the discrete gate while own-rate upgrade state~$4$ remains active. For the expiring state~$1$ only, we subtract the mean residual over legal paths,
 \begin{equation}
- \tilde r_{ip}=r_{ip}-\ind\{g=\text{expiring}\}
+ \tilde r_{ip}=r_{ip}-\ind\{g=1\}
  \frac{1}{M_i}\sum_{q\in\mathcal P_i}r_{iq}.
 \end{equation}
 If $M_i>0$, the final route logits are
 \begin{equation}
  l_{ip}=z_{ip}+\tilde r_{ip}+b_g-\log M_i.\label{eq:route}
 \end{equation}
-All legal actions share a softmax. Illegal actions have zero probability. If $M_i=0$, only the legal nonroute options participate. The four trainable biases $b_g$ allow different switching preferences without imposing a lifetime-based prohibition.
+All legal actions share a softmax. Illegal actions have zero probability. If $M_i=0$, only the legal nonroute options participate. The six trainable biases $b_g$ allow the controller to encourage rate upgrades and peer-unblocking handovers without weakening its restraint on redundant steady-state switching, and without imposing a lifetime-based hard prohibition.
 
 \emph{Proposition 2.} The unnormalized mass assigned to routing is
 \begin{equation}
