@@ -11,18 +11,22 @@ main{flex:1;overflow:auto;position:relative;background:#e3ebf2;cursor:grab;touch
 main svg{display:block;margin:auto;background:#fff;box-shadow:0 0 14px #263d5b20}
 #zoom{min-width:41px;text-align:center;font-variant-numeric:tabular-nums}
 .node{cursor:pointer}.node:hover>rect,.node:focus-visible>rect,.current>rect{stroke:#b9530a;stroke-width:6}
-.faded{opacity:.14}.inbound>path:last-child,.outbound>path:last-child{stroke-width:4.5}
+.faded{opacity:.14}.node.faded.neighbor{opacity:.68}.inbound>path:last-child,.outbound>path:last-child{stroke-width:4.5}
 .inbound>path:last-child{stroke:#1664bd}.outbound>path:last-child{stroke:#068066}
 footer{align-items:flex-start}#relations{flex:1;min-width:240px}#relations>div{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:3px 0}
 #relations button{font-size:13px;padding:3px 8px}#ins{color:#155b9e}#outs{color:#036453}
 #where{font-weight:600}#label{color:#365670}#actions{display:flex;gap:5px}
-@media(max-width:750px){header,footer{padding:5px;font-size:12px;gap:4px}header strong{font-size:14px}button{padding:5px 6px}footer{max-height:35dvh;overflow:auto}#relations{min-width:100%}}
+#actions{flex-direction:column}#actions>div{display:flex;gap:4px}#actions [hidden]{display:none}
+#here{flex:1;color:#125789}#guide button{font-size:13px;padding:4px 6px}button:disabled{color:#8897a3;cursor:default}
+#where{margin-right:10px}#label{color:#213c55}#relations{line-height:1.65}
+.stage{cursor:pointer}.stage:hover>rect,.stage:focus-visible>rect,.stage.selectedStep>rect{fill:white;fill-opacity:.94;stroke:#7ca8bf;stroke-width:2}
+@media(max-width:750px){header,footer{padding:5px;font-size:12px;gap:4px}header strong{font-size:14px}button{padding:5px 6px}footer{max-height:42dvh;overflow:auto}#actions{width:100%;flex-direction:row;flex-wrap:wrap}#relations button{font-size:12px}#actions #guide{flex:1;min-width:255px}#relations{min-width:100%}}
 @media print{header,footer{display:none}body,main{display:block;height:auto;overflow:visible}main svg{width:100%!important;height:auto!important;box-shadow:none}.faded{opacity:1}}
 </style>
 <header><strong>Hetero-MAPPO　双编码器全图</strong>
 <button data-frame="all">全图</button><button data-frame="ae">Actor 编码器</button><button data-frame="ah">动作选择</button><button data-frame="ve">Critic 编码器</button><button data-frame="vh">价值估计</button>
 <button id="minus" aria-label="缩小">−</button><span id="zoom"></span><button id="plus" aria-label="放大">＋</button></header>
-<main><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="3800" height="3670" viewBox="0 0 3800 3670">
+<main><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4728" height="3670" viewBox="0 0 4728 3670">
 <title>Hetero-MAPPO 双编码器网络结构 · 场景 B</title><style>text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif}</style><defs><g id="d18_0_58" fill="#385a79"><circle cx="-25.8" cy="-3.2" r="2.3"/><circle cx="-19.3" cy="-3.2" r="2.3"/><circle cx="-12.9" cy="-3.2" r="2.3"/><circle cx="-6.4" cy="-3.2" r="2.3"/><circle cx="0" cy="-3.2" r="2.3"/><circle cx="6.4" cy="-3.2" r="2.3"/><circle cx="12.9" cy="-3.2" r="2.3"/><circle cx="19.3" cy="-3.2" r="2.3"/><circle cx="25.8" cy="-3.2" r="2.3"/><circle cx="-25.8" cy="3.2" r="2.3"/><circle cx="-19.3" cy="3.2" r="2.3"/><circle cx="-12.9" cy="3.2" r="2.3"/><circle cx="-6.4" cy="3.2" r="2.3"/><circle cx="0" cy="3.2" r="2.3"/><circle cx="6.4" cy="3.2" r="2.3"/><circle cx="12.9" cy="3.2" r="2.3"/><circle cx="19.3" cy="3.2" r="2.3"/><circle cx="25.8" cy="3.2" r="2.3"/></g>
 <g id="d4_0_58" fill="#385a79"><circle cx="-12" cy="0" r="2.9"/><circle cx="-4" cy="0" r="2.9"/><circle cx="4" cy="0" r="2.9"/><circle cx="12" cy="0" r="2.9"/></g>
 <g id="d20_0_58" fill="#385a79"><circle cx="-26.1" cy="-2.9" r="2.1"/><circle cx="-20.3" cy="-2.9" r="2.1"/><circle cx="-14.5" cy="-2.9" r="2.1"/><circle cx="-8.7" cy="-2.9" r="2.1"/><circle cx="-2.9" cy="-2.9" r="2.1"/><circle cx="2.9" cy="-2.9" r="2.1"/><circle cx="8.7" cy="-2.9" r="2.1"/><circle cx="14.5" cy="-2.9" r="2.1"/><circle cx="20.3" cy="-2.9" r="2.1"/><circle cx="26.1" cy="-2.9" r="2.1"/><circle cx="-26.1" cy="2.9" r="2.1"/><circle cx="-20.3" cy="2.9" r="2.1"/><circle cx="-14.5" cy="2.9" r="2.1"/><circle cx="-8.7" cy="2.9" r="2.1"/><circle cx="-2.9" cy="2.9" r="2.1"/><circle cx="2.9" cy="2.9" r="2.1"/><circle cx="8.7" cy="2.9" r="2.1"/><circle cx="14.5" cy="2.9" r="2.1"/><circle cx="20.3" cy="2.9" r="2.1"/><circle cx="26.1" cy="2.9" r="2.1"/></g>
@@ -63,7 +67,126 @@ footer{align-items:flex-start}#relations{flex:1;min-width:240px}#relations>div{d
 <g id="d1_1_57" fill="#2574c9"><circle cx="0" cy="0" r="7"/></g>
 <g id="d1_2_57" fill="#128059"><circle cx="0" cy="0" r="7"/></g>
 <marker id="normal" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" viewBox="0 0 16 16" orient="auto" refX="14" refY="8"><path d="M3 2 L14 8 3 14" fill="none" stroke="#708296" stroke-width="2.5" stroke-linejoin="round"/></marker><marker id="gate" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" viewBox="0 0 16 16" orient="auto" refX="14" refY="8"><path d="M3 2 L14 8 3 14" fill="none" stroke="#9267b0" stroke-width="2.5" stroke-linejoin="round"/></marker><marker id="skip" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" viewBox="0 0 16 16" orient="auto" refX="14" refY="8"><path d="M3 2 L14 8 3 14" fill="none" stroke="#507cb4" stroke-width="2.5" stroke-linejoin="round"/></marker></defs>
-<rect x="0" y="0" width="3800" height="3670" rx="0" fill="white" stroke="none" stroke-width="2" />
+<rect x="0" y="0" width="4728" height="3670" rx="0" fill="white" stroke="none" stroke-width="2" />
+<rect x="15" y="211" width="434" height="3362" rx="27" fill="#f3f8fe" stroke="none" stroke-width="2" />
+<text x="232" y="272.9" font-size="32" font-weight="700" fill="#185bb2" text-anchor="middle" >策略如何选路</text>
+<text x="232" y="335.8" font-size="23" font-weight="500" fill="#466078" text-anchor="middle" >从 01 开始，沿箭头向上读</text>
+<g class="stage" data-side="a" data-step="01" data-ids="a-state a-options a-pathIn a-pe a-flowIn a-dem a-edgeIn a-term a-idx a-peerIn"><rect x="18" y="3238.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="418" cy="3287" r="27" fill="#185bb2"/><text x="418" y="3295.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >01</text>
+<text x="31" y="3296.9" font-size="29" font-weight="700" fill="#185bb2" text-anchor="start" >读取当前资源</text>
+<text x="31" y="3352.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >首条流读取轮首快照。此后，</text>
+<text x="31" y="3392.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >每条流都依据最新的资源占用，</text>
+<text x="31" y="3432.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >检查哪些路径可选。</text>
+</g>
+<path d="M418 3249 V2979 l-8 12 m8 -12 l8 12" fill="none" stroke="#185bb2" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="a" data-step="02" data-ids="a-p0 a-alts a-f a-e a-peerVec"><rect x="18" y="2887.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="418" cy="2936" r="27" fill="#185bb2"/><text x="418" y="2944.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >02</text>
+<text x="31" y="2945.9" font-size="29" font-weight="700" fill="#185bb2" text-anchor="start" >汇入可行备路</text>
+<text x="31" y="3001.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >每条候选路径先编码为 P₀。</text>
+<text x="31" y="3041.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >同一条流的可行候选汇聚后，</text>
+<text x="31" y="3081.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >与流特征一起生成 F。</text>
+</g>
+<path d="M418 2898 V2633 l-8 12 m8 -12 l8 12" fill="none" stroke="#185bb2" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="a" data-step="03" data-ids="a-z a-zPool a-rel a-sum a-P0 a-raw a-E a-lin a-mlp"><rect x="18" y="2541.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="418" cy="2590" r="27" fill="#185bb2"/><text x="418" y="2598.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >03</text>
+<text x="31" y="2599.9" font-size="29" font-weight="700" fill="#185bb2" text-anchor="start" >合并同一份需求</text>
+<text x="31" y="2655.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >若两条备路经过同一条边，</text>
+<text x="31" y="2695.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >先合并它们的需求，再加入</text>
+<text x="31" y="2735.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >这条流已有的占用信息。</text>
+</g>
+<path d="M418 2552 V2275 l-8 12 m8 -12 l8 12" fill="none" stroke="#185bb2" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="a" data-step="04" data-ids="a-share a-port a-counts a-mS a-mT a-F a-aux a-add"><rect x="18" y="2183.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="418" cy="2232" r="27" fill="#185bb2"/><text x="418" y="2240.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >04</text>
+<text x="31" y="2241.9" font-size="29" font-weight="700" fill="#185bb2" text-anchor="start" >辨别两种竞争</text>
+<text x="31" y="2297.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >同边分支找出共享同一边的流。</text>
+<text x="31" y="2337.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >端口分支检查是否有其他流</text>
+<text x="31" y="2377.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >要让同一终端指向不同卫星。</text>
+</g>
+<path d="M418 2194 V1911 l-8 12 m8 -12 l8 12" fill="none" stroke="#185bb2" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="a" data-step="05" data-ids="a-res a-D a-hop a-update a-P a-delta a-mask"><rect x="18" y="1819.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="418" cy="1868" r="27" fill="#185bb2"/><text x="418" y="1876.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >05</text>
+<text x="31" y="1877.9" font-size="29" font-weight="700" fill="#185bb2" text-anchor="start" >将竞争带回路径</text>
+<text x="31" y="1933.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >两类消息和竞争流数形成 D。</text>
+<text x="31" y="1973.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >把沿途各跳的 D 汇入路径，</text>
+<text x="31" y="2013.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >再加回初始表示，得到 P。</text>
+</g>
+<path d="M418 1830 V1512 l-8 12 m8 -12 l8 12" fill="none" stroke="#185bb2" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="a" data-step="06" data-ids="a-fanF a-post a-held a-C a-FC a-regime a-gate"><rect x="18" y="1420.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="418" cy="1469" r="27" fill="#185bb2"/><text x="418" y="1477.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >06</text>
+<text x="31" y="1478.9" font-size="29" font-weight="700" fill="#185bb2" text-anchor="start" >准备动作表示</text>
+<text x="31" y="1534.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >汇总在服、在建和候选资源。</text>
+<text x="31" y="1574.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >与 F 拼接后，保持和取消也能</text>
+<text x="31" y="1614.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >像候选路径一样参与打分。</text>
+</g>
+<path d="M418 1431 V1023 l-8 12 m8 -12 l8 12" fill="none" stroke="#185bb2" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="a" data-step="07" data-ids="a-k0 a-k1 a-c0 a-c1 a-kp a-cp a-kAdd a-cAdd a-score a-shift"><rect x="18" y="931.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="418" cy="980" r="27" fill="#185bb2"/><text x="418" y="988.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >07</text>
+<text x="31" y="989.9" font-size="29" font-weight="700" fill="#185bb2" text-anchor="start" >修正路径分数</text>
+<text x="31" y="1045.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >同伴修正可以改变路径排名。</text>
+<text x="31" y="1085.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >门控给每条路加上相同偏移，</text>
+<text x="31" y="1125.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >调节选路相对保持和取消的概率。</text>
+</g>
+<path d="M418 942 V498 l-8 12 m8 -12 l8 12" fill="none" stroke="#185bb2" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="a" data-step="08" data-ids="a-keep a-cancel a-route a-soft a-train a-test"><rect x="18" y="406.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="418" cy="455" r="27" fill="#185bb2"/><text x="418" y="463.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >08</text>
+<text x="31" y="464.9" font-size="29" font-weight="700" fill="#185bb2" text-anchor="start" >选择并执行动作</text>
+<text x="31" y="520.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >排除非法动作后得到概率。</text>
+<text x="31" y="560.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >本流选定动作，环境更新占用，</text>
+<text x="31" y="600.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >再轮到下一条流。</text>
+</g>
+<rect x="4279" y="211" width="434" height="3362" rx="27" fill="#f0faf7" stroke="none" stroke-width="2" />
+<text x="4496" y="272.9" font-size="32" font-weight="700" fill="#05705b" text-anchor="middle" >价值如何合成</text>
+<text x="4496" y="335.8" font-size="23" font-weight="500" fill="#466078" text-anchor="middle" >从 01 开始，沿箭头向上读</text>
+<g class="stage" data-side="v" data-step="01" data-ids="v-state v-obs4 v-obs10 v-pathIn v-pe v-flowIn v-dem v-edgeIn v-term v-idx"><rect x="4282" y="3238.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="4310" cy="3287" r="27" fill="#05705b"/><text x="4310" y="3295.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >01</text>
+<text x="4350" y="3296.9" font-size="29" font-weight="700" fill="#05705b" text-anchor="start" >固定轮首快照</text>
+<text x="4350" y="3352.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >在第一条流行动前，读取全网图、</text>
+<text x="4350" y="3392.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >逐流带宽和全局统计。</text>
+<text x="4350" y="3432.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >本轮只计算一次状态价值。</text>
+</g>
+<path d="M4310 3249 V2979 l-8 12 m8 -12 l8 12" fill="none" stroke="#05705b" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="v" data-step="02" data-ids="v-p0 v-alts v-f v-e"><rect x="4282" y="2887.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="4310" cy="2936" r="27" fill="#05705b"/><text x="4310" y="2944.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >02</text>
+<text x="4350" y="2945.9" font-size="29" font-weight="700" fill="#05705b" text-anchor="start" >独立编码全网</text>
+<text x="4350" y="3001.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >用价值网络自己的权重编码。</text>
+<text x="4350" y="3041.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >流表示 F 保留业务状态，</text>
+<text x="4350" y="3081.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >边表示 E 送往全局汇聚。</text>
+</g>
+<path d="M4310 2898 V2633 l-8 12 m8 -12 l8 12" fill="none" stroke="#05705b" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="v" data-step="03" data-ids="v-z v-zPool v-rel v-sum v-P0 v-raw v-E"><rect x="4282" y="2541.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="4310" cy="2590" r="27" fill="#05705b"/><text x="4310" y="2598.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >03</text>
+<text x="4350" y="2599.9" font-size="29" font-weight="700" fill="#05705b" text-anchor="start" >按流与边归组</text>
+<text x="4350" y="2655.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >一条流在一条边上形成一份</text>
+<text x="4350" y="2695.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >需求 z。保留所属流索引，</text>
+<text x="4350" y="2735.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >便于稍后按流汇总。</text>
+</g>
+<path d="M4310 2552 V2275 l-8 12 m8 -12 l8 12" fill="none" stroke="#05705b" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="v" data-step="04" data-ids="v-share v-port v-counts v-mS v-mT v-F"><rect x="4282" y="2183.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="4310" cy="2232" r="27" fill="#05705b"/><text x="4310" y="2240.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >04</text>
+<text x="4350" y="2241.9" font-size="29" font-weight="700" fill="#05705b" text-anchor="start" >提取竞争信息</text>
+<text x="4350" y="2297.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >分开汇聚同边与端口消息。</text>
+<text x="4350" y="2337.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >均值反映其他流的需求，</text>
+<text x="4350" y="2377.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >计数保留竞争规模。</text>
+</g>
+<path d="M4310 2194 V1911 l-8 12 m8 -12 l8 12" fill="none" stroke="#05705b" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="v" data-step="05" data-ids="v-res v-D v-hop v-update v-P v-globals"><rect x="4282" y="1819.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="4310" cy="1868" r="27" fill="#05705b"/><text x="4310" y="1876.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >05</text>
+<text x="4350" y="1877.9" font-size="29" font-weight="700" fill="#05705b" text-anchor="start" >保留两种视角</text>
+<text x="4350" y="1933.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >P 保留候选路径的差异，</text>
+<text x="4350" y="1973.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >D 描述各项资源需求的竞争。</text>
+<text x="4350" y="2013.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >两者分别汇聚后送向竞争头。</text>
+</g>
+<path d="M4310 1830 V1512 l-8 12 m8 -12 l8 12" fill="none" stroke="#05705b" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="v" data-step="06" data-ids="v-fanF v-fanP v-fanD v-fanE v-selfin v-pathMean v-demMean v-mean"><rect x="4282" y="1420.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="4310" cy="1469" r="27" fill="#05705b"/><text x="4310" y="1477.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >06</text>
+<text x="4350" y="1478.9" font-size="29" font-weight="700" fill="#05705b" text-anchor="start" >分别按流和全图汇聚</text>
+<text x="4350" y="1534.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >每条流分别汇聚 P 和 D。</text>
+<text x="4350" y="1574.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >全图的 F 与 E 则分别取均值，</text>
+<text x="4350" y="1614.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >与全局统计一起送往全局头。</text>
+</g>
+<path d="M4310 1431 V1023 l-8 12 m8 -12 l8 12" fill="none" stroke="#05705b" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="v" data-step="07" data-ids="v-self64 v-comp128 v-bw4 v-all138 v-self v-comp v-bw v-global"><rect x="4282" y="931.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="4310" cy="980" r="27" fill="#05705b"/><text x="4310" y="988.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >07</text>
+<text x="4350" y="989.9" font-size="29" font-weight="700" fill="#05705b" text-anchor="start" >计算四路价值</text>
+<text x="4350" y="1045.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >自身、竞争、带宽三个头</text>
+<text x="4350" y="1085.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >各为每条流输出一个标量。</text>
+<text x="4350" y="1125.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >全局头只对整张图打分一次。</text>
+</g>
+<path d="M4310 942 V498 l-8 12 m8 -12 l8 12" fill="none" stroke="#05705b" opacity=".48" stroke-width="2.8" stroke-linecap="round"/><g class="stage" data-side="v" data-step="08" data-ids="v-flowV v-sigma v-base v-V"><rect x="4282" y="406.5" width="428" height="233" rx="15" fill="transparent" stroke="none" stroke-width="2" />
+<circle cx="4310" cy="455" r="27" fill="#05705b"/><text x="4310" y="463.5" font-size="25" font-weight="700" fill="white" text-anchor="middle" >08</text>
+<text x="4350" y="464.9" font-size="29" font-weight="700" fill="#05705b" text-anchor="start" >合成训练基准</text>
+<text x="4350" y="520.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >先在每条流内相加，再跨流</text>
+<text x="4350" y="560.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >求和，最后加全局基值。</text>
+<text x="4350" y="600.5" font-size="22" font-weight="500" fill="#122e4c" text-anchor="start" >训练用 V(S) 估计动作优势。</text>
+</g>
+<g transform="translate(464 0)"><rect x="0" y="0" width="3800" height="3670" rx="0" fill="white" stroke="none" stroke-width="2" />
 <rect x="30" y="211" width="2070" height="3362" rx="32" fill="white" stroke="#aac7e3" stroke-width="2.7" />
 <rect x="2130" y="211" width="1640" height="3362" rx="32" fill="white" stroke="#a2cfc5" stroke-width="2.7" />
 <rect x="44" y="1685" width="1612" height="1676" rx="29" fill="#e9f5ff" stroke="#a6c8df" stroke-width="1.8" fill-opacity=".18" stroke-opacity=".48"/>
@@ -922,7 +1045,8 @@ footer{align-items:flex-start}#relations{flex:1;min-width:240px}#relations>div{d
 </g>
 <text x="35" y="108.4" font-size="54" font-weight="700" fill="#122e4c" text-anchor="start" >Hetero-MAPPO   /   双编码器网络结构</text>
 <text x="3762" y="101.9" font-size="35" font-weight="600" fill="#122e4c" text-anchor="end" >场景 B　·　六态协同门控　·　374,429 个可训练参数</text>
-<text x="38" y="175.8" font-size="26" font-weight="500" fill="#466078" text-anchor="start" >从底部向上读。两个编码器结构相同、各有 131,456 个独立参数。模块内从左向右读取每层宽度。</text>
+<text x="38" y="175.8" font-size="26" font-weight="500" fill="#466078" text-anchor="start" >从底部向上读。两个编码器结构相同，各有 131,456 个独立参数。模块内从左向右读取每层宽度。</text>
+<text x="1866" y="99.9" font-size="29" font-weight="550" fill="#365670" text-anchor="middle" >训练时，结合环境奖励、事件间隔与前后状态估值计算优势，用它更新 Actor。</text>
 <use xlink:href="#d1_0_57" x="2252" y="164" data-channels="1"/><text x="2276" y="172.2" font-size="24" font-weight="600" fill="#466078" text-anchor="start" >输入</text>
 <use xlink:href="#d1_1_57" x="2397" y="164" data-channels="1"/><text x="2419" y="172.2" font-size="24" font-weight="600" fill="#466078" text-anchor="start" >隐藏</text>
 <use xlink:href="#d1_2_57" x="2539" y="164" data-channels="1"/><text x="2561" y="172.2" font-size="24" font-weight="600" fill="#466078" text-anchor="start" >输出</text>
@@ -933,9 +1057,10 @@ footer{align-items:flex-start}#relations{flex:1;min-width:240px}#relations>div{d
 <text x="3728" y="266.5" font-size="25" font-weight="550" fill="#05705b" text-anchor="end" >在轮首完整快照上集中估值   ·   147,044 个参数</text>
 <text x="37" y="3629.2" font-size="24" font-weight="500" fill="#466078" text-anchor="start" >LN 表示层归一化。多层感知机的隐藏层使用 LeakyReLU（0.1）。池化以均值为基准，将最大值与注意力加权值相对均值的差拼接后做残差修正。</text>
 <text x="3760" y="3629.2" font-size="24" font-weight="500" fill="#466078" text-anchor="end" >实线为主计算，虚线为残差或条件输入。交叉无点表示不相连。</text>
-</svg></main>
+</g></svg></main>
 <footer>
-<div id="actions"><button id="startA">从 Actor 输入开始</button><button id="startV">从 Critic 输入开始</button></div>
+<div id="actions"><div><button id="startA">从 Actor 输入开始</button><button id="startV">从 Critic 输入开始</button></div>
+<div id="guide" hidden><button id="back">上一步</button><button id="here" title="查看这一步的全部模块"></button><button id="next">下一步</button></div></div>
 <div id="relations" aria-live="polite"><span id="where"></span><span id="label"></span><div id="ins"></div><div id="outs"></div></div>
 <button id="near" aria-pressed="false">只看相邻模块</button><button id="reset">清除高亮</button>
 </footer>
@@ -944,7 +1069,7 @@ footer{align-items:flex-start}#relations{flex:1;min-width:240px}#relations>div{d
 // 页面直接携带与印刷版相同的 SVG。所有定位、连线追踪均使用图中的模块标识，不依赖外部资源。
 const find=id=>document.getElementById(id),view=document.querySelector('main'),svg=view.querySelector('svg')
 const W=svg.viewBox.baseVal.width,H=svg.viewBox.baseVal.height,items=Array.from(svg.querySelectorAll('.node')),edges=Array.from(svg.querySelectorAll('.edge'))
-const frames={all:[0,0,W,H],ae:[20,1690,2090,1940],ah:[20,180,2090,1610],ve:[2115,1690,1680,1940],vh:[2115,180,1680,1610]}
+const frames={all:[0,0,W,H],ae:[0,1690,2575,1940],ah:[0,180,2575,1610],ve:[2575,1690,2153,1940],vh:[2575,180,2153,1610]}
 const title=id=>find(id).querySelector('title').textContent
 let factor=1,chosen='',local=false,mode='all'
 function scale(z){
@@ -965,10 +1090,198 @@ function grow(r,px=view.clientWidth/2,py=view.clientHeight/2){
  const x=(px+vr.left-b.left)/factor,y=(py+vr.top-b.top)/factor
  scale(factor*r);view.scrollTo(x*factor-px,y*factor-py)
 }
+// 图上每一段说明与一组模块对应。静态导出、分步导读和点击追踪共用同一套编号。
+const stages=[...svg.querySelectorAll('.stage')],stepById=new Map()
+for(const g of stages){
+ const {side,step,ids}=g.dataset
+ g.members=ids.split(' ')
+ for(const key of g.members)stepById.set(key,g)
+ const fields=[...g.querySelectorAll('text')].map(t=>t.textContent)
+ g.heading=(side==='a'?'Actor':'Critic')+' · '+step+'　'+fields[1]
+ g.explanation=fields.slice(2).join('')
+ g.setAttribute('tabindex','0');g.setAttribute('role','button');g.setAttribute('aria-label',g.heading)
+ g.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();showStage(g)}}
+}
+// 名称保持简短，正文说明输入怎样变换，以及同一表示在哪些分支被再次使用。
+const notes={
+ "a-state": "本轮按随机顺序逐流决策。读入前面各流已更新的资源占用，为当前流生成候选和竞争信息。",
+ "a-options": "环境判断哪些动作在物理上可执行。合法路径数 K 用于门控修正，非法动作在计算概率前被排除。",
+ "a-pathIn": "每个候选单独输入跳数、时延、剩余寿命和可行性等 18 项特征。属于同一条流的候选在下一步按流归组。",
+ "a-pe": "标明这条边在路径中的位置及是否为端跳，让同一条边在不同路径中具有各自的上下文。",
+ "a-flowIn": "流特征和可行备路汇成 F。在服、在建等状态还直接进入六态判定，不必先从 F 中恢复。",
+ "a-dem": "流–边关系既描述持有和需求，也标出哪些边属于在服路径或在建目标，供动作头分组汇聚。",
+ "a-edgeIn": "物理边的 18 项原始特征走两条路。一条生成 E，另一条直接参与需求编码和竞争融合。",
+ "a-term": "终端的占用状态、槽位和预计释放时间等信息帮助判断不同指向的冲突。",
+ "a-idx": "索引把业务流、边和终端对应起来。模型据此查找其他竞争流，避免把同一条流的多条路径重复计数。",
+ "a-p0": "每条路径由 18 维编码成 64 维 P₀。它既参与流编码和需求计算，也通过残差连接保留到最终路径表示。",
+ "a-alts": "只汇聚本流当前可行的备路。仅有一条时直接保留它，多条时在均值上加入最大值和注意力信息。",
+ "a-f": "将 20 维流特征与 64 维可行候选汇总结果拼成 84 维，编码并归一化后得到流表示 F。",
+ "a-e": "将同一物理边的 18 个特征映射为 64 维 E。后续的同边与异向竞争计算仍直接读取原始边特征。",
+ "a-z": "把路径 P₀、所属流 F、原始边和路径位置拼成 150 维，为该路径经过的每条边生成一条消息。",
+ "a-zPool": "若同一流的多条候选都经过这条边，先把消息汇成一份 64 维需求，避免把多条备路当成多个竞争者。",
+ "a-rel": "读取 F、原始边和流–边关系，补入在服占用及在建预留。没有候选经过这条边时也能表达持有关系。",
+ "a-E": "Actor 编码器也会返回 E，但动作头不直接读取这条输出。边信息仍通过原始边特征影响路径与动作。",
+ "a-sum": "把候选汇聚结果与持有关系逐项相加，再做层归一化。所得 z 仍为 64 维，同时进入两条竞争分支。",
+ "a-P0": "保留初始路径向量。它既作为路径更新的输入，也绕过更新网络直接加回输出，保留原来的路径信息。",
+ "a-F": "这条旁路保留流自身与可行备路的综合信息。路径更新时，同一流的各条候选都使用这份 F。",
+ "a-raw": "这条旁路直接提供 18 维原始边特征。它与流的需求 z 一起生成两类消息，最后再次进入资源融合。",
+ "a-share": "将 z 与原始边特征拼成 82 维，生成同边消息。后续只汇聚这条物理边上其他业务流的消息。",
+ "a-port": "同一激光终端不能同时指向两颗不同卫星。这里加入 7 维终端信息，即使两条路径没有重合边也能发现争用。",
+ "a-mS": "按边合并共享消息，扣除自身后取平均。若没有其他流共享该边，输出为全零向量。",
+ "a-mT": "合并边两端的终端消息，排除本流和同边的贡献，只保留其他流指向不同邻居所产生的竞争。",
+ "a-counts": "两路分别按竞争流计数并取 ln(1+n)。即使消息均值相近，融合层也能区别一条流和多条流的竞争。",
+ "a-res": "把原始边 18 维、两组 64 维均值和两个竞争计数拼成 148 维，编码后得到 64 维资源上下文 D。",
+ "a-D": "同一份资源信息有两种用途。沿路径汇聚用于更新候选，按本流持有关系汇聚用于评价保持和取消。",
+ "a-hop": "把同一路径各跳的资源上下文汇成 64 维。均值描述整体情况，极值与注意力补充个别瓶颈跳的信息。",
+ "a-update": "将 P₀、所属流 F 和逐跳汇总结果拼成 192 维。网络输出 64 维修正量，下一步再加回 P₀。",
+ "a-P": "加回 P₀ 并归一化后，P 一路直接参与逐条路径打分，另一路汇总可行候选，帮助评估保持和取消。",
+ "a-aux": "这条分支到此结束。要追踪链路状态对选路的影响，请从物理边沿原始边特征进入竞争融合。",
+ "a-peerIn": "逐个候选假设本流先占用所需资源，再检查尚未决策的同伴会失去哪些可行路径，或能否因本流让路而解堵。",
+ "a-peerVec": "前 8 项描述就绪、紧迫和同伴受阻等信息，后 5 项描述带宽。完整向量送两路打分，部分特征也用于判定状态。",
+ "a-lin": "把 13 项特征逐项加权求和，得到一个修正分。权重可训练，同一组权重用于不同候选。",
+ "a-mlp": "将同一组特征投影到 16 维隐藏层，学习多项条件共同出现时的影响，输出一个标量。",
+ "a-add": "把线性分和非线性分直接相加。每个候选各得一个修正量，不经过额外的 64 维网络。",
+ "a-delta": "若路径临期，只对合法候选的修正分减去它们的均值。这样保留相对排序，同时去掉修正分的共同偏移。",
+ "a-mask": "合法路径计数 K 决定数量修正，掩码还用于筛选状态信号和最终动作。K 为零时没有路径分数可修正。",
+ "a-regime": "先查在建、无在服路径、临期，再查带宽升级和同伴解堵，最后回落到稳态。只要存在相应的合法候选即可触发机会判断。",
+ "a-gate": "用状态编号取出一个可学习偏置。判定规则固定，表中数字是训练初值，后续由策略更新。",
+ "a-shift": "所有合法候选都加上同一个 bᵣ − ln K，改变选路相对保持和取消的倾向，候选之间的先后次序保持不变。",
+ "a-fanF": "流表示分三路。一路计算保持和取消的基础分，一路与 C 组成虚拟动作输入，另一路进入共享打分器。",
+ "a-post": "按流汇聚更新后的可行路径 P。这一池包含竞争信息，和早期只读 P₀ 的候选池使用不同权重。",
+ "a-held": "按在服与在建两种持有关系分别选取 D。每组将均值和最大值等权相加，无持有资源的组返回零向量。",
+ "a-C": "把在服、在建、可行候选三组 64 维向量拼接。192 维 C 既产生上下文分，也参与构造虚拟动作。",
+ "a-FC": "把 64 维流表示和 192 维上下文拼接成 256 维，再用两套独立参数分别构造保持和取消的动作表示。",
+ "a-k0": "只读取归一化后的流表示，给出保持的基础分。等待中的业务流选择保持时会继续等待。",
+ "a-k1": "从在服、在建和备路上下文估计维持现状的吸引力，再与保持基础分相加。",
+ "a-c0": "根据归一化的流表示计算取消基础分。没有在建目标时，最终动作列表不含取消槽。",
+ "a-c1": "根据在建预留及其替代路径计算取消的上下文分。这一头与保持头各自学习参数。",
+ "a-kp": "把 256 维联合输入变成 64 维保持表示，再与 F 一起交给共享打分器，得到保持的虚拟动作分。",
+ "a-cp": "将联合输入变成 64 维取消表示。投影权重独立，投影后的打分函数与其他动作共享。",
+ "a-score": "分别投影 F 和一个动作向量，相加后归一化并通过 tanh，最后读出一个分数。真实路径、保持和取消各自调用同一套权重。",
+ "a-kAdd": "保持基础分加上保持上下文分，形成 uₖ。下一步再加入共享打分器给出的虚拟动作分。",
+ "a-cAdd": "取消基础分加上取消上下文分，形成独立分数。下一步加入取消的虚拟动作分。",
+ "a-keep": "用可学习系数缩放保持的虚拟动作分，再与独立分相加。保持只有一个槽，不受路径数量修正影响。",
+ "a-cancel": "合并独立分与加权的取消虚拟动作分。只有存在对应动作槽且合法时，取消才参与概率分配。",
+ "a-route": "每条路径先有自己的基础分和同伴修正，再加上全体候选共享的门控偏移。前两项决定路径排名，后一项调节选路总倾向。",
+ "a-soft": "先排除不可执行的动作，再把保持、可选的取消和各条路径的分数一起归一化，得到总和为 1 的分布。",
+ "a-train": "训练从所有合法动作的统一分布中采样。环境执行动作并更新占用，下一条流再用同一套网络重新计算。",
+ "a-test": "确定性评估先比较三类总概率。例如保持占 40%，两条路径各占 35% 和 25%，选路合计 60% 胜出，最终选择 35% 的路径。",
+ "v-state": "在决定本轮各流的先后顺序前，先对全网估值一次。Critic 读取轮首状态，Actor 轮内更新的占用不会倒流进这次估值。",
+ "v-obs4": "按每条流的真实有效带宽和剩余数据计算耗时，另记录最佳候选速率满足比。这组特征直接送入带宽头。",
+ "v-obs10": "时间相位、预测窗口及在网、等待、中断流数等组成 10 维全局统计，补充均值汇聚难以保留的规模信息。",
+ "v-pathIn": "每个候选单独输入跳数、时延、剩余寿命和可行性等 18 项特征。属于同一条流的候选在下一步按流归组。",
+ "v-pe": "标明这条边在路径中的位置及是否为端跳，让同一条边在不同路径中具有各自的上下文。",
+ "v-flowIn": "20 项特征描述业务量、传输进度、等待状态和路径寿命。它们与可行候选的汇总结果一起编码。",
+ "v-dem": "每个流与边的组合记录在服占用、在建预留和备路需求。即使没有可行备路，持有的资源仍会参与计算。",
+ "v-edgeIn": "物理边的 18 项原始特征走两条路。一条生成 E，另一条直接参与需求编码和竞争融合。",
+ "v-term": "终端的占用状态、槽位和预计释放时间等信息帮助判断不同指向的冲突。",
+ "v-idx": "索引把业务流、边和终端对应起来。模型据此查找其他竞争流，避免把同一条流的多条路径重复计数。",
+ "v-p0": "每条路径由 18 维编码成 64 维 P₀。它既参与流编码和需求计算，也通过残差连接保留到最终路径表示。",
+ "v-alts": "只汇聚本流当前可行的备路。仅有一条时直接保留它，多条时在均值上加入最大值和注意力信息。",
+ "v-f": "将 20 维流特征与 64 维可行候选汇总结果拼成 84 维，编码并归一化后得到流表示 F。",
+ "v-e": "将同一物理边的 18 个特征映射为 64 维 E。后续的同边与异向竞争计算仍直接读取原始边特征。",
+ "v-z": "把路径 P₀、所属流 F、原始边和路径位置拼成 150 维，为该路径经过的每条边生成一条消息。",
+ "v-zPool": "若同一流的多条候选都经过这条边，先把消息汇成一份 64 维需求，避免把多条备路当成多个竞争者。",
+ "v-rel": "读取 F、原始边和流–边关系，补入在服占用及在建预留。没有候选经过这条边时也能表达持有关系。",
+ "v-E": "边编码保留物理边自身状态。它绕过路径竞争模块，按整张图取均值后进入全局价值头。",
+ "v-sum": "把候选汇聚结果与持有关系逐项相加，再做层归一化。所得 z 仍为 64 维，同时进入两条竞争分支。",
+ "v-P0": "保留初始路径向量。它既作为路径更新的输入，也绕过更新网络直接加回输出，保留原来的路径信息。",
+ "v-F": "这条旁路保留流自身与可行备路的综合信息。路径更新时，同一流的各条候选都使用这份 F。",
+ "v-raw": "这条旁路直接提供 18 维原始边特征。它与流的需求 z 一起生成两类消息，最后再次进入资源融合。",
+ "v-share": "将 z 与原始边特征拼成 82 维，生成同边消息。后续只汇聚这条物理边上其他业务流的消息。",
+ "v-port": "同一激光终端不能同时指向两颗不同卫星。这里加入 7 维终端信息，即使两条路径没有重合边也能发现争用。",
+ "v-mS": "按边合并共享消息，扣除自身后取平均。若没有其他流共享该边，输出为全零向量。",
+ "v-mT": "合并边两端的终端消息，排除本流和同边的贡献，只保留其他流指向不同邻居所产生的竞争。",
+ "v-counts": "两路分别按竞争流计数并取 ln(1+n)。即使消息均值相近，融合层也能区别一条流和多条流的竞争。",
+ "v-res": "把原始边 18 维、两组 64 维均值和两个竞争计数拼成 148 维，编码后得到 64 维资源上下文 D。",
+ "v-D": "沿路径汇聚生成最终路径表示，按所属流直接汇聚则保留资源需求。两条路径最终都进入竞争价值头。",
+ "v-hop": "把同一路径各跳的资源上下文汇成 64 维。均值描述整体情况，极值与注意力补充个别瓶颈跳的信息。",
+ "v-update": "将 P₀、所属流 F 和逐跳汇总结果拼成 192 维。网络输出 64 维修正量，下一步再加回 P₀。",
+ "v-P": "将更新量加回初始路径并归一化，随后按流选出可行路径。每条流的候选被压缩成一个平均表示。",
+ "v-fanF": "F 一路保留每条流的独立信息给自身价值头，另一路跨流取均值给全局价值头。",
+ "v-fanP": "只选物理上可行的候选 P，再按所属业务流分组，避免把不可选路径纳入备路均值。",
+ "v-fanD": "按所属流收集资源上下文 D，保留已持有和潜在使用的资源竞争信息。",
+ "v-fanE": "对全网编码后的边向量取均值。该结果描述链路整体状况，与流均值和全局统计共同输入全局头。",
+ "v-selfin": "每条业务流各保留一份 F，不在这里取全图平均。流量规模的影响将在跨流求和时体现。",
+ "v-pathMean": "在每条流内部求可行候选均值，再做层归一化。没有可行候选的流返回全零向量。",
+ "v-demMean": "按流求资源需求的均值，再做层归一化。即使流没有可行备路，持有资源仍可贡献这组信息。",
+ "v-mean": "将流与物理边分开取全图均值，各得到 64 维。全局统计随后补充流数量等信息。",
+ "v-self64": "把每条流的 64 维状态单独交给同一个自身价值头，输出仍按流保留。",
+ "v-comp128": "将路径均值和资源需求均值拼接，合成每条流的 128 维竞争输入。两组信息并排保留。",
+ "v-bw4": "实际剩余耗时和瓶颈增加的耗时都取对数。未在服时，在服速率比为零，剩余时间按标称速率估计。",
+ "v-all138": "拼接 64 维流均值、64 维边均值和 10 维全局统计。每张图只产生一个 138 维向量。",
+ "v-globals": "这 10 个量直接从轮首快照得到，不经过逐流价值头，也不会按流重复相加。",
+ "v-self": "从每条流自身的业务状态和备路信息读出一个价值分量，与其竞争和带宽分量相加。",
+ "v-comp": "从每条流的路径和资源上下文估计竞争相关的价值分量。该项与其余价值头共同训练。",
+ "v-bw": "将 4 个带宽特征映射为一个逐流价值分量，让 Critic 能区分标称需求相似、实际传输速率不同的流。",
+ "v-global": "根据全图的宏观状态计算一次基础价值。该分支跳过跨流求和，直接进入最终价值合成。",
+ "v-flowV": "每条流先把自身、竞争、带宽三个标量相加。三个分支共同拟合总价值，不宜把单项直接当作实测成本。",
+ "v-sigma": "将同一张图内的逐流贡献求和。与取均值不同，新增等待流的贡献会累积到总值中。",
+ "v-base": "每张图的全局基础价值只加入一次，避免在流数量增加时反复计入同一份全局信息。",
+ "v-V": "把全局基值加到逐流贡献总和上。训练使用它估计优势，当前动作仍由 Actor 输出的概率决定。"
+}
+for(const item of items){
+ const desc=document.createElementNS(svg.namespaceURI,'desc')
+ desc.textContent=notes[item.id];item.append(desc)
+}
+let selectedStage=null
+function markStage(g){
+ for(const entry of stages)entry.classList.toggle('selectedStep',entry===g)
+ selectedStage=g
+ find('guide').hidden=!g
+ if(!g)return
+ find('here').textContent=g.heading
+ find('back').disabled=g.dataset.step==='01'
+ find('next').disabled=g.dataset.step==='08'
+}
+function showStage(g){
+ if(!g)return
+ chosen='';markStage(g)
+ const keys=new Set(g.members),neighbors=new Set()
+ for(const e of edges){
+  const a=keys.has(e.dataset.from),b=keys.has(e.dataset.to)
+  if(a)neighbors.add(e.dataset.to)
+  if(b)neighbors.add(e.dataset.from)
+  e.classList.toggle('faded',!a&&!b)
+  e.classList.toggle('inbound',b)
+  e.classList.toggle('outbound',a&&!b)
+ }
+ // 保持紧邻输入、输出的文字可读，便于沿本步箭头继续追踪。
+ for(const n of items){
+  n.classList.remove('current')
+  n.classList.toggle('faded',!keys.has(n.id))
+  n.classList.toggle('neighbor',neighbors.has(n.id))
+ }
+ find('where').textContent=g.heading;find('label').textContent=g.explanation
+ find('ins').replaceChildren();find('outs').replaceChildren()
+ for(const k of g.members){
+  const button=document.createElement('button')
+  button.textContent=title(k);button.onclick=()=>trace(k,true);find('ins').append(button)
+ }
+ mode='stage'
+ // 合并这一组模块的包围框。用 SVG 坐标计算，避免继承窗口已经滚动或缩放的偏差。
+ const rects=g.members.map(id=>find(id).querySelector('rect').getBBox())
+ const top=Math.min(...rects.map(r=>r.y))-65,bottom=Math.max(...rects.map(r=>r.y+r.height))+65
+ const x=g.dataset.side==='a'?0:2574,w=g.dataset.side==='a'?2574:W-2574
+ scale(Math.min(view.clientWidth/w,view.clientHeight/(bottom-top)))
+ view.scrollTo((x+w/2)*factor-view.clientWidth/2,(top+bottom)*factor/2-view.clientHeight/2)
+ document.querySelector('footer').scrollTop=0
+}
+function moveStep(offset){
+ const target=stages[stages.indexOf(selectedStage)+offset]
+ if(target&&target.dataset.side===selectedStage.dataset.side)showStage(target)
+}
+find('here').onclick=()=>showStage(selectedStage)
+find('back').onclick=()=>moveStep(-1)
+find('next').onclick=()=>moveStep(1)
+
 // 共享打分器的三类调用共用权重，但各自的第二个输入不同。沿箭头追踪时只展开相应调用。
 const ports={'a-kp':'a-keep','a-cp':'a-cancel','a-P':'a-route'}
 function trace(id,center=false){
+ if(mode==='stage')mode=''
  chosen=id
+ markStage(stepById.get(id))
+ document.querySelector('footer').scrollTop=0
  const active=new Set([id]),visible=new Map()
  for(const direction of ['from','to']){
   const visited=new Set(),other=direction==='from'?'to':'from'
@@ -994,16 +1307,16 @@ function trace(id,center=false){
   for(const key of ['inbound','outbound'])edge.classList.toggle(key,visible.get(edge)===key)
  }
  for(const n of items){
-  n.classList.toggle('faded',!!id&&!active.has(n.id));n.classList.toggle('current',n.id===id)
+  n.classList.remove('neighbor');n.classList.toggle('faded',!!id&&!active.has(n.id));n.classList.toggle('current',n.id===id)
  }
  find('where').textContent=id?(id.startsWith('a-')?'Actor · ':'Critic · ')+title(id):''
- find('label').textContent=id?'　蓝线为来源，绿线为去向。点击相邻模块继续追踪。':'点击模块高亮前后路径，拖动平移，滚轮缩放。按 Esc 清除高亮。'
+ find('label').textContent=id?notes[id]:'从底部 01 向上读。点击两侧文字查看本步，点击模块细看计算过程。蓝线表示来源，绿线表示去向。'
  for(const key of ['ins','outs']){
   const row=find(key);row.replaceChildren();if(!id)continue
   const dir=key==='ins'?'to':'from',other=dir==='to'?'from':'to'
   const ids=edges.filter(e=>e.dataset[dir]===id).map(e=>e.dataset[other])
   if(!ids.length)continue
-  row.append(key==='ins'?'来自':'送往')
+  row.append(key==='ins'?'蓝线 · 来自':'绿线 · 送往')
   for(const k of ids){
    const b=document.createElement('button');b.textContent=title(k);b.onclick=()=>trace(k,true);row.append(b)
   }
@@ -1030,7 +1343,7 @@ view.onwheel=e=>{e.preventDefault();const b=view.getBoundingClientRect();grow(Ma
 let drag=null
 view.onpointerdown=e=>{
  if(e.button!==0||drag)return
- drag={x:e.clientX,y:e.clientY,l:view.scrollLeft,t:view.scrollTop,id:e.pointerId,k:e.target.closest('.node')?.id}
+ drag={x:e.clientX,y:e.clientY,l:view.scrollLeft,t:view.scrollTop,id:e.pointerId,k:e.target.closest('.node')?.id,guide:e.target.closest('.stage')}
  view.setPointerCapture(e.pointerId)
 }
 view.onpointermove=e=>{
@@ -1038,8 +1351,8 @@ view.onpointermove=e=>{
  const x=e.clientX-drag.x,y=e.clientY-drag.y
  if(Math.hypot(x,y)>4||drag.moved){drag.moved=true;mode='';view.scrollTo(drag.l-x,drag.t-y)}
 }
-view.onpointerup=e=>{if(!drag||drag.id!==e.pointerId)return;const d=drag;drag=null;if(!d.moved)trace(d.k||'')}
+view.onpointerup=e=>{if(!drag||drag.id!==e.pointerId)return;const d=drag;drag=null;if(!d.moved){if(d.guide)showStage(d.guide);else trace(d.k||'')}}
 view.onpointercancel=view.onlostpointercapture=()=>{drag=null}
-window.onresize=()=>{if(mode)frame(mode)}
+window.onresize=()=>{if(mode==='stage')showStage(selectedStage);else if(mode)frame(mode)}
 trace('')
 </script></html>
