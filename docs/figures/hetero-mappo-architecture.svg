@@ -1,0 +1,318 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2520" height="1960" viewBox="0 0 2520 1960" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<title>Hetero-MAPPO 场景 B 六态网络结构</title>
+<defs><marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" orient="auto" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse"><path d="M2 1 L10 6 L2 11" fill="none" stroke="#6c7680" stroke-width="1.6"/></marker></defs>
+<rect width="100%" height="100%" fill="white"/><rect x="28" y="102" width="1524" height="947" rx="26" fill="#ffffff" stroke="#d5dfe8" stroke-width="2"/>
+<rect x="1574" y="102" width="918" height="947" rx="26" fill="#ffffff" stroke="#d5dfe8" stroke-width="2"/>
+<rect x="28" y="1150" width="774" height="698" rx="26" fill="#ffffff" stroke="#d5dfe8" stroke-width="2"/>
+<rect x="822" y="1150" width="890" height="698" rx="26" fill="#ffffff" stroke="#d5dfe8" stroke-width="2"/>
+<rect x="1732" y="1150" width="760" height="698" rx="26" fill="#ffffff" stroke="#d5dfe8" stroke-width="2"/>
+<path stroke="#d5dfe8" stroke-width="2" d="M40 1880L2480 1880"/><g fill="none" stroke="#79818b" stroke-width="1.85"><path d="M227 379 L227 361 Q227 351 237 351 L355 351 Q365 351 365 341 L365 323" marker-end="url(#arrow)"/>
+<path d="M632 379 L632 323" marker-end="url(#arrow)"/>
+<path d="M1195 379 L1195 323" marker-end="url(#arrow)"/>
+<path d="M227 528 L227 471" marker-end="url(#arrow)"/>
+<path d="M497 528 L497 509.5 Q497 499.5 507 499.5 L622 499.5 Q632 499.5 632 489.5 L632 471" marker-end="url(#arrow)"/>
+<path d="M145 672 L145 620" marker-end="url(#arrow)"/>
+<path d="M379 672 L379 620" marker-end="url(#arrow)"/>
+<path d="M735 647.5 L735 639.75 Q735 632 727.25 632 L596 632 Q590 632 590 626 L590 620" marker-end="url(#arrow)"/>
+<path d="M860 647.5 L860 540 Q860 530 870 530 L918 530 Q928 530 928 520 L928 471" marker-end="url(#arrow)"/>
+<path d="M625 831 L660 831 Q670 831 670 821 L670 770" marker-end="url(#arrow)"/>
+<path d="M145 916 L145 764" marker-end="url(#arrow)"/>
+<path d="M324 916 L324 764" marker-end="url(#arrow)"/>
+<path d="M520 916 L520 880" marker-end="url(#arrow)"/>
+<path d="M198 916 L198 907 Q198 898 207 898 L453 898 Q462 898 462 889 L462 880" marker-end="url(#arrow)"/>
+<path d="M798 916 L798 770.5" marker-end="url(#arrow)"/>
+<path d="M1098 916 L1098 844.5" marker-end="url(#arrow)"/>
+<path d="M1376 916 L1376 864" marker-end="url(#arrow)"/>
+<path d="M1098 723.5 L1098 642" marker-end="url(#arrow)"/>
+<path d="M1098 524 L1098 471" marker-end="url(#arrow)"/>
+<path d="M1376 742 L1376 696.5" marker-end="url(#arrow)"/>
+<path d="M1376 537.5 L1376 471" marker-end="url(#arrow)"/>
+<path d="M1911 379 L1911 323" marker-end="url(#arrow)"/>
+<path d="M1691 541 L1691 471" marker-end="url(#arrow)"/>
+<path d="M1905 541 L1905 471" marker-end="url(#arrow)"/>
+<path d="M2122 541 L2122 471" marker-end="url(#arrow)"/>
+<path d="M2351 541 L2351 323" marker-end="url(#arrow)"/>
+<path d="M1691 711 L1691 633" marker-end="url(#arrow)"/>
+<path d="M1905 711 L1905 633" marker-end="url(#arrow)"/>
+<path d="M2122 711 L2122 633" marker-end="url(#arrow)"/>
+<path d="M2351 711 L2351 633" marker-end="url(#arrow)"/>
+<path d="M1905 886 L1905 803" marker-end="url(#arrow)"/>
+<path d="M2122 881 L2122 803" marker-end="url(#arrow)"/>
+<path d="M2351 881 L2351 803" marker-end="url(#arrow)"/>
+<path d="M225 1420 L225 1359" marker-end="url(#arrow)"/>
+<path d="M607 1420 L607 1359" marker-end="url(#arrow)"/>
+<path d="M356 1579 L356 1555.5 Q356 1545.5 346 1545.5 L303 1545.5 Q293 1545.5 293 1535.5 L293 1512" marker-end="url(#arrow)"/>
+<path d="M486 1579 L486 1555.5 Q486 1545.5 496 1545.5 L532 1545.5 Q542 1545.5 542 1535.5 L542 1512" marker-end="url(#arrow)"/>
+<path d="M158 1579 L158 1512" marker-end="url(#arrow)"/>
+<path d="M158 1747.5 L158 1671" marker-end="url(#arrow)"/>
+<path d="M421 1747.5 L421 1671" marker-end="url(#arrow)"/>
+<path d="M679 1747.5 L679 1671" marker-end="url(#arrow)"/>
+<path d="M261.5 1622 L266.75 1622 Q272 1622 272 1627.25 L272 1775.5 Q272 1780 276.5 1780 L281 1780" marker-end="url(#arrow)"/>
+<path d="M1267 1402 L1267 1347" marker-end="url(#arrow)"/>
+<path d="M986 1527.5 L986 1519.125 Q986 1510.75 994.375 1510.75 L1158.625 1510.75 Q1167 1510.75 1167 1502.375 L1167 1494" marker-end="url(#arrow)"/>
+<path d="M1267 1527.5 L1267 1494" marker-end="url(#arrow)"/>
+<path d="M1551 1527.5 L1551 1511 Q1551 1501 1541 1501 L1375.5 1501 Q1372 1501 1372 1497.5 L1372 1494" marker-end="url(#arrow)"/>
+<path d="M986 1645 L986 1610.5" marker-end="url(#arrow)"/>
+<path d="M1267 1645 L1267 1610.5" marker-end="url(#arrow)"/>
+<path d="M944 1762 L944 1727" marker-end="url(#arrow)"/>
+<path d="M1040 1762 L1040 1746 Q1040 1736 1050 1736 L1197.5 1736 Q1202 1736 1202 1731.5 L1202 1727" marker-end="url(#arrow)"/>
+<path d="M1221 1762 L1221 1756 Q1221 1750 1215 1750 L1056 1750 Q1046 1750 1046 1740 L1046 1727" marker-end="url(#arrow)"/>
+<path d="M1267 1762 L1267 1727" marker-end="url(#arrow)"/>
+<path d="M1551 1762 L1551 1751 Q1551 1741 1541 1741 L1340 1741 Q1333 1741 1333 1734 L1333 1727" marker-end="url(#arrow)"/>
+<path d="M1348 1762 L1348 1758 Q1348 1754 1352 1754 L1400 1754 Q1410 1754 1410 1744 L1410 1528 Q1410 1518 1400 1518 L1333 1518 Q1323 1518 1323 1508 L1323 1494" marker-end="url(#arrow)"/>
+<path d="M1960 1420 L1960 1359" marker-end="url(#arrow)"/>
+<path d="M2327 1420 L2327 1359" marker-end="url(#arrow)"/>
+<path d="M1960 1579 L1960 1512" marker-end="url(#arrow)"/>
+<path d="M2327 1579 L2327 1512" marker-end="url(#arrow)"/>
+<path d="M2122 1353 L2122 1373 Q2122 1383 2132 1383 L2210 1383 Q2220 1383 2220 1393 L2220 1414" marker-end="url(#arrow)"/>
+<path d="M1960 1747.5 L1960 1671" marker-end="url(#arrow)"/>
+<path d="M2327 1747.5 L2327 1671" marker-end="url(#arrow)"/>
+<path d="M2188.5 1780 L2151 1780" marker-end="url(#arrow)"/>
+</g>
+<text x="40" y="66" text-anchor="start" fill="#102d4c" font-size="46" font-weight="700">Hetero-MAPPO  网络结构</text>
+<text x="2480" y="62" text-anchor="end" fill="#395773" font-size="25" font-weight="500">场景 B   /   六态协同门控      ·      374,429 个可训练参数      ·      自下向上阅读  ↑</text>
+<text x="57" y="148" text-anchor="start" fill="#135998" font-size="29" font-weight="700">Actor   /   逐流策略网络</text>
+<text x="57" y="184" text-anchor="start" fill="#50647a" font-size="20" font-weight="500">轮内按随机顺序逐流决策，更新资源占用后再处理下一条流。所有流共用策略参数。</text>
+<text x="1605" y="148" text-anchor="start" fill="#14603c" font-size="29" font-weight="700">Critic   /   集中式价值网络</text>
+<text x="1605" y="184" text-anchor="start" fill="#50647a" font-size="20" font-weight="500">按轮首完整快照估值。价值用于训练，不输入策略网络。</text>
+<g id="policy"><rect x="210" y="217" width="1160" height="100" rx="21" fill="#dcfce8" stroke="#16a455" stroke-width="1.6"/>
+<text x="790" y="259.16" text-anchor="middle" fill="#105e34" font-size="24" font-weight="700">动作概率 πᵢ   ·   物理合法性掩码 → Softmax</text>
+<text x="790" y="291.16" text-anchor="middle" fill="#105e34" font-size="23" font-weight="500">训练按动作采样   ·   确定性评估先比较三类总概率，选中 ROUTE 后再选最高分路径</text>
+</g>
+<g id="keep"><rect x="58" y="379" width="338" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="227" y="414.64" text-anchor="middle" fill="#17346a" font-size="21" font-weight="700">KEEP   ·   保持</text>
+<text x="227" y="443.64" text-anchor="middle" fill="#17346a" font-size="20" font-weight="500">基础分 ＋ 上下文分 ＋ αₖ sₖ</text>
+</g>
+<g id="cancel"><rect x="458" y="379" width="348" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="632" y="414.64" text-anchor="middle" fill="#17346a" font-size="21" font-weight="700">CANCEL   ·   取消在建目标</text>
+<text x="632" y="443.64" text-anchor="middle" fill="#17346a" font-size="20" font-weight="500">基础分 ＋ 上下文分 ＋ α꜀ s꜀</text>
+</g>
+<g id="route"><rect x="870" y="379" width="650" height="86" rx="21" fill="#dcfce8" stroke="#16a455" stroke-width="1.6"/>
+<text x="1195" y="414.32" text-anchor="middle" fill="#105e34" font-size="23" font-weight="700">ROUTE   ·   每条合法路径 p 一个分数</text>
+<text x="1195" y="445.32" text-anchor="middle" fill="#105e34" font-size="22" font-weight="500">s(F, Pₚ) ＋ Δₚ ＋ bᵣ − ln K</text>
+</g>
+<g id="kc"><rect x="60.5" y="528" width="603" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="362" y="563.64" text-anchor="middle" fill="#095ba6" font-size="21" font-weight="700">保持与取消各有一套独立参数</text>
+<text x="362" y="592.64" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="500">sₖ、s꜀ 为虚拟动作得分，α 为独立可学习系数</text>
+</g>
+<g id="score"><rect x="639" y="647.5" width="318" height="117" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="798" y="684.8" text-anchor="middle" fill="#17346a" font-size="20" font-weight="700">共享加性打分器</text>
+<text x="798" y="712.8" text-anchor="middle" fill="#17346a" font-size="19" font-weight="500">各自 LN 后做 64→64 投影</text>
+<text x="798" y="740.8" text-anchor="middle" fill="#17346a" font-size="19" font-weight="500">相加 → LN → tanh → 64→1</text>
+</g>
+<g id="virtual"><rect x="415.5" y="788" width="209" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="520" y="823.8" text-anchor="middle" fill="#17346a" font-size="20" font-weight="700">F 与 C 投影 × 2</text>
+<text x="520" y="851.8" text-anchor="middle" fill="#17346a" font-size="19" font-weight="500">256 → 64 → 64</text>
+</g>
+<g id="base"><rect x="54" y="672" width="182" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="145" y="707.8" text-anchor="middle" fill="#17346a" font-size="20" font-weight="700">基础头 × 2</text>
+<text x="145" y="735.8" text-anchor="middle" fill="#17346a" font-size="19" font-weight="500">64 → 64 → 1</text>
+</g>
+<g id="context"><rect x="270.5" y="672" width="217" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="379" y="707.8" text-anchor="middle" fill="#17346a" font-size="20" font-weight="700">上下文头 × 2</text>
+<text x="379" y="735.8" text-anchor="middle" fill="#17346a" font-size="19" font-weight="500">192 → 64 → 1</text>
+</g>
+<g id="F"><rect x="56" y="916" width="178" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="145" y="951.64" text-anchor="middle" fill="#095ba6" font-size="21" font-weight="700">流 F</text>
+<text x="145" y="980.64" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="500">64 维</text>
+</g>
+<g id="C"><rect x="266" y="916" width="358" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="445" y="951.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">上下文 C   ·   192 维</text>
+<text x="445" y="979.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">在服、在建、候选各池化为 64 维</text>
+</g>
+<g id="FP"><rect x="639" y="916" width="318" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="798" y="951.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">流 F 与候选路径 Pₚ</text>
+<text x="798" y="979.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">各 64 维，虚拟动作复用打分器</text>
+</g>
+<text x="916" y="573" text-anchor="middle" fill="#526983" font-size="18" font-weight="600">路径分</text>
+<g id="bias"><rect x="1232" y="537.5" width="288" height="153" rx="21" fill="#f1eaff" stroke="#9766ca" stroke-width="1.6"/>
+<text x="1376" y="579.96" text-anchor="middle" fill="#603290" font-size="19" font-weight="700">六态门控   ·   查表 bᵣ</text>
+<text x="1376" y="606.96" text-anchor="middle" fill="#603290" font-size="18" font-weight="500">在建 −2.5　待接入/中断 +2</text>
+<text x="1376" y="633.96" text-anchor="middle" fill="#603290" font-size="18" font-weight="500">临期 +3　带宽升级 +0.5</text>
+<text x="1376" y="660.96" text-anchor="middle" fill="#603290" font-size="18" font-weight="500">同伴解堵 −1　稳态 −3.5</text>
+</g>
+<g id="rule"><rect x="1232" y="742" width="288" height="116" rx="21" fill="#f1eaff" stroke="#9766ca" stroke-width="1.6"/>
+<text x="1376" y="778.8" text-anchor="middle" fill="#603290" font-size="20" font-weight="700">按物理条件确定状态 r</text>
+<text x="1376" y="806.8" text-anchor="middle" fill="#603290" font-size="19" font-weight="500">从左到右，逐行判定</text>
+<text x="1376" y="834.8" text-anchor="middle" fill="#603290" font-size="19" font-weight="500">六个偏置均可学习</text>
+</g>
+<g id="peer"><rect x="991.5" y="524" width="213" height="112" rx="21" fill="#ffecd5" stroke="#f07723" stroke-width="1.6"/>
+<text x="1098" y="559.46" text-anchor="middle" fill="#793409" font-size="19" font-weight="700">PeerOpp  ·  Δₚ</text>
+<text x="1098" y="586.46" text-anchor="middle" fill="#793409" font-size="18" font-weight="500">两路相加，临期时</text>
+<text x="1098" y="613.46" text-anchor="middle" fill="#793409" font-size="18" font-weight="500">合法路径去均值</text>
+</g>
+<g id="dual"><rect x="991.5" y="723.5" width="213" height="115" rx="21" fill="#ffecd5" stroke="#f07723" stroke-width="1.6"/>
+<text x="1098" y="760.46" text-anchor="middle" fill="#793409" font-size="19" font-weight="700">并行修正 · 237 参数</text>
+<text x="1098" y="787.46" text-anchor="middle" fill="#793409" font-size="18" font-weight="500">线性 13 → 1</text>
+<text x="1098" y="814.46" text-anchor="middle" fill="#793409" font-size="18" font-weight="500">非线性 13 → 16 → 1</text>
+</g>
+<g id="features"><rect x="963.5" y="916" width="557" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1242" y="951.64" text-anchor="middle" fill="#095ba6" font-size="21" font-weight="700">动作特征 13 维   ·   基础 8 ＋ 带宽 5</text>
+<text x="1242" y="980.64" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="500">门控还读取流状态与合法候选掩码</text>
+</g>
+<text x="790" y="1030" text-anchor="middle" fill="#50647a" font-size="19" font-weight="500">K 为合法路径数   ·   动作数 = 1 ＋ 可选的 CANCEL 槽 ＋ K   ·   K = 0 时不计算路径分数   ·   紫框数值为训练初值</text>
+<g id="value"><rect x="1643" y="217" width="780" height="100" rx="21" fill="#dcfce8" stroke="#16a455" stroke-width="1.6"/>
+<text x="2033" y="259.16" text-anchor="middle" fill="#105e34" font-size="24" font-weight="700">全网状态价值 V(S)   ·   1 个标量</text>
+<text x="2033" y="291.16" text-anchor="middle" fill="#105e34" font-size="23" font-weight="500">V(S) = 全局基值 ＋ Σᵢ (自身ᵢ ＋ 竞争ᵢ ＋ 带宽ᵢ)</text>
+</g>
+<g id="sum"><rect x="1618.5" y="379" width="585" height="86" rx="21" fill="#dcfce8" stroke="#16a455" stroke-width="1.6"/>
+<text x="1911" y="414.48" text-anchor="middle" fill="#105e34" font-size="22" font-weight="700">逐流相加后，按所属图求和</text>
+<text x="1911" y="444.48" text-anchor="middle" fill="#105e34" font-size="21" font-weight="500">每条流的三项读出各贡献一个标量</text>
+</g>
+<g id="head0"><rect x="1595" y="541" width="192" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="1691" y="576.64" text-anchor="middle" fill="#17346a" font-size="21" font-weight="700">自身价值头</text>
+<text x="1691" y="605.64" text-anchor="middle" fill="#17346a" font-size="20" font-weight="500">64 → 32 → 1</text>
+</g>
+<g id="head1"><rect x="1809" y="541" width="192" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="1905" y="576.64" text-anchor="middle" fill="#17346a" font-size="21" font-weight="700">竞争价值头</text>
+<text x="1905" y="605.64" text-anchor="middle" fill="#17346a" font-size="20" font-weight="500">128 → 32 → 1</text>
+</g>
+<g id="head2"><rect x="2026" y="541" width="192" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="2122" y="576.64" text-anchor="middle" fill="#17346a" font-size="21" font-weight="700">带宽价值头</text>
+<text x="2122" y="605.64" text-anchor="middle" fill="#17346a" font-size="20" font-weight="500">4 → 16 → 1</text>
+</g>
+<g id="head3"><rect x="2239.5" y="541" width="223" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="2351" y="576.64" text-anchor="middle" fill="#17346a" font-size="21" font-weight="700">全局价值头</text>
+<text x="2351" y="605.64" text-anchor="middle" fill="#17346a" font-size="20" font-weight="500">138 → 64 → 1</text>
+</g>
+<g id="own"><rect x="1598" y="711" width="186" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1691" y="746.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">流表示 F</text>
+<text x="1691" y="774.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">每条流 64 维</text>
+</g>
+<g id="comp"><rect x="1806.5" y="711" width="197" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1905" y="746.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">分组均值与 LN</text>
+<text x="1905" y="774.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">64 ＋ 64 = 128</text>
+</g>
+<g id="bw"><rect x="2026" y="711" width="192" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="2122" y="746.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">带宽特征</text>
+<text x="2122" y="774.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">每条流 4 维</text>
+</g>
+<g id="all"><rect x="2238.5" y="711" width="225" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="2351" y="746.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">全局拼接</text>
+<text x="2351" y="774.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">64 ＋ 64 ＋ 10</text>
+</g>
+<g id="compInput"><rect x="1607" y="886" width="406" height="102" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1810" y="929.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">按流汇聚可行路径 P 与资源 D</text>
+<text x="1810" y="957.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">两组分别求均值，再归一化</text>
+</g>
+<g id="bwInput"><rect x="2025" y="881" width="194" height="112" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="2122" y="916.46" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="700">在服速率比</text>
+<text x="2122" y="943.46" text-anchor="middle" fill="#095ba6" font-size="18" font-weight="500">剩余与额外耗时</text>
+<text x="2122" y="970.46" text-anchor="middle" fill="#095ba6" font-size="18" font-weight="500">最佳候选速率比</text>
+</g>
+<g id="allInput"><rect x="2238" y="881" width="226" height="112" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="2351" y="916.46" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="700">全图流 F 均值</text>
+<text x="2351" y="943.46" text-anchor="middle" fill="#095ba6" font-size="18" font-weight="500">全图边 E 均值</text>
+<text x="2351" y="970.46" text-anchor="middle" fill="#095ba6" font-size="18" font-weight="500">全局特征 10 维</text>
+</g>
+<text x="2033" y="1030" text-anchor="middle" fill="#50647a" font-size="19" font-weight="500">全局基值按图计算一次，只有单流分支按流求和。</text>
+<text x="41" y="1115" text-anchor="start" fill="#102d4c" font-size="32" font-weight="700">双通路异构图编码器</text>
+<text x="2478" y="1113" text-anchor="end" fill="#395773" font-size="23" font-weight="500">两套编码器结构相同、权重独立，各 131,456 个参数。下图展开一套，F、D、P、E 分别接入上方对应分支。</text>
+<text x="54" y="1192" text-anchor="start" fill="#143854" font-size="29" font-weight="700">01   流与资源需求</text>
+<text x="54" y="1228" text-anchor="start" fill="#50647a" font-size="20" font-weight="500">按业务流和物理边建立需求关系。</text>
+<text x="850" y="1192" text-anchor="start" fill="#143854" font-size="29" font-weight="700">02   同边共享与异向终端争用</text>
+<text x="850" y="1228" text-anchor="start" fill="#50647a" font-size="20" font-weight="500">分别汇总其他流的消息，排除自身贡献。</text>
+<text x="1760" y="1192" text-anchor="start" fill="#143854" font-size="29" font-weight="700">03   路径更新与上下文</text>
+<text x="1760" y="1228" text-anchor="start" fill="#50647a" font-size="20" font-weight="500">沿路径汇聚各跳资源，再加回初始路径。</text>
+<g id="demand"><rect x="122.5" y="1267" width="585" height="86" rx="21" fill="#dcfce8" stroke="#16a455" stroke-width="1.6"/>
+<text x="415" y="1302.48" text-anchor="middle" fill="#105e34" font-size="22" font-weight="700">流–边需求 z   ·   64 维</text>
+<text x="415" y="1332.48" text-anchor="middle" fill="#105e34" font-size="21" font-weight="500">LN(按需求聚合的 φz ＋ 持有关系 φd)</text>
+</g>
+<g id="z"><rect x="53" y="1420" width="344" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="225" y="1455.8" text-anchor="middle" fill="#17346a" font-size="20" font-weight="700">路径需求 φz   ·   150 → 64 → 64</text>
+<text x="225" y="1483.8" text-anchor="middle" fill="#17346a" font-size="19" font-weight="500">P₀、F、边 18、路径–边 4</text>
+</g>
+<g id="d"><rect x="438" y="1420" width="338" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="607" y="1455.8" text-anchor="middle" fill="#17346a" font-size="20" font-weight="700">持有关系 φd   ·   88 → 64 → 64</text>
+<text x="607" y="1483.8" text-anchor="middle" fill="#17346a" font-size="19" font-weight="500">F、边 18、流–边 6</text>
+</g>
+<g id="flow"><rect x="287.5" y="1579" width="267" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="421" y="1614.8" text-anchor="middle" fill="#17346a" font-size="20" font-weight="700">流编码 φf   ·   F</text>
+<text x="421" y="1642.8" text-anchor="middle" fill="#17346a" font-size="19" font-weight="500">84 → 64 → 64，LN</text>
+</g>
+<g id="init"><rect x="54.5" y="1579" width="207" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="158" y="1614.96" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="700">路径 P₀</text>
+<text x="158" y="1641.96" text-anchor="middle" fill="#095ba6" font-size="18" font-weight="500">18 → 64 → 64，LN</text>
+</g>
+<g id="edge"><rect x="577" y="1579" width="204" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="679" y="1614.96" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="700">边 E   ·   供全局头</text>
+<text x="679" y="1641.96" text-anchor="middle" fill="#095ba6" font-size="18" font-weight="500">18 → 64 → 64，LN</text>
+</g>
+<g id="xP"><rect x="54.5" y="1747.5" width="207" height="65" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="158" y="1787.14" text-anchor="middle" fill="#095ba6" font-size="21" font-weight="700">路径 18 维</text>
+</g>
+<g id="xF"><rect x="287.5" y="1747.5" width="267" height="65" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="421" y="1786.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">流 20 ＋ 可行 P₀ 池 64</text>
+</g>
+<g id="xE"><rect x="577" y="1747.5" width="204" height="65" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="679" y="1786.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">物理边 18 维</text>
+</g>
+<g id="resource"><rect x="1025.5" y="1269" width="483" height="72" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1267" y="1312.48" text-anchor="middle" fill="#095ba6" font-size="22" font-weight="700">竞争感知资源 D   ·   64 维，LN</text>
+</g>
+<g id="fusion"><rect x="1127" y="1402" width="280" height="86" rx="21" fill="#dcfce8" stroke="#16a455" stroke-width="1.6"/>
+<text x="1267" y="1437.48" text-anchor="middle" fill="#105e34" font-size="22" font-weight="700">竞争融合 φr</text>
+<text x="1267" y="1467.48" text-anchor="middle" fill="#105e34" font-size="21" font-weight="500">148 → 64 → 64</text>
+</g>
+<g id="mS"><rect x="852" y="1527.5" width="268" height="77" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="986" y="1558.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">其他流共享消息均值</text>
+<text x="986" y="1586.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">64 维</text>
+</g>
+<g id="mT"><rect x="1137" y="1527.5" width="260" height="77" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1267" y="1558.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">其他流端口竞争均值</text>
+<text x="1267" y="1586.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">64 维</text>
+</g>
+<g id="count"><rect x="1418.5" y="1527.5" width="265" height="77" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1551" y="1558.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">两路竞争流计数</text>
+<text x="1551" y="1586.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">log(1 + n) 各 1 维</text>
+</g>
+<g id="share"><rect x="869" y="1645" width="234" height="76" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="986" y="1675.8" text-anchor="middle" fill="#17346a" font-size="20" font-weight="700">同边共享 φs</text>
+<text x="986" y="1703.8" text-anchor="middle" fill="#17346a" font-size="19" font-weight="500">82 → 64 → 64</text>
+</g>
+<g id="port"><rect x="1149.5" y="1645" width="235" height="76" rx="21" fill="#ffecd5" stroke="#f07723" stroke-width="1.6"/>
+<text x="1267" y="1675.8" text-anchor="middle" fill="#793409" font-size="20" font-weight="700">异向终端争用 φc</text>
+<text x="1267" y="1703.8" text-anchor="middle" fill="#793409" font-size="19" font-weight="500">89 → 64 → 64</text>
+</g>
+<g id="zIn"><rect x="852" y="1762" width="268" height="64" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="986" y="1800.46" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="700">流–边需求 z   ·   64 维</text>
+</g>
+<g id="eIn"><rect x="1137" y="1762" width="260" height="64" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1267" y="1800.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">物理边   ·   18 维</text>
+</g>
+<g id="terminal"><rect x="1418" y="1762" width="266" height="64" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1551" y="1800.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">激光终端   ·   7 维</text>
+</g>
+<g id="P"><rect x="1761.5" y="1267" width="397" height="86" rx="21" fill="#dcfce8" stroke="#16a455" stroke-width="1.6"/>
+<text x="1960" y="1302.48" text-anchor="middle" fill="#105e34" font-size="22" font-weight="700">最终路径 P   ·   64 维</text>
+<text x="1960" y="1332.48" text-anchor="middle" fill="#105e34" font-size="21" font-weight="500">LN(P₀ ＋ φp 输出)</text>
+</g>
+<g id="Cout"><rect x="2188" y="1267" width="278" height="86" rx="21" fill="#dcfce8" stroke="#16a455" stroke-width="1.6"/>
+<text x="2327" y="1302.64" text-anchor="middle" fill="#105e34" font-size="21" font-weight="700">Actor 上下文 C</text>
+<text x="2327" y="1331.64" text-anchor="middle" fill="#105e34" font-size="20" font-weight="500">拼接为 192 维</text>
+</g>
+<g id="phiP"><rect x="1774.5" y="1420" width="371" height="86" rx="21" fill="#dbeaff" stroke="#426eff" stroke-width="1.6"/>
+<text x="1960" y="1455.48" text-anchor="middle" fill="#17346a" font-size="22" font-weight="700">路径更新 φp</text>
+<text x="1960" y="1485.48" text-anchor="middle" fill="#17346a" font-size="21" font-weight="500">192 → 64 → 64</text>
+</g>
+<g id="candidate"><rect x="2187" y="1420" width="280" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="2327" y="1455.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">可行路径池 64</text>
+<text x="2327" y="1483.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">在服池 64 ＋ 在建池 64</text>
+</g>
+<g id="pathInput"><rect x="1774.5" y="1579" width="371" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1960" y="1614.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">初始 P₀ ＋ 所属流 F ＋ 逐跳池</text>
+<text x="1960" y="1642.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">64 ＋ 64 ＋ 64</text>
+</g>
+<g id="held"><rect x="2187" y="1579" width="280" height="86" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="2327" y="1614.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">按流区分持有关系</text>
+<text x="2327" y="1642.8" text-anchor="middle" fill="#095ba6" font-size="19" font-weight="500">汇聚在服和在建资源 D</text>
+</g>
+<g id="hop"><rect x="1775" y="1747.5" width="370" height="65" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="1960" y="1786.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">沿路径池化资源 D   ·   64 维</text>
+</g>
+<g id="D"><rect x="2188.5" y="1747.5" width="277" height="65" rx="21" fill="#e5f3ff" stroke="#c9d7e4" stroke-width="1.6"/>
+<text x="2327" y="1786.8" text-anchor="middle" fill="#095ba6" font-size="20" font-weight="700">竞争感知资源 D</text>
+</g>
+<text x="42" y="1925" text-anchor="start" fill="#435c73" font-size="21" font-weight="500">维度按输入 → 隐藏 → 输出标注。LN 表示层归一化。</text>
+<text x="2480" y="1925" text-anchor="end" fill="#435c73" font-size="21" font-weight="500">候选、需求与逐跳池化采用均值加残差，残差由最大值和注意力加权值相对均值的偏差得到。</text>
+</svg>
