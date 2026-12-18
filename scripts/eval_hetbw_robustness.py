@@ -394,9 +394,77 @@ def run_sensitivity_suite(args) -> dict:
     return report
 
 
-def main(argv: list[str] | None = None) -> None:
+def run_compute_delay_suite(args) -> dict:
+    """套件三：注入控制面实测决策壁钟时间或固定逐流计算延迟，评估实时控制面鲁棒性。"""
+    raw_clean = _load_clean_eval_raw(args.config, switch_weight=0.0, exempt_proactive_s=None)
+    ckpts = _parse_kv_specs(args.ckpt)
+    groups = _parse_group_specs(args.group)
+    o_seed = int(args.order_seeds[0])
+    methods = _build_eval_methods(
+        order_seed=o_seed,
+        include_all_baselines=False,
+        ckpts=ckpts,
+    )
+
+    modes = [
+        ("delay_measured", "measured", 1.0, 15.0),
+        ("delay_per_flow_15ms", "per_flow", 1.0, 15.0),
+    ]
+    mode_reports: dict[str, dict] = {}
+    for m_name, d_mode, d_scale, pf_ms in modes:
+        print(
+            f"\n[robust_delay] 运行控制面计算延迟工况 {m_name} (mode={d_mode}, "
+            f"seeds={args.seeds[0]}..{args.seeds[-1]})...",
+            flush=True,
+        )
+        rep = evaluate_methods_parallel(
+            raw_clean,
+            methods,
+            list(args.seeds),
+            until_s=float(args.until),
+            max_steps=int(args.max_steps),
+            order_seeds=[o_seed],
+            num_workers=int(args.workers),
+            compute_delay_mode=d_mode,
+            compute_delay_scale=d_scale,
+            per_flow_delay_ms=pf_ms,
+            show_progress=True,
+        )
+        _verify_eval_integrity(rep, float(args.until))
+        write_eval_outputs(rep, args.output_dir / m_name)
+        rows = _decomposed_rows(rep["summary"], until_s=float(args.until))
+        print_hetbw_table(f"计算延迟工况：{m_name}", rows)
+        grouped = summarize_grouped_paired(rep["runs"], groups, ref_name="btrdr_bw_greedy")
+        _print_grouped_summary(m_name, grouped)
+        mode_reports[m_name] = {
+            "compute_delay_mode": d_mode,
+            "paired_arrivals_verified": rep["paired_arrivals_verified"],
+            "total_invalid": rep["total_invalid"],
+            "decomposed": rows,
+            "grouped_stats": grouped,
+        }
+
+    report = {
+        "suite": "compute_delay",
+        "config": str(args.config),
+        "seeds": list(args.seeds),
+        "order_seeds": [o_seed],
+        "until_s": float(args.until),
+        "modes": mode_reports,
+    }
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    out_json = args.output_dir / "compute_delay_report.json"
+    out_json.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    print(f"\n[robust_delay] 报告已写入：{out_json}", flush=True)
+    return report
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="场景 B 未见种子盲测与参数敏感性评测")
-    parser.add_argument("--suite", choices=("unseen", "sensitivity"), required=True)
+    parser.add_argument("--suite", choices=("unseen", "sensitivity", "compute_delay"), required=True)
     parser.add_argument(
         "--config",
         type=Path,
@@ -416,16 +484,21 @@ def main(argv: list[str] | None = None) -> None:
         help="多种子归组配对统计，格式 GROUP=m1,m2,m3",
     )
     args = parser.parse_args(argv)
-
     if args.seeds is None:
         args.seeds = (
             list(range(2101, 2121)) if args.suite == "unseen" else list(range(2101, 2111))
         )
+    return args
 
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     if args.suite == "unseen":
         run_unseen_suite(args)
-    else:
+    elif args.suite == "sensitivity":
         run_sensitivity_suite(args)
+    else:
+        run_compute_delay_suite(args)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from eval_hetbw_robustness import (  # noqa: E402
     DEFAULT_DWELL_S,
     build_scenario_b_variant,
+    parse_args,
     summarize_grouped_paired,
 )
 from leo_routing.core.pat import FOUPATConfig  # noqa: E402
@@ -111,3 +112,10 @@ def test_summarize_grouped_paired_aggregates_seeds_and_orders() -> None:
     assert "Hetero-MAPPO_vs_w/o Peer" in holm
     assert 0.0 < holm["Hetero-MAPPO_vs_btrdr_bw_greedy"] <= 1.0
     assert 0.0 < holm["Hetero-MAPPO_vs_w/o Peer"] <= 1.0
+
+
+def test_parse_args_compute_delay_defaults() -> None:
+    """验证 --suite compute_delay 参数解析与默认未见种子范围。"""
+    args = parse_args(["--suite", "compute_delay", "--output-dir", "outputs/tmp_delay"])
+    assert args.suite == "compute_delay"
+    assert args.seeds == list(range(2101, 2111))
