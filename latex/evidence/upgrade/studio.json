@@ -1,0 +1,28 @@
+[
+  {
+    "name": "场景 B · BTRDR-BW 提前升级门槛验证（4×5）",
+    "status": "COMPLETED",
+    "completed": 20,
+    "total": 20,
+    "started": 1797696192.52,
+    "execution_started": 1797696193.3894806,
+    "finished": 1797696293.4702117,
+    "elapsed_seconds": 100.95021176338196,
+    "wait_job": null,
+    "last_message": "[20/20] 配对指纹、时长、合法性检查通过",
+    "job": "hetbw-b-upgrade-val-1219-r1"
+  },
+  {
+    "name": "场景 B · BTRDR-BW 提前升级冻结门槛配对测试（20 条）",
+    "status": "COMPLETED",
+    "completed": 20,
+    "total": 20,
+    "started": 1797696192.82,
+    "execution_started": 1797696295.770852,
+    "finished": 1797696391.86973,
+    "elapsed_seconds": 199.04973006248474,
+    "wait_job": "hetbw-b-upgrade-val-1219-r1",
+    "last_message": "[20/20] 配对指纹、时长、合法性检查通过",
+    "job": "hetbw-b-upgrade-test-1219-r1"
+  }
+]

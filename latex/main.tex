@@ -36,7 +36,7 @@
 \markboth{IEEE Transactions Manuscript, Draft}{Topology-Aware Proactive Multi-Flow Routing in LEO Optical Inter-Satellite Networks}
 \maketitle
 \begin{abstract}
-Acquiring a replacement optical link before a handover can avert an interruption for one flow while blocking another flow's fastest route. We study how the alternatives available to competing flows should affect a reservation in a low Earth orbit network. We derive the minimum worst-case loss from ignoring fallback delay in a two-flow decision. For multiple waiting flows, we identify when the sum of individual delays bounds the increase in joint waiting time. Our routing policy, Hetero-MAPPO, distinguishes link sharing from incompatible pointing and updates the estimated loss of alternatives after each reservation. We evaluate frozen policies on 20 held-out 600-s traffic traces in a simulated 1,584-satellite constellation with concentrated demand and heterogeneous channel rates. After averaging three training seeds within each trace, mean service cost falls by 19.73\% relative to a bandwidth-aware heuristic and by 12.83\% relative to a retrained policy without explicit peer information. Against the heuristic, the completion fraction rises from 84.95\% to 88.08\%, while inter-satellite acquisition starts increase by 25.0\% and mean delay during transmission rises by 0.14~ms. The heuristic restricts proactive switching to imminent expiry. The comparison with the retrained policy retains opportunities for early rate upgrades.
+Acquiring a faster optical path can shorten a transfer while blocking another flow's best route. We study proactive routing of persistent transfers in low Earth orbit networks with heterogeneous channel rates. We derive a condition for an early upgrade to reduce service cost under random acquisition and release, and bound the error of approximating a competitor's additional wait by a fixed release time. Hetero-MAPPO estimates how each reservation changes the remaining routes of competing flows. We evaluate three training seeds on 20 held-out 600-s traffic traces in a simulated 1,584-satellite constellation. Mean service cost falls by 19.73\% relative to bandwidth-aware greedy routing with a 5-s expiry trigger and by 12.83\% relative to a retrained control without explicit peer inputs. In a follow-up comparison, allowing the greedy rule to upgrade early closes 87.11\% of the original mean gap. Hetero-MAPPO costs less on 15 of 20 traces, but its 3.07\% mean advantage is uncertain. The paired 95\% interval for the difference spans $-3.57$ to $0.46$ cost units per second. It also initiates 17.5\% more inter-satellite acquisitions. These results identify early rate upgrades as a strong control for evaluating coordination in optical routing.
 \end{abstract}
 \begin{IEEEkeywords}
 Graph neural networks, laser inter-satellite links, low Earth orbit, multi-agent reinforcement learning, proactive routing.
@@ -46,10 +46,11 @@ Graph neural networks, laser inter-satellite links, low Earth orbit, multi-agent
 \input{sections/problem}
 \input{sections/policy}
 \input{sections/training}
+\input{sections/analysis}
 \input{sections/results}
 % 参考文献跟随正文自动跨栏。
 \bibliographystyle{IEEEtran}
 % 末页参考文献双栏平衡，版面变化后重新检查断点。
-\IEEEtriggeratref{24}
+\IEEEtriggeratref{22}
 \bibliography{references}
 \end{document}

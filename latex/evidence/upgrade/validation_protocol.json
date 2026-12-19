@@ -1,0 +1,82 @@
+{
+  "stage": "validation",
+  "seeds": [
+    301,
+    302,
+    303,
+    304,
+    305
+  ],
+  "methods": {
+    "btrdr_bw_greedy_t0": {
+      "kind": "btrdr_rand",
+      "order_seed": 17,
+      "use_lookahead": true,
+      "proactive_trigger_s": 5.0,
+      "bw_greedy": true,
+      "upgrade_min_saving_s": 0,
+      "action_digest": true
+    },
+    "btrdr_bw_greedy_t2": {
+      "kind": "btrdr_rand",
+      "order_seed": 17,
+      "use_lookahead": true,
+      "proactive_trigger_s": 5.0,
+      "bw_greedy": true,
+      "upgrade_min_saving_s": 2,
+      "action_digest": true
+    },
+    "btrdr_bw_greedy_t5": {
+      "kind": "btrdr_rand",
+      "order_seed": 17,
+      "use_lookahead": true,
+      "proactive_trigger_s": 5.0,
+      "bw_greedy": true,
+      "upgrade_min_saving_s": 5,
+      "action_digest": true
+    },
+    "btrdr_bw_greedy_t10": {
+      "kind": "btrdr_rand",
+      "order_seed": 17,
+      "use_lookahead": true,
+      "proactive_trigger_s": 5.0,
+      "bw_greedy": true,
+      "upgrade_min_saving_s": 10,
+      "action_digest": true
+    }
+  },
+  "environment": {
+    "delta_t": 1.0,
+    "pat_duration": 2.0,
+    "lookahead": 300.0,
+    "max_paths": 8,
+    "max_hops": 24,
+    "switch_protocol": "make_before_break",
+    "allow_rejection": false,
+    "event_driven": true,
+    "channel_slots": 4,
+    "relay_processing_s": 0.005,
+    "pat_mode": "fou",
+    "generate_candidates": false,
+    "link_bandwidth_profile": {
+      "intra_plane_bps": 2000000.0,
+      "inter_plane_bps": 1000000.0,
+      "inter_plane_wide_bps": 400000.0,
+      "gsl_bps": 2000000.0,
+      "default_bps": 1000000.0
+    },
+    "weights": {
+      "waiting": 1.0,
+      "interruption": 2.0,
+      "latency": 0.1,
+      "rejection": 0.0,
+      "switch": 0.25,
+      "pat_start": 0.0,
+      "invalid": 0.0
+    },
+    "switch_shaping_exempt_proactive_s": 10.0
+  },
+  "horizon": 600.0,
+  "source_sha256": "37518558a6f6aea2d172035141896995e2b5220a1595aabf668ca347039f52c2",
+  "max_steps": 60000
+}

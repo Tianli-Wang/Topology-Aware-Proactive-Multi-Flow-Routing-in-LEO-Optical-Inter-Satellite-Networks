@@ -17,6 +17,8 @@ from scipy import stats
 
 BASE = Path(__file__).resolve().parent
 BW = "btrdr_bw_greedy"
+# 只把冻结后的测试数据拼入留出表。四个阈值的验证记录不能进入配对统计。
+UPGRADE = "btrdr_bw_greedy_t2"
 TRAINED = ("hetero", "wopeer", "wopeeropp", "woshare", "woport")
 TRAIN_SEEDS = (7, 17, 27)
 RULES = ("reactive_sp", "btrdr_reactive", "btrdr_rand", BW)
@@ -27,10 +29,14 @@ METRICS = ["J", "W", "I", "D", "complete", "Mbit_s", "ms", "switches", "isl_star
 
 
 def load_data():
-    """确认 4 个规则和 5×3 个冻结策略均完整覆盖同一批 20 条流量轨迹。"""
+    """确认原四个规则、补充的一组设置和 5×3 个冻结策略覆盖同一批 20 条轨迹。"""
     raw = pd.read_csv(BASE / "scenario_b.csv")
     rows = raw.loc[raw.suite.eq("unseen_eval")].copy()
-    expected = set(RULES) | {f"{name}_s{s}" for name in TRAINED for s in TRAIN_SEEDS}
+    extra = pd.read_csv(BASE / "upgrade" / "test.csv")
+    assert set(extra.method) == {UPGRADE} and UPGRADE not in set(rows.method)
+    # 将与旧数据同名的原始列对齐，保持旧 CSV 不变。新增计数由 upgrade_analysis 复核。
+    rows = pd.concat([rows, extra.assign(suite="upgrade")[rows.columns]], ignore_index=True)
+    expected = {UPGRADE, *RULES} | {f"{name}_s{s}" for name in TRAINED for s in TRAIN_SEEDS}
     assert set(rows.method) == expected and set(rows.seed) == set(range(2101, 2121))
     assert len(rows) == 20 * len(expected) and not rows.duplicated(["seed", "method"]).any()
     assert rows.order_seed.eq(17).all() and rows.time_seconds.eq(HORIZON).all()
@@ -72,7 +78,7 @@ def summarize(rows, table):
     """输出全体对照的均值、差值及不含早期曾退化的种子 7 的事后敏感性分析。"""
     full = table.loc["hetero"]
     print("Trace means, paired difference (full - reference), marginal 95% CI, wins")
-    for ref in (*RULES, "wopeeropp", "wopeer", "woshare", "woport", "hetero"):
+    for ref in (*RULES, UPGRADE, "wopeeropp", "wopeer", "woshare", "woport", "hetero"):
         other = table.loc[ref]
         print(ref, " ".join(f"{x:.5f}" for x in other.mean()),
               np.round(paired(full.J - other.J), 5), "SD", round(other.J.std(), 4))
@@ -80,7 +86,7 @@ def summarize(rows, table):
     # 乐观参照。它不能在同一条轨迹的不同决策中切换规则，更不是全局最优调度。
     heuristic = table.J.unstack("family")[list(RULES)]
     best = heuristic.min(axis=1)
-    print("Best whole-trace heuristic in hindsight", heuristic.idxmin(axis=1).value_counts().to_dict(),
+    print("Best of the original four rules in hindsight", heuristic.idxmin(axis=1).value_counts().to_dict(),
           best.mean(), (best - full.J).min(), (best - full.J).mean())
     print("Per-component paired differences vs BTRDR-BW")
     delta = full - table.loc[BW]
@@ -94,14 +100,14 @@ def summarize(rows, table):
     # 对应编号用于描述同一训练协议下的差异。不把 3×20 或交叉比较的 9 组
     # 当成独立样本。交叉配对取均值的极值，也可检验结果是否依赖配对方法。
     wide = rows.pivot(index="seed", columns="method", values="J")
-    for ref in (BW, "wopeer", "wopeeropp", "woshare", "woport"):
+    for ref in (BW, UPGRADE, "wopeer", "wopeeropp", "woshare", "woport"):
         contrasts = {}
         for s in TRAIN_SEEDS:
-            second = ref if ref == BW else f"{ref}_s{s}"
+            second = ref if ref in (BW, UPGRADE) else f"{ref}_s{s}"
             contrasts[s] = wide[f"hetero_s{s}"] - wide[second]
             print(ref, s, np.round(paired(contrasts[s]), 6))
         print(ref, "without 7", np.round(paired((contrasts[17] + contrasts[27]) / 2), 6))
-        if ref != BW:
+        if ref not in (BW, UPGRADE):
             gaps = [(wide[f"{ref}_s{i}"] - wide[f"hetero_s{j}"]).mean()
                     for i in TRAIN_SEEDS for j in TRAIN_SEEDS]
             print(ref, "range of nine cost savings", np.round([min(gaps), max(gaps)], 6))
@@ -114,7 +120,7 @@ def summarize(rows, table):
 
 
 def check_manuscript(rows, table):
-    """将主稿中表 VI、表 VII 的每个数字及式 46、47 与归档重新计算的值逐项比较。
+    """将主稿中表 VI、表 VII 的每个数字及成本分解、重计价公式 与归档重新计算的值逐项比较。
 
     允许的误差完全由正文各个数值的显示位数决定。例如表中 3 位小数允许
     半个末位的舍入误差。将 LaTeX 行按行名配对，防止删行、重复或错贴列。
@@ -122,7 +128,7 @@ def check_manuscript(rows, table):
     tex = (BASE.parent / "sections" / "results.tex").read_text(encoding="utf-8")
     names = {
         "Reactive-SP": "reactive_sp", "BTRDR-Reactive": "btrdr_reactive",
-        "BTRDR-Rand": "btrdr_rand", "BTRDR-BW": BW, r"\ours{}": "hetero",
+        "BTRDR-Rand": "btrdr_rand", "BTRDR-BW": BW, r"BTRDR-BW$^\dagger$": UPGRADE, r"\ours{}": "hetero",
         "w/o Peer": "wopeer", "w/o PeerOpp": "wopeeropp",
         "No sharing messages": "woshare", "No conflict messages": "woport",
     }
@@ -142,7 +148,7 @@ def check_manuscript(rows, table):
 
     for key in ("held", "stats"):
         block = tex.split(r"\label{tab:" + key + "}", 1)[1].split(r"\bottomrule", 1)[0]
-        expected_rows = set(names.values()) if key == "held" else {BW, *TRAINED[1:]}
+        expected_rows = set(names.values()) if key == "held" else {BW, UPGRADE, *TRAINED[1:]}
         seen = set()
         for line in block.splitlines():
             label, sep, raw = line.partition(" & ")
@@ -160,7 +166,7 @@ def check_manuscript(rows, table):
             else:
                 values = []
                 for seed in TRAIN_SEEDS:
-                    ref = BW if name == BW else f"{name}_s{seed}"
+                    ref = name if name in (BW, UPGRADE) else f"{name}_s{seed}"
                     diff = wide[f"hetero_s{seed}"] - wide[ref]
                     values.extend([diff.mean(), int((diff < 0).sum())])
             compare((key, name), raw, values)
@@ -169,11 +175,11 @@ def check_manuscript(rows, table):
     # 分解式的三个分量用下括号标注。先去掉括号再解析符号，防止负号丢失。
     decomposition = tex.split(r"\label{eq:delta}", 1)[0].rsplit(r"\begin{equation}", 1)[1]
     decomposition = decomposition.replace(r"\underbrace{", "")
-    mean = (full - table.loc[BW]).mean()
+    mean = (full - table.loc[UPGRADE]).mean()
     compare("delta", decomposition, [mean.W, mean.I, mean.D, mean.J])
     prices = tex.split(r"\label{eq:prices}", 1)[0].rsplit(r"\begin{equation}", 1)[1]
     compare("prices", prices, [mean.J, mean.switches, mean.isl_starts, HORIZON])
-    print("Verified manuscript numbers in Tables VI-VII and Eqs. (46)-(47):", checked)
+    print("Verified manuscript numbers in Tables VI-VII and cost/price equations:", checked)
 
 
 def inspect_residuals():
@@ -228,9 +234,48 @@ def inspect_residuals():
                   np.round(roots, 6), np.round([difference(np.log1p(d)) for d in (0, 1, 4, 8)], 6))
 
 
+def plot_pairs(rows):
+    """对同一组三个训练策略，在两种规则设置下画配对成本差。每条业务轨迹只算一次均值。"""
+    wide = rows.pivot(index="seed", columns="method", values="J")
+    trained = wide[[f"hetero_s{k}" for k in TRAIN_SEEDS]].to_numpy()
+    # 左右面板使用相同的横坐标和纵坐标，避免独立缩放夸大收益变化。
+    x = np.arange(1, 21)
+    assert np.array_equal(wide.index, x + 2100)
+    with mpl.rc_context({"font.family": "DejaVu Sans", "font.size": 8, "pdf.fonttype": 42,
+                         "axes.spines.top": False, "axes.spines.right": False, "axes.linewidth": 0.65}):
+        fig, axes = plt.subplots(1, 2, figsize=(7.04, 2.57), sharey=True)
+        for ax, ref, title in zip(axes, (BW, UPGRADE),
+                                  ("(a)  5-s expiry trigger", "(b)  Early upgrades allowed")):
+            diff = trained - wide[ref].to_numpy()[:, None]
+            assert diff.shape == (20, 3) and diff.min() > -25 and diff.max() < 15
+            ax.set_axisbelow(True)
+            ax.grid(axis="y", color="#dbe1e5", linewidth=0.4)
+            ax.axhline(0, color="#374957", lw=0.8)
+            ax.vlines(x, diff.min(axis=1), diff.max(axis=1), color="#98a8b3", lw=0.95)
+            # 轻微横移单个种子的符号，保留方形、三角和圆形以兼顾灰度打印。
+            for i, (marker, color) in enumerate(zip(("o", "^", "s"), ("#206290", "#b24a19", "#22755c"))):
+                ax.scatter(x + 0.16 * (i - 1), diff[:, i], s=10.5, marker=marker, edgecolors=color,
+                           facecolors="white", linewidths=0.78, label=f"Seed {TRAIN_SEEDS[i]}", zorder=3)
+            ax.scatter(x, diff.mean(axis=1), s=12.5, marker="D", color="#151e26", linewidths=0.23,
+                       edgecolors="white", label="Mean", zorder=4)
+            ax.set(xlim=(0.3, 20.7), ylim=(-25, 15), xticks=[1, 4, 8, 12, 16, 20],
+                   xticklabels=["2101", "2104", "2108", "2112", "2116", "2120"],
+                   yticks=[-20, -10, 0, 10], xlabel="Traffic seed")
+            ax.set_title(title, fontsize=8.5, pad=5)
+            ax.tick_params(width=0.6, length=2.3, labelsize=7.3)
+        axes[0].set_ylabel("Cost difference per second")
+        handles, labels = axes[0].get_legend_handles_labels()
+        fig.legend(handles, labels, loc="upper center", ncol=4, frameon=False,
+                   handlelength=1.0, handletextpad=0.3, columnspacing=1.65)
+        fig.subplots_adjust(left=0.092, right=0.976, top=0.765, bottom=0.19, wspace=0.10)
+        fig.savefig(BASE.parent / "figures" / "upgrade_pairs.pdf",
+                    metadata={"CreationDate": None, "ModDate": None})
+        plt.close(fig)
+
+
 def repricing(table):
     """图中每条直线对应一个固定轨迹的成本相等边界，保留均值和逐条约束的区别。"""
-    for ref in (BW, "wopeer", "wopeeropp", "woport", "woshare"):
+    for ref in (BW, UPGRADE, "wopeer", "wopeeropp", "woport", "woshare"):
         delta = table.loc["hetero"] - table.loc[ref]
         print(ref, "changes J/switches/starts", delta[["J", "switches", "isl_starts"]].mean().to_list(),
               "strictly lower on all three", (delta[["J", "switches", "isl_starts"]] < 0).all(axis=1).sum())
@@ -251,6 +296,11 @@ def repricing(table):
     x = np.unique(np.r_[np.linspace(0, xmax, 1201), savings / switches])
     lines = (savings[:, None] - switches[:, None] * x) / starts[:, None]
     mean = (savings.sum() - switches.sum() * x) / starts.sum()
+    # 新设置有五条轨迹在零计价下已落后，且两类事件增量处处为正。
+    # 因此只画它的均值线，逐条曲线和包络仅对应原规则。
+    extra = table.loc["hetero"] - table.loc[UPGRADE]
+    assert extra.switches.gt(0).all() and extra.isl_starts.gt(0).all() and extra.J.gt(0).sum() == 5
+    new_mean = (-HORIZON * extra.J.mean() - x * extra.switches.mean()) / extra.isl_starts.mean()
     lower = lines.min(axis=0)
     assert np.all(lower <= mean + 1e-9)
     with mpl.rc_context({"font.family": "DejaVu Sans", "font.size": 7.5, "pdf.fonttype": 42,
@@ -260,10 +310,12 @@ def repricing(table):
         grey = ax.plot(x, lines.T, color="#a2b2bc", lw=0.55, zorder=1)[0]
         navy, = ax.plot(x, mean, color="#164969", lw=1.8, zorder=2)
         rust, = ax.plot(x, lower, "--", color="#a23f19", lw=1.5, zorder=3)
+        early, = ax.plot(x, new_mean, "-.", color="#006a54", lw=1.7, zorder=4)
         ax.set(xlim=(0, xmax), ylim=(0, ymax), xlabel="Charge per switch request",
                ylabel="Charge per ISL start", xticks=np.arange(0, 41, 10), yticks=np.arange(0, 31, 5))
         ax.tick_params(width=0.6, length=2.8)
-        ax.legend([grey, navy, rust], ["One trace", "Mean cost", "All 20 traces"],
+        ax.legend([grey, navy, rust, early], ["Original, one trace", "Original, mean",
+                                            "Original, all traces", "Early upgrades, mean"],
                   loc="upper right", framealpha=0.97, edgecolor="none", fontsize=7, handlelength=2.1)
         fig.tight_layout(pad=0.35)
         # 关闭 PDF 自动时间戳，重复复算时不因生成日期变化形成虚假的二进制差异。
@@ -277,4 +329,5 @@ if __name__ == "__main__":
     summarize(records, means)
     check_manuscript(records, means)
     inspect_residuals()
+    plot_pairs(records)
     repricing(means)
