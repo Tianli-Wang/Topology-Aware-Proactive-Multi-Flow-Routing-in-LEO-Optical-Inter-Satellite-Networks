@@ -1,4 +1,4 @@
-"""生成论文新增的三幅矢量分析图（学习曲线、P0/P1 归因拆解、未见种子与参数敏感性）。
+"""生成学习曲线和参数敏感性图，保留旧版归因图函数供历史核查。
 
 所有输入均来自已提交至 latex/evidence/ 的静态聚合记录，完全离线可复现。
 """
@@ -63,7 +63,7 @@ def plot_learning_curves() -> None:
         xlabel="Training update",
         ylabel="10-update avg. rollout cost (/s)",
         xlim=(1, 200),
-        ylim=(30, 52),
+        ylim=(27, 52),
         xticks=[1, 40, 80, 120, 160, 200],
     )
     axes[0].set_title("Rollout service cost trajectory (3 seeds)", fontsize=8.5)
@@ -136,75 +136,51 @@ def plot_attribution() -> None:
 
 
 def plot_robustness() -> None:
-    """绘制全新 20 未见种子、负载缩放、PAT 扫描缩放及多顺位压力测试三联图。"""
-    rob = json.loads((ROOT / "robustness_summary.json").read_text(encoding="utf-8"))
-    sens = rob["sensitivity"]
-    unseen = rob["unseen_20"]
+    """直接读取逐次结果，按流量轨迹绘制配对差值及边际置信区间。"""
+    import pandas as pd
+    from scipy import stats
 
-    fig, axes = plt.subplots(1, 3, figsize=(7.06, 2.35))
-    methods = [
-        ("Hetero-MAPPO", BLUE, "-o"),
-        ("w/o Peer", GREEN, "--^"),
-        ("BTRDR-BW", RUST, "-.s"),
-        ("BTRDR-Rand", GRAY, ":d"),
-    ]
-
-    # Panel A: Traffic load scaling (0.7x, 1.0x unseen, 1.3x)
-    x_load = [0.7, 1.0, 1.3]
-    for name, color, fmt in methods:
-        ys = [sens["load_0.7x"][name]["mean"], unseen[name]["mean"], sens["load_1.3x"][name]["mean"]]
-        axes[0].plot(x_load, ys, fmt, color=color, lw=1.3, ms=3.5, label=name)
-    axes[0].set(xticks=x_load, xticklabels=["0.7x", "1.0x*", "1.3x"], xlabel="Traffic load scale", ylabel="Mean service cost (/s)")
-    axes[0].set_title("A) Load stress (2101-2110)", fontsize=8.3)
-    axes[0].grid(color="#dde2e5", lw=0.45)
-
-    # Panel B: FOU-PAT dwell scaling (0.5x, 1.0x unseen, 2.0x)
-    x_pat = [0, 1, 2]
-    for name, color, fmt in methods:
-        ys = [sens["pat_fast_0.5x"][name]["mean"], unseen[name]["mean"], sens["pat_slow_2.0x"][name]["mean"]]
-        axes[1].plot(x_pat, ys, fmt, color=color, lw=1.3, ms=3.5, label=name)
-    axes[1].set(xticks=x_pat, xticklabels=["0.5x", "1.0x*", "2.0x"], xlabel="FOU-PAT dwell scale")
-    axes[1].set_title("B) Acquisition speed (2101-2110)", fontsize=8.3)
-    axes[1].grid(color="#dde2e5", lw=0.45)
-
-    # Panel C: Unseen 20 seeds (2101-2120) 4 bars & Multi-order (30 pairs) 3 bars
-    bar_labels = ["Unseen 20\n(2101-2120)", "Multi-order\n(17/29/43)"]
-    w = 0.19
-    u_bars = [
-        (-1.5, BLUE, unseen["Hetero-MAPPO"]["mean"], None),
-        (-0.5, GREEN, unseen["w/o Peer"]["mean"], None),
-        (+0.5, AMBER, unseen["w/o PeerOpp"]["mean"], "w/o PeerOpp"),
-        (+1.5, RUST, unseen["BTRDR-BW"]["mean"], None),
-    ]
-    for off, color, val, lbl in u_bars:
-        px = 0.0 + off * w
-        axes[2].bar([px], [val], width=w * 0.92, color=color, label=lbl)
-        axes[2].text(px, val + 0.9, f"{val:.1f}", ha="center", va="bottom", fontsize=6.2)
-    m_bars = [
-        (-1.0, BLUE, sens["order_multi"]["Hetero-MAPPO"]["mean"]),
-        (0.0, GREEN, sens["order_multi"]["w/o Peer"]["mean"]),
-        (+1.0, RUST, sens["order_multi"]["BTRDR-BW"]["mean"]),
-    ]
-    for off, color, val in m_bars:
-        px = 1.0 + off * w
-        axes[2].bar([px], [val], width=w * 0.92, color=color)
-        axes[2].text(px, val + 0.9, f"{val:.1f}", ha="center", va="bottom", fontsize=6.2)
-    axes[2].set(xticks=[0.0, 1.0], xticklabels=bar_labels, ylim=(0, 72))
-    axes[2].set_title("C) Unseen & order robustness", fontsize=8.3)
-    axes[2].grid(axis="y", color="#dde2e5", lw=0.45)
-
-    handles, labels = axes[0].get_legend_handles_labels()
-    h2, l2 = axes[2].get_legend_handles_labels()
-    handles.extend(h2)
-    labels.extend(l2)
-    fig.legend(handles, labels, loc="upper center", ncol=5, frameon=False, fontsize=7.4)
-    fig.subplots_adjust(left=0.075, right=0.988, bottom=0.19, top=0.77, wspace=0.25)
+    data = pd.read_csv(ROOT / "scenario_b.csv")
+    suites = {
+        "load_0.7x": "Load ×0.7",
+        "load_1.3x": "Load ×1.3",
+        "pat_fast_0.5x": "Dwell ×0.5",
+        "pat_slow_2.0x": "Dwell ×2",
+        "order_multi": "Three orders",
+        "delay_measured": "Measured time",
+        "delay_per_flow_15ms": "5 + 15 ms/flow",
+    }
+    fig, axes = plt.subplots(1, 2, figsize=(7.05, 2.38), sharey=True, sharex=True)
+    for ax, ref, color in zip(axes, ["BTRDR-BW", "w/o Peer"], [BLUE, RUST]):
+        for i, suite in enumerate(suites):
+            # 每行包含同一流量、同一顺位的各方法成本，避免依赖源文件行序。
+            wide = data[data.suite == suite].pivot(
+                index=["seed", "order_seed"], columns="method", values="cost_per_physical_second"
+            )
+            assert not wide.isna().any().any()
+            full = wide[["hetero_s7", "hetero_s17", "hetero_s27"]].mean(axis=1)
+            other = (wide["btrdr_bw_greedy"] if ref == "BTRDR-BW"
+                     else wide[["wopeer_s7", "wopeer_s17", "wopeer_s27"]].mean(axis=1))
+            # 三个顺位共用流量种子，先取迹内均值，再以十条轨迹估计标准误。
+            diff = (full - other).groupby(level="seed").mean()
+            assert len(diff) == 10
+            half = stats.t.ppf(0.975, 9) * stats.sem(diff)
+            ax.errorbar(diff.mean(), i, xerr=half, fmt="o", ms=4, capsize=2.5,
+                        color=color, lw=1.25)
+        ax.axvline(0, color=GRAY, lw=0.85)
+        ax.set(yticks=range(len(suites)), yticklabels=list(suites.values()),
+               xlim=(-22, 1), ylim=(6.6, -0.6), xticks=[-20, -15, -10, -5, 0],
+               xlabel="Paired cost difference (/s)")
+        ax.set_title("Hetero-MAPPO minus " + ref, fontsize=8.5)
+        ax.set_axisbelow(True)
+        ax.grid(axis="x", color="#dde2e5", lw=0.5)
+    fig.tight_layout(pad=0.6, w_pad=1.2)
     fig.savefig(FIG / "robustness.pdf", metadata={"CreationDate": None})
     plt.close(fig)
 
 
 if __name__ == "__main__":
+    # 早期四态模型的诊断图仅留作历史记录，本稿只使用六态结果。
     plot_learning_curves()
-    plot_attribution()
     plot_robustness()
-    print("Generated learning.pdf, attribution.pdf, robustness.pdf")
+    print("Generated learning.pdf, robustness.pdf")

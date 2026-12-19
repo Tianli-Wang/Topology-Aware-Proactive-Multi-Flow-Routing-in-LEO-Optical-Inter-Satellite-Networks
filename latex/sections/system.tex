@@ -1,23 +1,23 @@
 \section{Optical Network and Service Model}\label{sec:system}
 \begin{table}[t]
-\caption{Summary of Key Mathematical Notations}\label{tab:notation}
+\caption{Notation}\label{tab:notation}
 \centering\footnotesize
 \begin{tabular}{@{}lp{5.95cm}@{}}
 \toprule
 Symbol & Meaning\\
 \midrule
-$\mathcal{E}(t),\, L_p(t)$ & Visible links at time $t$; common contact lifetime of path $p$\\
+$\mathcal{E}(t),\, L_p(t)$ & Visible links at time $t$ and common contact lifetime of path $p$\\
 $S_i,\, Q_i,\, b_i$ & Active serving path, acquiring target path, residual flow bits\\
 $R_i(p),\, T_i(p)$ & Bottleneck delivery rate and projected duration on path $p$\\
 $\chi_e,\, a_e,\, \widehat R_p$ & Link setup success indicator, elapsed scan age, mean readiness\\
-$c_s(t),\, J_T$ & Instantaneous cost rate; integrated service cost over $[0,T]$\\
+$c_s(t),\, J_T$ & Instantaneous and time-averaged service costs over $[0,T]$\\
 $J_W, J_I, J_D$ & Waiting, weighted ($2\times$) interruption, and delay cost terms\\
 $\mathcal S_{ie},\, \mathcal C_{ie}$ & Same-edge sharing and terminal-conflict peer demand sets\\
 $n^s, n^c,\, m^s, m^c$ & Distinct peer counts and pooled messages for the two channels\\
-$d_j(p),\, \tau_i(p)$ & Estimated peer delay induced by candidate $p$; release time cap\\
+$d_j(p),\, \tau_i(p)$ & Estimated peer delay induced by candidate $p$ and release time cap\\
 $c_{ip},\, r_{ip},\, \tilde r_{ip}$ & Candidate opportunity vector (13-D), raw and centered residual\\
 $\gamma \in \{0,\dots,5\},\, b_\gamma$ & Six-state cooperative group index and trainable route bias\\
-$\beta,\, \eta,\, \nu_n$ & Discount rate, GAE trace decay ($\mathrm{s}^{-1}$), event training charge\\
+$\beta,\, \eta,\, \nu_n$ & Discount rate, eligibility trace decay ($\mathrm{s}^{-1}$), event training charge\\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -30,7 +30,7 @@ Let $\mathcal V$ contain satellites and ground stations. An inter-satellite link
 \end{equation}
 A visible edge may be idle, acquiring, or active. Visibility permits a setup attempt. Only an active edge carries data.
 
-Let $\mathcal F(t)$ be the set of unfinished flows. Flow $i$ has source and destination stations, remaining volume $b_i$, nominal rate $r_i$, a serving path $S_i$, and a target path $Q_i$. Either path may be empty. A target can acquire several links in parallel while the serving path continues to deliver data. At cutover the target becomes the serving path and the old path releases its unneeded resources. If the serving path fails first, the flow remains interrupted until another path is ready.
+Let $\mathcal F(t)$ be the set of unfinished flows. Flow $i$ has source and destination stations, remaining volume $b_i$, nominal rate $r_i$, a serving path $S_i$, and a target path $Q_i$. Either path may be empty. A target can acquire several links in parallel while the serving path continues to deliver data. At cutover the target becomes the serving path and the old path releases its unneeded resources. If the serving path fails before cutover, service stops until a replacement path becomes available.
 
 For a given reservation plan, define
 \begin{align}
