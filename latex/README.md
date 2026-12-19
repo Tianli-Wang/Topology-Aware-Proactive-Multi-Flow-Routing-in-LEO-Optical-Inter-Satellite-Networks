@@ -1,5 +1,7 @@
 # Hetero-MAPPO 期刊稿
 
+本版仅报告场景 B。请先查看[逐条文献与数学模型核查记录](AUDIT-20261219.md)。2026-12-19 早版的 [实验复核报告](REVIEW-20261219.md) 和中文说明保留作历史资料，涉及场景 A 和零样本迁移的内容已从英文稿移除。
+
 英文论文入口为 [main.tex](main.tex)，双栏成稿见 [main.pdf](main.pdf)。中文阅读入口为 [Hetero-MAPPO 的决策、训练和最新实验结论](Hetero-MAPPO-中文说明.md)。保留原有 IEEE 示例和类文件，主文件沿用期刊双栏模式，使用本地 IEEEtran 类支持的 letterpaper 选项。未指定期刊、作者顺序、单位及基金，暂按匿名通用期刊稿处理。
 
 ## 编译
@@ -26,7 +28,7 @@ python evidence/plot_extras.py
 - [episodes.csv](evidence/episodes.csv) 含 440 条 600 秒测试记录。A 为 8 组共 160 条，B 为 14 组共 280 条（`Hetero-MAPPO`、`w/o Peer`、`w/o PeerOpp` 均为 6 态 3 独立训练种子 `7/17/27`）。相同场景和到达种子核对实际到达指纹、到达数、仿真时间、非法动作和截断。A_batch 1 为较早的 66.674/s 运行，2 为同批消融及两次训练。A 原始记录没有异构带宽统计及按大小流的完工时间，留空。零样本为早期场景 A 策略的固定部署，不和场景 B 的重训结果合并。
 - [validation.csv](evidence/validation.csv) 为场景 B 验证集 `Hetero-MAPPO`、6 态 `w/o Peer` 及 `w/o PeerOpp` 各 3 种子、4 个检查点、5 条轨迹，共 180 条记录。验证目标含非豁免切换费用，测试目标只计服务成本。
 - [heads.json](evidence/heads.json) 含 3 个最新 13 维 6 态主方法检查点及 3 个匹配 6 态 `wopeer` 检查点的同伴残差参数与分层偏置，不含完整模型和优化器。probe.py 用矩阵乘法计算可控输入的响应，未执行新网络仿真。
-- [scenario_b.csv](evidence/scenario_b.csv) 为 2026-12-19 从服务器复核的 1,780 条场景 B 记录。验证 300 条、开发 380 条、留出 380 条、参数与顺位 560 条、计算延迟 160 条。与旧表部分重叠，不可直接相加。字段保留服务成本、计时、流量指纹和运行状态等。用于开发集的零样本数据及场景 A 仍取自 episodes.csv。
+- [scenario_b.csv](evidence/scenario_b.csv) 为 2026-12-19 从服务器复核的 1,780 条场景 B 记录。验证 300 条、开发 380 条、留出 380 条、参数与顺位 560 条、计算延迟 160 条。与旧表部分重叠，不可直接相加。字段保留服务成本、计时、流量指纹和运行状态等。场景 A 和零样本结果仅留存在旧表，不纳入本版。
 - [check_pairs.py](evidence/check_pairs.py) 核对完整性及配对，复算验证选点、三项主要比较的 Holm 校正、边际置信区间和重计价阈值。每条轨迹内先平均训练种子，多顺位工况再平均顺位。开发与留出各自校正。单通道比较仅作探索。
 - analyze.py 复算开发集、场景 A、配对图和重计价图，probe.py 读取残差权重和验证分数，plot_extras.py 重绘训练曲线和压力测试图。正文从未舍入值计算差分。旧版四态诊断图和 robustness_summary.json 只作历史记录，不再用于英文稿。
 
@@ -47,7 +49,7 @@ python evidence/plot_extras.py
 | B 留出 | hetbw-b-1217-w5/eval_w5_{unseen,wopeeropp_unseen,chan_unseen}/unseen_eval/main_perf_runs.csv |
 | B 压力与延迟 | hetbw-b-1217-w5/eval_w5_{sensitivity,delay}/*/main_perf_runs.csv |
 
-新版表按工况、方法、流量种子和顺位去重，排除较早的 eval_w5 试跑。方法字段去掉批次前缀 w5_，coop_ 统一记为 hetero_。重复运行的成本相同，壁钟时间受并发影响。开发基线采用 eval_w5_3seed，留出基线取 eval_w5_unseen，与主方法同批。详见[修改意见与核验记录](REVIEW-20261219.md)。
+新版表按工况、方法、流量种子和顺位去重，排除较早的 eval_w5 试跑。方法字段去掉批次前缀 w5_，coop_ 统一记为 hetero_。重复运行的成本相同，壁钟时间受并发影响。开发基线采用 eval_w5_3seed，留出基线取 eval_w5_unseen，与主方法同批。统计口径见[早版实验复核记录](REVIEW-20261219.md)，本版范围及引用依据以[最新版核查记录](AUDIT-20261219.md)为准。
 
 ### 投稿前需要定稿的内容
 

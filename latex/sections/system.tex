@@ -50,10 +50,10 @@ Each channel on edge $e$ supports rate $B_e$. For a nonempty path the effective 
  R_i(p)=\min\{r_i,\min_{e\in p}B_e\},\qquad
  T_i(p)=b_i/R_i(p). \label{eq:rate}
 \end{equation}
-With homogeneous service we set $R_i(p)=r_i$. Only $S_i$ reduces $b_i$ at rate $R_i(S_i)$. The channel model abstracts independent logical channels with a common per-channel limit. It has no packet scheduling, bandwidth sharing within a channel, or rate adaptation. The projection in \eqref{eq:rate} holds the current volume fixed and ignores later handovers. The simulator updates the volume as service progresses.
+Only $S_i$ reduces $b_i$ at rate $R_i(S_i)$. The channel model abstracts independent logical channels with a common per-channel limit. It has no packet scheduling, bandwidth sharing within a channel, or rate adaptation. The projection in \eqref{eq:rate} holds the current volume fixed and ignores later handovers. The simulator updates the volume as service progresses.
 
 \subsection{Acquisition Uncertainty and Path Readiness}
-We use an isotropic field-of-uncertainty model to represent the variability of acquisition. It is a simplified scan model motivated by the dependence of acquisition on pointing uncertainty \cite{scan}. Let $d_e$ denote range and $\omega_e$ the magnitude of the relative angular rate. At setup initiation we freeze
+We use an isotropic field-of-uncertainty model to represent the variability of acquisition. The elliptical search problem studied in \cite{scan} motivates modeling pointing uncertainty. The circular grid, probability floor, and within-scan timing law below are simplifications specific to our simulator. They apply to inter-satellite acquisitions. Ground access is immediate. Let $d_e$ denote range and $\omega_e$ the magnitude of the relative angular rate. At setup initiation we freeze
 \begin{equation}
  \sigma_e^2=\sigma_{\mathrm{att}}^2+
  (\sigma_{\mathrm{pos}}/d_e)^2+(\tau_{\mathrm{servo}}\omega_e)^2.
@@ -63,7 +63,7 @@ The three terms represent attitude error, angular position error, and angular di
 \begin{align}
  g_e &=\clip\!\left(\left\lceil(6\sigma_e/\theta_b)^2\right\rceil,4,400\right),\\
  \kappa_e &=\min\{3,\sqrt{g_e}\theta_b/(2\sigma_e)\},\nonumber\\
- q_e &=1-\exp(-\kappa_e^2/2),\qquad D_e=g_e t_d .
+ q_e &=\max\{10^{-6},1-\exp(-\kappa_e^2/2)\},\quad D_e=g_e t_d .
  \label{eq:scan}
 \end{align}
 Here $q_e$ is the single-scan success probability for a circular Gaussian uncertainty region, and $D_e$ is the duration of an unsuccessful scan. The finite grid can reduce the covered radius below $3\sigma_e$.
@@ -85,10 +85,10 @@ For distinct links with conditionally independent scans, let $F_p(x)=\prod_{e\in
        \left(1-\frac{F_p(x)}{P_p}\right)\,dx,\quad P_p>0.
  \label{eq:ready}
 \end{align}
-Indeed, for $x\le L_p$, completion by $x$ implies completion by $L_p$. Dividing their probabilities gives the conditional distribution. Integration of its survival function yields \eqref{eq:ready}. The same distribution supplies a 90th percentile. A zero-probability window receives a fallback readiness estimate and a zero success flag. This calculation distinguishes a path with uncertain hops from one whose hop means happen to be identical. Two independent uniform setup times on $[0,D]$ have mean maximum $2D/3$, whereas the maximum of the means is $D/2$. Paths sharing an edge are dependent even though the product within a simple path uses distinct edges.
+Indeed, for $x\le L_p$, completion by $x$ implies completion by $L_p$. Dividing their probabilities gives the conditional distribution. Integration of its survival function yields \eqref{eq:ready}. The same distribution supplies a 90th percentile. When $P_p=0$, both time features take the finite window length $L_p$ and the probability feature is zero. This calculation distinguishes a path with uncertain hops from one whose hop means happen to be identical. Two independent uniform setup times on $[0,D]$ have mean maximum $2D/3$, whereas the maximum of the means is $D/2$. Paths sharing an edge are dependent even though the product within a simple path uses distinct edges.
 
 \subsection{Finite Candidate Sets}
-At a decision event, the controller constructs a short list for each source--destination pair. To limit search cost it ranks paths using a less expensive proxy than \eqref{eq:ready}. Define $\bar u_e$ and $\bar q_e$ as the mean residual setup time conditional on success and the probability of success within the remaining scan budget, respectively. An active edge has $(\bar u_e,\bar q_e)=(0,1)$. The mixed BTRDR score is
+At a decision event, the controller constructs a short list for each source--destination pair. To limit search cost it ranks paths using a less expensive proxy than \eqref{eq:ready}. Define $\bar u_e$ and $\bar q_e$ as the mean residual setup time conditional on success and the probability of success within the remaining scan budget, respectively. An active edge has $(\bar u_e,\bar q_e)=(0,1)$. For candidate generation we adapt the mixed metric of \cite{btrdr} with an explicit probability penalty,
 \begin{align}
  A_e &= d_e/c+t_{\rm proc}-\alpha\log\bar q_e,\nonumber\\
  B'_e &=\bar u_e+\xi/L_e,\nonumber\\
@@ -96,4 +96,4 @@ At a decision event, the controller constructs a short list for each source--des
 \end{align}
 Here $c$ is the speed of light, $t_{\rm proc}$ is the per-hop processing delay, and $\alpha=1$~s and $\xi=1$~s$^2$ specify the numerical weights when times are in seconds. Zero-probability edges are excluded. The sum accounts for serial propagation, processing, and acquisition risk. The maximum approximates the parallel bottleneck. In particular, $\bar q_e$ in the search need not equal the success probability within the common window in \eqref{eq:prob}.
 
-The search maintains the partial sum and running maximum, using reverse additive distances as lower bounds. Path labels enforce simple paths and compatible terminal use. The large-constellation implementation limits expansions and prunes labels at the same node and arrival port. It need not enumerate the globally best paths. The controller excludes the flow's existing serving and target paths and retains up to eight new candidates of at most 24 hops. Caching by station pair amortizes search across concurrent transfers. Occupancy is checked again for each decision, since earlier reservations can change feasibility. A policy can improve selection within this set but cannot recover an omitted detour.
+The search maintains the partial sum and running maximum, using reverse additive distances as lower bounds. We request ten paths per station pair and cap the search at 6,000 expansions. Path labels enforce simple paths and compatible terminal use. The large-constellation implementation limits expansions and prunes labels at the same node and arrival port. It need not enumerate the globally best paths. The controller excludes the flow's existing serving and target paths and retains up to eight new candidates of at most 24 hops. Caching by station pair amortizes search across concurrent transfers. Occupancy is checked again for each decision, since earlier reservations can change feasibility. A policy can improve selection within this set but cannot recover an omitted detour.

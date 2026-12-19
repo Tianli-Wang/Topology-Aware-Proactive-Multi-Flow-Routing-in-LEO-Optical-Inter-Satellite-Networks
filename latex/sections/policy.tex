@@ -13,7 +13,7 @@ Observation $o_i^k$ contains the local graph needed to score $i$ at $s_n^{k-1}$,
 Fig.~\ref{fig:policy} shows the two routes by which information reaches the actor. Graph messages encode the competitors at each resource. Candidate-specific features estimate what happens to their alternatives under an action. The latter can distinguish two paths that encounter the same competitors but eliminate different subsets of their alternatives.
 
 \subsection{Demand Relations and Two Message Channels}
-We build a typed graph over flows, paths, and physical edges. A demand relation $(i,e)$ exists when flow $i$ holds $e$ or a feasible candidate uses it. Multiple candidates of $i$ sharing $e$ contribute to a single relation, preventing one flow with many nearly identical paths from being counted as many competitors. Terminal identifiers index the edges that cannot coexist. Table~\ref{tab:features} lists the main inputs.
+We build a typed graph over flows, paths, and physical edges. A demand relation $(i,e)$ exists when flow $i$ holds $e$ or one of its feasible candidates uses $e$. Multiple candidates of $i$ sharing $e$ contribute to a single relation, preventing one flow with many nearly identical paths from being counted as many competitors. Terminal identifiers index the edges that cannot coexist. Table~\ref{tab:features} lists the main inputs.
 
 \begin{table}[t]
 \caption{Graph Inputs at a Decision Prefix}\label{tab:features}
@@ -33,16 +33,17 @@ Global & 10 & Aggregate state for the centralized critic\\
 \end{tabular}
 \end{table}
 
-Write $x_i,x_{ip},x_e,x_{ie}$ for flow, path, edge, and demand inputs. Let $[\,\cdot\,]$ concatenate vectors, $\phi$ denote a learned map with its own parameters, and $\pool$ denote a permutation-invariant aggregation. We suppress some layer normalizations for clarity. Initial path and flow embeddings are
+Let $x_i,x_{ip},x_e,x_{ie}$ denote the flow, path, edge, and demand inputs. Write $x_{ipe}$ for the hop features and $x_a$ for the features of terminal $a$. Brackets concatenate vectors. Each $\phi$ denotes a separately learned map, and $\lnorm$ denotes layer normalization. Let $\mathcal P_i$ contain the currently feasible route candidates of $i$, and let $\mathcal P_{ie}$ be its subset containing $e$. The encoder computes
 \begin{align}
- h^0_{ip}&=\phi_p(x_{ip}),\\
- h_i&=\phi_f([x_i,\pool_{p}h^0_{ip}]).
+ h^0_{ip}&=\lnorm(\phi_p(x_{ip})),\\
+ h_i&=\lnorm\big(\phi_f([x_i,\pool_{p\in\mathcal P_i}h^0_{ip}])\big).
 \end{align}
-Pooling candidate contributions incident to $(i,e)$ produces $z^{\rm cand}_{ie}$ from the path, flow, and hop features. A held edge with no such contribution receives zero for this term. Its demand remains through
-\begin{equation}
- z_{ie}=\lnorm\!\left(z^{\rm cand}_{ie}
-                  +\phi_d([h_i,x_e,x_{ie}])\right).
-\end{equation}
+For each flow--edge relation it then combines candidate demand with the holding information in $x_{ie}$,
+\begin{align}
+ z^{\rm cand}_{ie}&=\pool_{p\in\mathcal P_{ie}}\phi_z([h^0_{ip},h_i,x_e,x_{ipe}]),\\
+ z_{ie}&=\lnorm\!\left(z^{\rm cand}_{ie}+\phi_d([h_i,x_e,x_{ie}])\right).
+\end{align}
+A held edge with no feasible candidate still contributes through the second term.
 To avoid diluting a single bottleneck among many hops, the network augments the mean of a set of vectors $u_j$ with a learned residual. For $\bar u$ the mean and $\alpha_j$ softmax weights from a linear score,
 \begin{equation}
  \pool(u)=\bar u+\phi_{\rm res}
@@ -53,26 +54,42 @@ The maximum is componentwise. The residual is bias free, so a singleton returns 
 For a focal demand $(i,e)$, define the sets
 \begin{align}
  \mathcal S_{ie}&=\{j\ne i:(j,e)\text{ is a demand}\},\\
- \mathcal C_{ie}&=\{(j,e'):j\ne i,\ e'\ne e,\ (j,e')\text{ is a demand},\nonumber\\
- &\hspace{39mm}\partial e'\cap\partial e\ne\emptyset\}.
+ \mathcal C_{ie}&=\{(j,e',a):j\ne i,\ e'\ne e,\ (j,e')\text{ is a demand},\nonumber\\
+ &\hspace{39mm}a\in\partial e'\cap\partial e\}.
 \end{align}
-The first channel averages messages from $\mathcal S_{ie}$ on the same edge. A large message can indicate a reuse opportunity or pressure on the remaining slots. The second averages messages over the incompatible incidences in $\mathcal C_{ie}$. Both exclude the current flow. Write $m^s,m^c$ for these averages and $n^s,n^c$ for the respective numbers of distinct competing flows. The edge context for flow $i$ is
+Sharing messages refer to a common physical link. Conflict messages refer to a particular terminal and an incompatible link. With an empty mean defined as zero, the two averages are
+\begin{align}
+ m^s_{ie}&=\operatorname{mean}_{j\in\mathcal S_{ie}}\phi_s([z_{je},x_e]),\\
+ m^c_{ie}&=\operatorname{mean}_{(j,e',a)\in\mathcal C_{ie}}
+ \phi_c([z_{je'},x_{e'},x_a]).
+\end{align}
+Let $n^s$ and $n^c$ count distinct other flows in the respective sets. Suppressing the indices on the averages, we obtain
 \begin{equation}
- u_{ie}=\phi_r([x_e,m^s,m^c,\log(1+n^s),\log(1+n^c)]).
+ u_{ie}=\lnorm\!\left(\phi_r([x_e,m^s,m^c,\log(1+n^s),\log(1+n^c)])\right).
  \label{eq:channels}
 \end{equation}
 Counts distinguish one competitor from many with the same mean message. We use grouped sums at terminals and subtract contributions from the same edge and the same flow, adding back their intersection. This avoids constructing a dense graph of pairwise conflicts. Distinct-flow counts are deduplicated separately from the message averages.
 
-Finally, $h_{ip}=\phi_h([h^0_{ip},h_i,\pool_{e\in p}u_{ie}])$. The base route score is an additive attention score
+The final path embedding retains a direct connection to the initial embedding,
 \begin{equation}
- z_{ip}=v^\top\tanh\!\left(\lnorm(W_f\tilde h_i+W_p\tilde h_{ip})\right),
+ h_{ip}=\lnorm\!\left(h^0_{ip}+\phi_h([h^0_{ip},h_i,\pool_{e\in p}u_{ie}])\right).
 \end{equation}
-where tildes denote normalized embeddings. The keep and cancel scores combine flow readouts with pooled serving, target, and candidate contexts. This lets the actor compare a candidate with what the flow would retain by doing nothing.
+For a path embedding $h$, define the shared score
+\begin{equation}
+ s_i(h)=v^\top\tanh\!\left(\lnorm_0(W_f\tilde h_i+b_f+W_p\tilde h)\right),
+\end{equation}
+where tildes denote separately normalized inputs and $\lnorm_0$ has no trainable affine parameters. The base route score is $z_{ip}=s_i(h_{ip})$.
+
+For keep and cancel, form $d_i$ by concatenating the serving, target, and candidate contexts. Each held-path context averages the componentwise mean and maximum of its $u_{ie}$ vectors. The candidate context pools the feasible $h_{ip}$ vectors. For $a\in\{\K,\X\}$ when available, the logit is
+\begin{equation}
+ l_a=f_a(\tilde h_i)+\lambda_a^{\rm act}s_i\big(\lnorm(g_a([h_i,d_i]))\big)+k_a(d_i),
+\end{equation}
+with action-specific maps and a learned scale $\lambda_a^{\rm act}$. The score thus incorporates both the resources already held and the alternatives to retaining them.
 
 \subsection{Action-Specific Opportunity Cost}
-Graph messages describe current demand. To evaluate a prospective reservation, we additionally consider undecided flows sharing a terminal with the focal candidates or serving path. We include flows awaiting a path and those without a pending target whose serving lifetime is at most 5~s and shorter than their projected remaining transmission. A separate 10-s window identifies urgency for the focal actor. These thresholds specify features. Neither prohibits a stable flow from rerouting.
+Graph messages describe current demand. To evaluate a prospective reservation, we additionally consider undecided flows sharing a terminal with the focal candidates or serving path. We exclude peers with pending targets. Among the others, we include unserved flows and flows whose serving lifetime is at most 5~s and shorter than their projected remaining transmission. A separate 10-s window identifies urgency for the focal actor. These thresholds specify features. Neither prohibits a stable flow from rerouting.
 
-Let $\mathcal B_j$ be the currently feasible candidates for such a peer $j$. For each focal candidate $p$, remove alternatives that would conflict with the newly used directions or run out of slots. Let $\mathcal B_j(p)$ denote the survivors. For a nonempty initial set define
+Let $\mathcal B_j$ be the currently feasible candidates for such a peer $j$. For each focal candidate $p$, consider only edges in $p\setminus(S_i\cup Q_i)$. Remove a peer alternative if an edge it would newly occupy requires an incompatible direction or if the focal reservation consumes its last free slot. This local test does not simulate future releases. Let $\mathcal B_j(p)$ denote the survivors. For a nonempty initial set define
 \begin{align}
  a_j&=\min_{q\in\mathcal B_j}\widehat R_q,\qquad
  a'_j(p)=\min_{q\in\mathcal B_j(p)}\widehat R_q,\\
@@ -82,7 +99,7 @@ Let $\mathcal B_j$ be the currently feasible candidates for such a peer $j$. For
 \end{align}
 where the empty minimum is $+\infty$. The release proxy $\tau_i$ caps the cost of losing a path at the estimated time until the contested resource becomes available. It ignores future cancellations and delivery during concurrent setup. Equation~\eqref{eq:peer} approximates the waiting alternative in Proposition~1 without rolling out the simulator.
 
-For example, if $a_j=0.4$~s, the surviving alternative takes $2.1$~s, and $\tau_i=5$~s, the predicted delay is $1.7$~s. If the last alternative disappears it becomes $5$~s. A distinct relief feature counts peers for which relinquishing old resources would restore an option without the new path blocking it again. It describes potential relief at cutover. Under make-before-break, those old resources remain reserved during acquisition.
+For example, if $a_j=0.4$~s, the surviving alternative takes $2.1$~s, and $\tau_i=5$~s, the predicted delay is $1.7$~s. If the last alternative disappears it becomes $5$~s. A distinct relief feature counts each peer at most once if releasing $S_i\setminus p$ would restore a previously blocked option without the new path blocking it again. Releasing a slot can relieve capacity pressure on a shared link. Freeing a pointing direction requires that no other flow retain the old link. It describes potential relief at cutover. Under make-before-break, those old resources remain reserved during acquisition.
 
 \begin{table}[t]
 \caption{Inputs to the Opportunity-Cost Residual}\label{tab:residual}
@@ -108,26 +125,30 @@ Index & Source & Quantity for route $p$\\
 \end{tabular}
 \end{table}
 
-Table~\ref{tab:residual} distinguishes self and peer quantities. The first eight apply to both scenarios. The last five distinguish rate-limited paths. Feature~12 activates only when a flow currently holding a working path $S_i$ without a pending target considers a candidate $p$ that increases its effective delivery rate by more than 1\% ($R_i(p)>1.01\,R_i(S_i)$), and vanishes otherwise. We log-transform nonnegative time differences using $\log(1+x)$ with time in seconds. Lost fractions and stranded counts are capped at four. Relief is capped at eight before the log transform. When no option survives, the stranded and delay features record the loss and the bandwidth-degradation term is omitted for that peer.
+Table~\ref{tab:residual} distinguishes self and peer quantities. Feature~6 equals $1-L_{S_i}/(10\,\mathrm{s})$ for expiring service without a pending target and zero otherwise. Let $B(p)=\min_{e\in p}B_e$. Feature~10 measures excess capacity relative to the larger of the requested rate and the widest feasible bottleneck,
+\[
+ c_{ip,10}=\frac{\pos{B(p)-r_i}}{\max\{r_i,\max_{q\in\mathcal P_i}B(q)\}}.
+\]
+Feature~12 activates only when a flow currently holding a working path $S_i$ without a pending target considers a candidate $p$ that increases its effective delivery rate by more than 1\% ($R_i(p)>1.01\,R_i(S_i)$), and vanishes otherwise. We log-transform nonnegative time differences using $\log(1+x)$ with time in seconds. Lost fractions and stranded counts are capped at four. Relief is capped at eight before the log transform. When no option survives, the stranded and delay features record the loss and the bandwidth-degradation term is omitted for that peer.
 
 For feature vector $c_{ip}$ the learned correction is
 \begin{equation}
  r_{ip}=w^\top c_{ip}+v_r^\top
              \operatorname{LeakyReLU}(W_r c_{ip}). \label{eq:residual}
 \end{equation}
-A 16-unit hidden layer and bias-free maps preserve zero corrections for keep and cancel. The output weights start at zero except for an optional rate-aware initialization described in Section~\ref{sec:training}. The correction is learned from the team objective. It estimates a useful score adjustment and has no guaranteed calibration in seconds.
+The hidden layer has 16 units and a negative slope of 0.1. All maps are bias free, so the zero feature vectors for keep and cancel yield zero corrections. The output weights start at zero except for an optional rate-aware initialization described in Section~\ref{sec:training}. The correction is learned from the team objective. It estimates a useful score adjustment and has no guaranteed calibration in seconds.
 
 \subsection{Hierarchical Selection of Actions and Paths}
-Let $\mathcal P_i$ denote the $M_i$ legal route actions. Two flows with equally long contact windows can have different reasons to switch. One may have a faster route available, while the other may be able to release a terminal needed by a waiting flow. In Scenario B we assign the first applicable state $\gamma\in\{0,\dots,5\}$ in the following order.
+Write $M_i=|\mathcal P_i|$. Two flows with equally long contact windows can have different reasons to switch. One may have a faster route available, while the other may be able to release a terminal needed by a waiting flow. In Scenario B we assign the first applicable state $\gamma\in\{0,\dots,5\}$ in the following order.
 \begin{enumerate}
-\item pending target ($\gamma=3$), if $Q_i$ is in acquisition;
-\item no service ($\gamma=2$), if the flow is unserved or interrupted;
-\item expiring service ($\gamma=1$), if $L_{S_i}\le10$~s and $T_i(S_i)>L_{S_i}$;
-\item bandwidth-upgrade opportunity ($\gamma=4$), if at least one legal candidate strictly improves effective delivery rate ($c_{ip,12}>10^{-4}$);
-\item peer-unblocking opportunity ($\gamma=5$), if no upgrade exists but at least one legal candidate can relieve a blocked peer ($c_{ip,7}>10^{-4}$);
+\item pending target ($\gamma=3$), if $Q_i$ is in acquisition.
+\item no service ($\gamma=2$), if the flow is unserved or interrupted.
+\item expiring service ($\gamma=1$), if $L_{S_i}\le10$~s and $T_i(S_i)>L_{S_i}$.
+\item bandwidth-upgrade opportunity ($\gamma=4$), if at least one legal candidate passes the rate-gain test ($c_{ip,12}>10^{-4}$).
+\item peer-unblocking opportunity ($\gamma=5$), if no upgrade exists but at least one legal candidate can relieve a blocked peer ($c_{ip,7}>10^{-4}$).
 \item other steady service ($\gamma=0$), otherwise.
 \end{enumerate}
-In Scenario A, the last three cases all map to state~0. Under the peer-ablation control (\emph{w/o Peer}), state~$5$ is disabled so peer relief signals cannot leak through the discrete gate while own-rate upgrade state~$4$ remains active. For the expiring state~$1$ only, we subtract the mean residual over legal paths,
+Under the peer-ablation control (\emph{w/o Peer}), state~$5$ is disabled so peer relief signals cannot leak through the discrete gate while own-rate upgrade state~$4$ remains active. For $M_i>0$ we center the correction only in the expiring state,
 \begin{equation}
  \tilde r_{ip}=r_{ip}-\ind\{\gamma=1\}
  \frac{1}{M_i}\sum_{q\in\mathcal P_i}r_{iq}.
@@ -149,4 +170,4 @@ It is unchanged by uniform replication of a fixed list of scores. Conditional on
 
 The bound concerns the mean base logit. It does not imply that centering always increases route probability relative to the uncorrected policy. For base logits $(1,-1)$ and centered corrections $(-1,1)$, the exponential mean falls from $\cosh(1)$ to one. Centering removes a common residual offset and preserves pairwise corrected score differences. With a single legal route, it removes the entire residual in the expiring state.
 
-During training, one sample from the flat categorical distribution implements both group and path probabilities. During deterministic evaluation we first compare $Z_R$ with $\exp(l_{\K})$ and, if present, $\exp(l_{\X})$. If routing wins, we take its highest-scoring path. For instance, if keep has probability $0.4$ and three routes each have probability $0.2$, flat maximization would keep while the group decision routes. This distinction prevents the number of plausible paths from diluting the deterministic decision to switch.
+During training, one sample from the flat categorical distribution implements both group and path probabilities. During deterministic evaluation we first compare $Z_R$ with $\exp(l_{\K})$ and, if present, $\exp(l_{\X})$. Routing wins ties with either other action, and keep wins a tie with cancel. If routing wins, we take its highest-scoring path. For instance, if keep has probability $0.4$ and three routes each have probability $0.2$, flat maximization would keep while the group decision routes. This distinction prevents the number of plausible paths from diluting the deterministic decision to switch.
