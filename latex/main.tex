@@ -36,7 +36,7 @@
 \markboth{IEEE Transactions Manuscript, Draft}{Topology-Aware Proactive Multi-Flow Routing in LEO Optical Inter-Satellite Networks}
 \maketitle
 \begin{abstract}
-Acquiring a replacement optical link before a handover can prevent an interruption for one flow while blocking the only feasible path of another. Orbital predictions reveal when a link will expire, but the cost of reserving a terminal depends on the alternatives available to competing flows. We propose Hetero-MAPPO, a cooperative routing policy for low Earth orbit networks. A heterogeneous graph distinguishes flows that can share a link from those that require incompatible pointing directions. For each candidate path, the policy adjusts its score using the alternatives that a reservation could remove or restore. A hierarchical decoder distinguishes impending outages, rate upgrades, and opportunities to release contested resources. We evaluate the policy on a simulated constellation of 1,584 satellites. On 20 held-out 600-s traces with concentrated traffic and heterogeneous channel rates, the policy reduces mean service cost by 19.73\% relative to bandwidth-aware greedy routing. Averaging three training seeds within each trace, we find lower cost on all 20 traces. The completion fraction rises from 84.95\% to 88.08\%, at the expense of 25.0\% more inter-satellite acquisitions. Removing explicit peer information or the candidate score adjustment increases cost. The improvement over greedy routing persists across the tested loads, acquisition times, and decision orders.
+Acquiring a replacement optical link before a handover can avert an interruption for one flow while blocking another flow's fastest route. We study how the alternatives available to competing flows should affect a reservation in a low Earth orbit network. We derive the minimum worst-case loss from ignoring fallback delay in a two-flow decision. For multiple waiting flows, we identify when the sum of individual delays bounds the increase in joint waiting time. Our routing policy, Hetero-MAPPO, distinguishes link sharing from incompatible pointing and updates the estimated loss of alternatives after each reservation. We evaluate frozen policies on 20 held-out 600-s traffic traces in a simulated 1,584-satellite constellation with concentrated demand and heterogeneous channel rates. After averaging three training seeds within each trace, mean service cost falls by 19.73\% relative to a bandwidth-aware heuristic and by 12.83\% relative to a retrained policy without explicit peer information. Against the heuristic, the completion fraction rises from 84.95\% to 88.08\%, while inter-satellite acquisition starts increase by 25.0\% and mean delay during transmission rises by 0.14~ms. The heuristic restricts proactive switching to imminent expiry. The comparison with the retrained policy retains opportunities for early rate upgrades.
 \end{abstract}
 \begin{IEEEkeywords}
 Graph neural networks, laser inter-satellite links, low Earth orbit, multi-agent reinforcement learning, proactive routing.
@@ -50,6 +50,6 @@ Graph neural networks, laser inter-satellite links, low Earth orbit, multi-agent
 % 参考文献跟随正文自动跨栏。
 \bibliographystyle{IEEEtran}
 % 末页参考文献双栏平衡，版面变化后重新检查断点。
-\IEEEtriggeratref{32}
+\IEEEtriggeratref{24}
 \bibliography{references}
 \end{document}

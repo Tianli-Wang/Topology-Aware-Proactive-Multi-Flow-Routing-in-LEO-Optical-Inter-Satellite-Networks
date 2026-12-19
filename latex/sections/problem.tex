@@ -39,6 +39,13 @@ A local comparison isolates the information needed from other flows. Consider tw
 \end{equation}
 \emph{Proof.} The old route covers setup time until $L$. The interruption under either plan is the positive part of the corresponding readiness time minus $L$. Taking the difference and subtracting $B$'s avoided waiting cost yields \eqref{eq:boundary}. \hfill$\square$
 
-For example, let $r=3$~s, $\delta=2$~s, $L=4$~s, and $q=8$~s. Only one second of the detour is exposed. With our weights, $A$ should take its preferred terminal if $d=1$~s and yield it if $d=4$~s. No attribute of either of $A$'s routes changed. If $L\ge r+\delta$, the detour is fully hidden. When both flows are awaiting first service, the right-hand side becomes $w_w\delta$. The two cases explain why a static penalty on the number of competitors cannot represent the decision boundary.
+\emph{Corollary 1 (cost of missing fallback information).}
+Let $C$ denote the right side of \eqref{eq:boundary}. Consider two states with the same controller observation. They have identical focal paths, occupancy, conflict counts, and numbers of surviving alternatives, but the avoided waiting cost $w_w\min(q,d)$ takes values $U_-<C<U_+$. Among rules restricted to choosing between these two plans, the smallest possible worst-case expected excess cost relative to a controller observing the state is
+\[
+ \frac{(C-U_-)(U_+-C)}{U_+-U_-}.
+\]
+\emph{Proof.} A rule that yields with probability $x$ must use the same $x$ in both states. Its expected losses are $x(C-U_-)$ and $(1-x)(U_+-C)$. Their maximum is minimized at their intersection, giving the stated value. \hfill$\square$
+
+For $r=3$~s, $\delta=2$~s, $L=4$~s, and $q=8$~s, only one additional second of interruption is exposed. With the stated weights, $C=2$. Changing only the fallback wait from 1 to 4~s gives $U_-=1$ and $U_+=4$. The best rule without fallback information yields with probability $2/3$ and incurs worst-case expected excess cost $2/3$. Observing the fallback wait allows the controller to choose the better plan in both states. This is a statement about restricted observations and actions. Some graph embeddings may already distinguish these states, and the bound does not predict the performance of a trained ablation.
 
 For random setup times the expected positive part depends on the tail beyond $L$. Even if two candidate means coincide, their expected interruption can differ. Failed attempts, pending cancellations, and future arrivals make the release time $q$ endogenous. We therefore use the comparison to design observable features and allow a learned policy to trade them against long-term team cost. We do not use \eqref{eq:boundary} as an action mask.

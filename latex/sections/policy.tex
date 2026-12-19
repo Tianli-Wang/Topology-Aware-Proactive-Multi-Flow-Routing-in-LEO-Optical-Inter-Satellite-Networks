@@ -99,6 +99,28 @@ Let $\mathcal B_j$ be the currently feasible candidates for such a peer $j$. For
 \end{align}
 where the empty minimum is $+\infty$. The release proxy $\tau_i$ caps the cost of losing a path at the estimated time until the contested resource becomes available. It ignores future cancellations and delivery during concurrent setup. Equation~\eqref{eq:peer} approximates the waiting alternative in Proposition~1 without rolling out the simulator.
 
+\emph{Proposition 2 (joint waiting under a fixed release time).}
+Consider $m$ peers awaiting first service with nonempty lists. Measure admission times from the current decision. Fix all setup durations and service times. Reserving $p$ prevents setup on blocked paths until $\tau=\tau_i(p)$ and leaves surviving paths unchanged. After release the original options are restored. Assume no new paths, no shared setup benefits, and a static environment in which any feasible schedule can be delayed by $\tau$ without truncation.
+
+Let $W_0^*$ and $W_p^*$ be the minimum sums of admission times over jointly feasible schedules without and with the reservation. Let $\Gamma_0=W_0^*-\sum_j a_j$ be the additional waiting due to competition before reserving $p$. Then
+\[
+ \max\Big\{0,\sum_j d_j(p)-\Gamma_0\Big\}
+ \ \le\ W_p^*-W_0^*\ \le\ m\tau .
+\]
+If the initial individual minima are jointly feasible, $\Gamma_0=0$. In that case the sum of \eqref{eq:peer} is exact if and only if the new individual minima are also jointly feasible.
+
+\emph{Proof.} With competition among peers relaxed, each peer can take a surviving route or wait for release. Its earliest admission is
+$\min\{a'_j(p),\tau+a_j\}=a_j+d_j(p)$.
+Define $\Gamma_p=W_p^*-\sum_j(a_j+d_j(p))\ge0$. Subtracting the two optima gives
+\[
+ W_p^*-W_0^*=\sum_j d_j(p)+\Gamma_p-\Gamma_0 .
+\]
+The reservation only restricts schedules, so the difference is nonnegative. Delaying the original optimal schedule by $\tau$ gives a feasible schedule with total waiting $W_0^*+m\tau$. Finally, $\Gamma_p=0$ requires every peer to attain its individual minimum since none can improve on it. \hfill$\square$
+
+Both directions of error are possible. Suppose two peers each need a slot for at least $\tau>0$. If they can use either of two immediately available single-slot links, blocking one for $\tau$ leaves each individual minimum at zero but increases joint waiting by $\tau$. Conversely, give them one common immediate slot and distinct private detours ready at $\tau$. Blocking the common slot changes joint waiting from $\tau$ to $2\tau$, although the individual losses sum to $2\tau$. Thus the same reservation can affect both the earliest feasible times and the ability to attain them together.
+
+In the simulator, release is uncertain, scans can be shared, and some peers are already transmitting. We use the estimated sum as an input to the policy. The bound applies only to the fixed release model for waiting peers.
+
 For example, if $a_j=0.4$~s, the surviving alternative takes $2.1$~s, and $\tau_i=5$~s, the predicted delay is $1.7$~s. If the last alternative disappears it becomes $5$~s. A distinct relief feature counts each peer at most once if releasing $S_i\setminus p$ would restore a previously blocked option without the new path blocking it again. Releasing a slot can relieve capacity pressure on a shared link. Freeing a pointing direction requires that no other flow retain the old link. It describes potential relief at cutover. Under make-before-break, those old resources remain reserved during acquisition.
 
 \begin{table}[t]
@@ -159,7 +181,7 @@ If $M_i>0$, the final route logits are
 \end{equation}
 All legal actions share a softmax. Illegal actions have zero probability. If $M_i=0$, only the legal nonroute options participate. The state-dependent bias $b_\gamma$ shifts all route logits together. A long residual lifetime does not preclude a switch, and an available upgrade does not force one.
 
-\emph{Proposition 2.} The unnormalized mass assigned to routing is
+\emph{Decoder identity.} For $M_i>0$, the unnormalized mass assigned to routing is
 \begin{equation}
  Z_R=e^{b_\gamma}\frac{1}{M_i}\sum_{p\in\mathcal P_i}
              e^{z_{ip}+\tilde r_{ip}}.\label{eq:mass}
