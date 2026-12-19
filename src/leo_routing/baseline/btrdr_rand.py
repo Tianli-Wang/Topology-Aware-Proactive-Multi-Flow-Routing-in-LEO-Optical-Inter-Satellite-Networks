@@ -22,6 +22,30 @@ from leo_routing.core.candidates import (
 from leo_routing.core.models import Action, Snapshot
 
 
+def upgrade_saving_seconds(
+    remaining_bits: float,
+    serving_bps: float,
+    candidate_bps: float,
+    serving_lifetime_s: float,
+    readiness_s: float,
+) -> float:
+    """给定候选已通过预演，返回预计比保持原路径少用的秒数。
+
+    这是单次决策的局部预测，不读取将来真实捕获结果。旧路在新路就绪前
+    继续送数，但最多送到自身窗口结束。即使旧路无法传完也以其当前速率
+    外推作参照，不把尚未发生的再次换路或随机失败记入预期收益。
+    若原路在就绪前已能传完，升级没有意义，收益定义为零。
+    """
+    if serving_bps <= 0 or candidate_bps <= 0:
+        raise ValueError("在服和候选速率必须为正")
+    old_seconds = remaining_bits / serving_bps
+    overlap = min(readiness_s, serving_lifetime_s)
+    if old_seconds <= overlap:
+        return 0.0
+    remaining = max(0.0, remaining_bits - serving_bps * overlap)
+    return old_seconds - (readiness_s + remaining / candidate_bps)
+
+
 @dataclass
 class BTRDRRandPolicy:
     """随机顺位顺序掩码 BTRDR 工程参考策略（支持 step 与 select_ordered 双接口）。"""
@@ -32,6 +56,11 @@ class BTRDRRandPolicy:
     max_paths: int = 8
     allow_rejection: bool = False
     bw_greedy: bool = False
+    # 默认 None 完全保留原有 BTRDR-BW。显式给出零表示只接受严格正收益，
+    # 因此不能用布尔真假判断是否开启。每次独立评测都会新建策略实例。
+    upgrade_min_saving_s: float | None = None
+    early_upgrade_requests: int = field(init=False, default=0)
+    early_upgrade_gain_sum_s: float = field(init=False, default=0.0)
     _order_rng: random.Random = field(init=False, repr=False)
     last_round_stats: dict = field(default_factory=dict, init=False, repr=False)
 
@@ -48,7 +77,47 @@ class BTRDRRandPolicy:
             raise ValueError("allow_rejection 必须是布尔值")
         if not isinstance(self.bw_greedy, bool):
             raise ValueError("bw_greedy 必须是布尔值")
+        threshold = self.upgrade_min_saving_s
+        if threshold is not None:
+            if not self.bw_greedy or not self.use_lookahead:
+                raise ValueError("提前升级只适用于具备前瞻的 BTRDR-BW")
+            if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+                    or not math.isfinite(threshold) or threshold < 0):
+                raise ValueError("提前升级门槛须为非负有限秒数")
         self._order_rng = random.Random(int(self.order_seed))
+
+    def _early_upgrade(self, env, snap, flow, valid, serving_rate, lifetime, cache):
+        """仅在原规则会保持时比较更快的可行路径，返回对应的预留预演。
+
+        依次使用原候选顺序，收益相等时保留先出现者。先检查速率可减少
+        就绪分布计算。成功概率为零时就绪特征可能回退到窗口长度，须拒绝。
+        计数仅表示下发提前升级指令，不能混同于实际启动的物理链路数量。
+        """
+        threshold = self.upgrade_min_saving_s
+        if threshold is None:
+            return None
+        best = None
+        best_gain = threshold
+        for path, preview in valid:
+            rate = env.path_effective_rate(flow, path)
+            if rate <= 1.01 * serving_rate:
+                continue
+            features = path_readiness_features(
+                snap, path, use_lookahead=True, edge_cdf_cache=cache
+            )
+            ready = features["expected_ready_s"]
+            if features["ready_prob"] <= 0 or ready >= features["min_lifetime_s"]:
+                continue
+            gain = upgrade_saving_seconds(
+                flow.remaining_data, serving_rate, rate, lifetime, ready
+            )
+            if gain > best_gain:
+                best_gain = gain
+                best = path, preview
+        if best is not None:
+            self.early_upgrade_requests += 1
+            self.early_upgrade_gain_sum_s += best_gain
+        return best
 
     def select_ordered(
         self, env, snapshot: Snapshot
@@ -105,6 +174,7 @@ class BTRDRRandPolicy:
             if flow.target_path is not None:
                 actions[fid] = Action.keep()
                 continue
+            upgrade = None
             if flow.service_path is not None:
                 if not self.use_lookahead:
                     # 无星历前瞻反应式基线：在服路径未断开前严守当前路径，不访问 future_lifetime，避免每秒无意义乱切
@@ -121,11 +191,19 @@ class BTRDRRandPolicy:
                 )
                 rem_tx = flow.remaining_data / max(eff_rate_srv, 1e-6)
                 if min_life > self.proactive_trigger_s or rem_tx <= min_life:
-                    actions[fid] = Action.keep()
-                    continue
+                    # 未接入、已有目标、原临期预切三个分支均保持不变。升级
+                    # 同样写回下方的预留前缀，后手流不能重复占用最后一个槽位。
+                    upgrade = self._early_upgrade(
+                        env, work_snap, flow, valid_cands, eff_rate_srv, min_life, edge_cdf_cache
+                    )
+                    if upgrade is None:
+                        actions[fid] = Action.keep()
+                        continue
 
             if valid_cands:
-                if self.bw_greedy and len(valid_cands) > 1:
+                if upgrade is not None:
+                    chosen_path, next_snap = upgrade
+                elif self.bw_greedy and len(valid_cands) > 1:
                     # 带宽感知贪心基线：在满足物理可行性的 BTRDR 候选中，选择
                     # E[ready_s] + remaining_data / r_eff(p) 最小的路径（同分保留 BTRDR 原排序）
                     best_idx = 0

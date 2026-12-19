@@ -3835,6 +3835,8 @@ def _eval_single_seed_with_env(
             use_lookahead=bool(policy_spec.get("use_lookahead", True)),
             max_paths=env.config.max_paths,
             bw_greedy=bool(policy_spec.get("bw_greedy", False)),
+            # 只有第一组补充实验显式传入秒数。未指定时沿用原有五秒临期规则。
+            upgrade_min_saving_s=policy_spec.get("upgrade_min_saving_s"),
         )
     elif kind == "checkpoint":
         policy = load_any_policy(
@@ -4063,6 +4065,14 @@ def _eval_single_seed_with_env(
         "tx_utilization": env_sum["tx_utilization"],
         "used_utilization": env_sum["used_utilization"],
         "switches": int(env_sum["switches"]),
+        # 仅提前升级实验启用这些计数。预测节省可能涉及同一条流的多次
+        # 决策，不能直接求和当成实际完工时间收益。未测的方法留空。
+        "early_upgrade_requests": (
+            policy.early_upgrade_requests if policy_spec.get("upgrade_min_saving_s") is not None else None
+        ),
+        "early_upgrade_gain_sum_s": (
+            policy.early_upgrade_gain_sum_s if policy_spec.get("upgrade_min_saving_s") is not None else None
+        ),
         "switches_per_second": float(env_sum["switches"]) / max(time_s, 1e-6),
         "pat_starts": int(env_sum["pat_starts"]),
         "isl_starts": int(env_sum["isl_starts"]),
