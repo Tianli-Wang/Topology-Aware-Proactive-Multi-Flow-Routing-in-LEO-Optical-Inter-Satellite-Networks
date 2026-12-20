@@ -1,0 +1,38 @@
+{
+  "7": {
+    "settings_differences": [],
+    "training_differences": {
+      "ablate_peer_wait": true
+    },
+    "updates": 200,
+    "invalid": 0,
+    "workers": 64,
+    "steps": 587352,
+    "seconds": 3526.668108199956,
+    "actor_change": 10.48711109161377
+  },
+  "17": {
+    "settings_differences": [],
+    "training_differences": {
+      "ablate_peer_wait": true
+    },
+    "updates": 200,
+    "invalid": 0,
+    "workers": 64,
+    "steps": 552480,
+    "seconds": 3493.237574507948,
+    "actor_change": 10.163743019104004
+  },
+  "27": {
+    "settings_differences": [],
+    "training_differences": {
+      "ablate_peer_wait": true
+    },
+    "updates": 200,
+    "invalid": 0,
+    "workers": 64,
+    "steps": 633327,
+    "seconds": 3710.529057979118,
+    "actor_change": 10.574889183044434
+  }
+}

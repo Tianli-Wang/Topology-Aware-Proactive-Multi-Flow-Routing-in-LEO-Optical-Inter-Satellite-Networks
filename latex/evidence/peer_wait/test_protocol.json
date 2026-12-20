@@ -1,0 +1,93 @@
+{
+  "models": {
+    "s7_80": "1fe5eca21567746ed6ce327a7ab819a2b013130f6eccb0302aeedbb78b75c05d",
+    "s7_120": "afedca7dbbde1bae56b8d2817496bb49b5b6089f66cb0a197cac3c4427da2af0",
+    "s7_160": "440823fedef545c9d1dca009b83c502a604044e14340636e6f7d32110d0d8391",
+    "s7_200": "63f376dd73a5f7979f5015381a2b6d2d26cc493b8dcabd38688fdfc6ace789d6",
+    "s17_80": "d8e30f1e1084206a56b82ffd78d241606c9581364b3f2a7a1b8ab2a6d122eeda",
+    "s17_120": "2843f25873ceb8da49e68f7016b7af8d579f1605c92a5080c9a00a9f7ffdac62",
+    "s17_160": "1fc999b89b2fe1b6ddcb400a1302db82131d78ceccea3a283aa30cf70689c0de",
+    "s17_200": "a332904108568d7c2053dcb9eeb6e19a559ca548c25a67d8e571d63b61297d96",
+    "s27_80": "a7c3714ec18ec1af43b658718de679989f2bf844473ed7ae93cb547d52609216",
+    "s27_120": "4a1c7c8c42fec255f1a0ff50d3e43b555305c97d89854da56e72e89fd5259b92",
+    "s27_160": "0b68cd82b218241b5e589665e4e980920f76b2c74bd7e422a5347dac203aaae3",
+    "s27_200": "7d314dad0d072c1a7dcf9384f39ad5561fe31bfb04e648e507e7f2b0096ee086"
+  },
+  "source": "9000d926d1339e6e5aa4d6f8160c0606e634ddb5dd1f90bff8fe3eb1688d93a7",
+  "runner": "9e3c73ea9a651bffbfde7860a5d4fe67cbeb7077ff87b45d98db45cc12ecef19",
+  "stage": "test",
+  "seeds": [
+    2101,
+    2102,
+    2103,
+    2104,
+    2105,
+    2106,
+    2107,
+    2108,
+    2109,
+    2110,
+    2111,
+    2112,
+    2113,
+    2114,
+    2115,
+    2116,
+    2117,
+    2118,
+    2119,
+    2120
+  ],
+  "methods": {
+    "wait_s7": {
+      "kind": "checkpoint",
+      "path": "/home/wtl/Projects/Topology-Aware-Proactive-Multi-Flow-Routing-in-LEO-Optical-Inter-Satellite-Networks/outputs/peer-wait-1220-r1/train_s7/update-0160.pt",
+      "deterministic": true,
+      "order_seed": 17
+    },
+    "wait_s17": {
+      "kind": "checkpoint",
+      "path": "/home/wtl/Projects/Topology-Aware-Proactive-Multi-Flow-Routing-in-LEO-Optical-Inter-Satellite-Networks/outputs/peer-wait-1220-r1/train_s17/update-0160.pt",
+      "deterministic": true,
+      "order_seed": 17
+    },
+    "wait_s27": {
+      "kind": "checkpoint",
+      "path": "/home/wtl/Projects/Topology-Aware-Proactive-Multi-Flow-Routing-in-LEO-Optical-Inter-Satellite-Networks/outputs/peer-wait-1220-r1/train_s27/update-0120.pt",
+      "deterministic": true,
+      "order_seed": 17
+    }
+  },
+  "environment": {
+    "delta_t": 1.0,
+    "pat_duration": 2.0,
+    "lookahead": 300.0,
+    "max_paths": 8,
+    "max_hops": 24,
+    "switch_protocol": "make_before_break",
+    "allow_rejection": false,
+    "event_driven": true,
+    "channel_slots": 4,
+    "relay_processing_s": 0.005,
+    "pat_mode": "fou",
+    "generate_candidates": false,
+    "link_bandwidth_profile": {
+      "intra_plane_bps": 2000000.0,
+      "inter_plane_bps": 1000000.0,
+      "inter_plane_wide_bps": 400000.0,
+      "gsl_bps": 2000000.0,
+      "default_bps": 1000000.0
+    },
+    "weights": {
+      "waiting": 1.0,
+      "interruption": 2.0,
+      "latency": 0.1,
+      "rejection": 0.0,
+      "switch": 0.0,
+      "pat_start": 0.0,
+      "invalid": 0.0
+    }
+  },
+  "horizon": 600,
+  "max_steps": 60000
+}

@@ -1,0 +1,72 @@
+[
+  {
+    "job": "hetbw-b-wait-s17-1220-r1",
+    "name": "场景 B · Hetero-MAPPO 仅屏蔽同伴等待代价（训练 s17）",
+    "status": "COMPLETED",
+    "started": 1797745036.84,
+    "execution_started": 1797745037.7150714,
+    "finished": 1797748535.419185,
+    "workers": 64,
+    "total_updates": 200,
+    "wait_job": null,
+    "completed": 0,
+    "total": null,
+    "last_message": "正在执行"
+  },
+  {
+    "job": "hetbw-b-wait-s27-1220-r1",
+    "name": "场景 B · Hetero-MAPPO 仅屏蔽同伴等待代价（训练 s27）",
+    "status": "COMPLETED",
+    "started": 1797745036.84,
+    "execution_started": 1797745037.7149205,
+    "finished": 1797748752.457527,
+    "workers": 64,
+    "total_updates": 200,
+    "wait_job": null,
+    "completed": 0,
+    "total": null,
+    "last_message": "正在执行"
+  },
+  {
+    "job": "hetbw-b-wait-s7-1220-r1",
+    "name": "场景 B · Hetero-MAPPO 仅屏蔽同伴等待代价（训练 s7）",
+    "status": "COMPLETED",
+    "started": 1797745036.84,
+    "execution_started": 1797745037.7146454,
+    "finished": 1797748568.9044855,
+    "workers": 64,
+    "total_updates": 200,
+    "wait_job": null,
+    "completed": 0,
+    "total": null,
+    "last_message": "正在执行"
+  },
+  {
+    "job": "hetbw-b-wait-test-1220-r1",
+    "name": "场景 B · Hetero-MAPPO 仅屏蔽同伴等待代价（冻结测试 3×20）",
+    "status": "COMPLETED",
+    "started": 1797745297.11,
+    "execution_started": 1797749014.7991476,
+    "finished": 1797749250.4728265,
+    "workers": 60,
+    "total_updates": null,
+    "wait_job": "hetbw-b-wait-validation-1220-r1",
+    "completed": 60,
+    "total": 60,
+    "last_message": "[60/60] 轨迹、时长、合法性及配对检查通过"
+  },
+  {
+    "job": "hetbw-b-wait-validation-1220-r1",
+    "name": "场景 B · Hetero-MAPPO 仅屏蔽同伴等待代价（验证选点 3×4×5）",
+    "status": "COMPLETED",
+    "started": 1797745296.11,
+    "execution_started": 1797748569.3373215,
+    "finished": 1797749012.5521219,
+    "workers": 60,
+    "total_updates": null,
+    "wait_job": "hetbw-b-wait-s7-1220-r1",
+    "completed": 60,
+    "total": 60,
+    "last_message": "[60/60] 轨迹、时长、合法性及配对检查通过"
+  }
+]
