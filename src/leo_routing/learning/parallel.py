@@ -1307,6 +1307,7 @@ def _rollout_worker_loop(
             enable_critic_bw_head=cfg.enable_critic_bw_head,
             peer_opp_bw_prior_scale=cfg.peer_opp_bw_prior_scale,
             ablate_peer_opp_peer_cols=cfg.ablate_peer_opp_peer_cols,
+            ablate_peer_wait=cfg.ablate_peer_wait,
         ).to("cpu")
         model.eval()
         order_rng = random.Random(worker_order_seed)
@@ -1800,6 +1801,7 @@ class ParallelRolloutPool:
                         enable_critic_bw_head=self.config.enable_critic_bw_head,
                         peer_opp_bw_prior_scale=self.config.peer_opp_bw_prior_scale,
                         ablate_peer_opp_peer_cols=self.config.ablate_peer_opp_peer_cols,
+                        ablate_peer_wait=self.config.ablate_peer_wait,
                     ).to("cpu")
                     self._single_model.eval()
                 self._single_model.load_state_dict(req.single_state_cpu)
@@ -3060,6 +3062,7 @@ def train_parallel_mappo(
             enable_critic_bw_head=config.enable_critic_bw_head,
             peer_opp_bw_prior_scale=config.peer_opp_bw_prior_scale,
             ablate_peer_opp_peer_cols=config.ablate_peer_opp_peer_cols,
+            ablate_peer_wait=config.ablate_peer_wait,
         ).to(device)
         actor_params, critic_params = split_actor_critic_params(model)
         critic_lr = (

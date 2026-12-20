@@ -881,6 +881,7 @@ class HeteroFlowActorCritic(nn.Module):
         enable_critic_bw_head: bool = False,
         peer_opp_bw_prior_scale: float = 0.0,
         ablate_peer_opp_peer_cols: bool = False,
+        ablate_peer_wait: bool = False,
     ):
         super().__init__()
         if arch not in ("r3_hetero", "r2_attention"):
@@ -902,6 +903,7 @@ class HeteroFlowActorCritic(nn.Module):
         self.enable_critic_bw_head = bool(enable_critic_bw_head)
         self.peer_opp_bw_prior_scale = float(peer_opp_bw_prior_scale)
         self.ablate_peer_opp_peer_cols = bool(ablate_peer_opp_peer_cols)
+        self.ablate_peer_wait = bool(ablate_peer_wait)
 
         if arch == "r3_hetero":
             self.actor_encoder = HeteroDualPathEncoder(
@@ -1386,6 +1388,11 @@ def apply_peer_and_hierarchical_logits(
             for col in PEER_OPP_PEER_COLS:
                 if col < feat_in.shape[-1]:
                     feat_in[..., col] = 0.0
+        elif getattr(model, "ablate_peer_wait", False):
+            # C++ 与 PyTorch 仅分别计算基础分数，之后均经过此函数，批量更新亦同。
+            # 只改传入候选修正头的副本，绝不污染采样缓存、门控输入或其他列的梯度。
+            feat_in = feat_in.clone()
+            feat_in[..., 1] = 0.0
         peer_res = model.actor_peer_head(feat_in)
         # 严格清零无效或填充槽位的残差，避免污染去均值统计或反向传播
         peer_res = torch.where(mask_b, peer_res, peer_res.new_zeros(()))
@@ -1589,6 +1596,7 @@ def build_actor_critic(
     enable_critic_bw_head: bool = False,
     peer_opp_bw_prior_scale: float = 0.0,
     ablate_peer_opp_peer_cols: bool = False,
+    ablate_peer_wait: bool = False,
 ) -> HeteroFlowActorCritic:
     """统一模型工厂：按架构名创建 R3 双通路异构图或 R2 无关系注意力图模型。"""
     if arch not in ("r3_hetero", "r2_attention"):
@@ -1610,4 +1618,5 @@ def build_actor_critic(
         enable_critic_bw_head=enable_critic_bw_head,
         peer_opp_bw_prior_scale=peer_opp_bw_prior_scale,
         ablate_peer_opp_peer_cols=ablate_peer_opp_peer_cols,
+        ablate_peer_wait=ablate_peer_wait,
     )

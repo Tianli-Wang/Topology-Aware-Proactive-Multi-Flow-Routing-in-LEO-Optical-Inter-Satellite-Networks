@@ -195,6 +195,8 @@ class TrainConfig:
     # Wave 3 调优：12 维同伴残差头独立学习率倍率，以及仅清空同伴维度、保留自身带宽的公平消融开关
     actor_peer_head_lr_scale: float = 1.0
     ablate_peer_opp_peer_cols: bool = False
+    # 第三组单因素消融。保留原维度、图消息及六态门控，只在修正头前屏蔽等待代价。
+    ablate_peer_wait: bool = False
     entropy_coefficient_final: float | None = None
     lr_schedule: str = "constant"
     actor_lr_min_ratio: float = 0.1
@@ -436,6 +438,13 @@ class TrainConfig:
             or float(self.actor_peer_head_lr_scale) <= 0.0
         ):
             raise ValueError("actor_peer_head_lr_scale 必须是有限正数")
+        if not isinstance(self.ablate_peer_wait, bool):
+            raise ValueError("ablate_peer_wait 必须是布尔值")
+        if self.ablate_peer_wait and (
+            not self.enable_peer_opp_head or self.peer_opp_dim != 13
+            or self.ablate_peer_opp_peer_cols or self.ablate_share or self.ablate_port
+        ):
+            raise ValueError("单独屏蔽等待代价要求保留 13 维修正头和两个图消息通道")
         if not isinstance(self.ablate_peer_opp_peer_cols, bool):
             raise ValueError("ablate_peer_opp_peer_cols 必须是布尔值")
         if isinstance(self.hier_route_bias_init, (str, bytes)) or not isinstance(
@@ -1327,6 +1336,7 @@ def train(
             enable_critic_bw_head=config.enable_critic_bw_head,
             peer_opp_bw_prior_scale=config.peer_opp_bw_prior_scale,
             ablate_peer_opp_peer_cols=config.ablate_peer_opp_peer_cols,
+            ablate_peer_wait=config.ablate_peer_wait,
         ).to(device)
         if (
             config.init_keep_logit_bias != 0.0
@@ -1753,6 +1763,7 @@ def load_policy(
         hier_route_bias_init=inferred_hier_bias,
         enable_critic_bw_head=inferred_critic_bw,
         ablate_peer_opp_peer_cols=config.ablate_peer_opp_peer_cols,
+        ablate_peer_wait=config.ablate_peer_wait,
     ).to(target_device)
     model.load_state_dict(state_dict)
     if allow_rejection is None:
