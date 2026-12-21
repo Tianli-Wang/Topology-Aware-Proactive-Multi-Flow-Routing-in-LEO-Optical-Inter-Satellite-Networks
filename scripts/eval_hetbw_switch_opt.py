@@ -50,52 +50,75 @@ CANDIDATE_CKPTS = (
 NEW_METHOD_KEY = "sw_opt_s7"
 
 
+def _parse_candidate_ckpts(items: list[str] | None) -> tuple[tuple[str, str], ...]:
+    """解析 tag:filename 格式的候选检查点列表；缺省时沿用旧 u80/u120/u160/u200。"""
+    if not items:
+        return CANDIDATE_CKPTS
+    parsed: list[tuple[str, str]] = []
+    for raw in items:
+        if ":" not in raw:
+            raise ValueError(f"--candidate-ckpts 参数须采用 tag:filename 格式：{raw!r}")
+        tag, fname = raw.split(":", 1)
+        tag = tag.strip()
+        fname = fname.strip()
+        if not tag or not fname:
+            raise ValueError(f"候选检查点标签与文件名均不能为空：{raw!r}")
+        parsed.append((tag, fname))
+    return tuple(parsed)
+
+
 def _build_eval_compare(
     label: str,
     new_rows: list[dict],
     ref_csv: Path,
     up2_csv: Path,
+    *,
+    method_key: str = NEW_METHOD_KEY,
+    seed_label: str = "s7",
 ) -> dict:
     """汇总新模型相对同种子旧模型、旧三种子均值和提前升级 BTRDR-BW 的成本与切换/捕获对比。"""
     ref_rows = read_csv_rows(ref_csv)
     up2_rows = read_csv_rows(up2_csv)
+    old_seed_key = f"hetero_{seed_label}"
 
-    new_cost = _group_unit_metric(new_rows, (NEW_METHOD_KEY,))
-    old_s7_cost = _group_unit_metric(ref_rows, ("hetero_s7",))
+    new_cost = _group_unit_metric(new_rows, (method_key,))
+    old_seed_cost = _group_unit_metric(ref_rows, (old_seed_key,))
     old_hm_cost = _group_unit_metric(ref_rows, HETERO_MEMBERS)
     up2_cost = _group_unit_metric(up2_rows, (UP2_KEY,))
 
-    g_new = _summarize_rows([r for r in new_rows if str(r["method"]) == NEW_METHOD_KEY])
-    g_s7 = _group_summary_from_rows(ref_rows, ("hetero_s7",))
+    g_new = _summarize_rows([r for r in new_rows if str(r["method"]) == method_key])
+    g_old = _group_summary_from_rows(ref_rows, (old_seed_key,))
     g_hm = _group_summary_from_rows(ref_rows, HETERO_MEMBERS)
     g_up2 = _group_summary_from_rows(up2_rows, (UP2_KEY,))
 
-    p_vs_s7 = _compare_pair("sw_opt_s7_vs_old_s7", new_cost, old_s7_cost)
-    p_vs_hm = _compare_pair("sw_opt_s7_vs_old_hm3", new_cost, old_hm_cost)
-    p_vs_up2 = _compare_pair("sw_opt_s7_vs_up2", new_cost, up2_cost)
+    p_vs_old = _compare_pair(f"{method_key}_vs_old_{seed_label}", new_cost, old_seed_cost)
+    p_vs_hm = _compare_pair(f"{method_key}_vs_old_hm3", new_cost, old_hm_cost)
+    p_vs_up2 = _compare_pair(f"{method_key}_vs_up2", new_cost, up2_cost)
 
-    sw_delta_vs_s7 = g_new["switches"] - g_s7["switches"]
-    isl_delta_vs_s7 = g_new["isl_starts"] - g_s7["isl_starts"]
+    sw_delta_vs_old = g_new["switches"] - g_old["switches"]
+    isl_delta_vs_old = g_new["isl_starts"] - g_old["isl_starts"]
     print(
         f"[switch_opt] {label:<14s} | "
         f"new={g_new['cost_per_s']:.3f} (sw={g_new['switches']:.1f}, isl={g_new['isl_starts']:.1f}) | "
-        f"old_s7={g_s7['cost_per_s']:.3f} (sw={g_s7['switches']:.1f}, isl={g_s7['isl_starts']:.1f}) | "
+        f"old_{seed_label}={g_old['cost_per_s']:.3f} (sw={g_old['switches']:.1f}, isl={g_old['isl_starts']:.1f}) | "
         f"up2={g_up2['cost_per_s']:.3f} (sw={g_up2['switches']:.1f}, isl={g_up2['isl_starts']:.1f}) | "
-        f"new-s7={p_vs_s7['diff_mean']:+.3f} (Δsw={sw_delta_vs_s7:+.1f}, Δisl={isl_delta_vs_s7:+.1f}) | "
+        f"new-old={p_vs_old['diff_mean']:+.3f} (Δsw={sw_delta_vs_old:+.1f}, Δisl={isl_delta_vs_old:+.1f}) | "
         f"new-up2={p_vs_up2['diff_mean']:+.3f} CI=[{p_vs_up2['ci95_low']:.3f},{p_vs_up2['ci95_high']:.3f}] "
         f"p={p_vs_up2['p_value']:.4g} wins={p_vs_up2['wins']}/{p_vs_up2['n_pairs']}",
         flush=True,
     )
     return {
         "regime": label,
+        "seed_label": seed_label,
+        "method_key": method_key,
         "groups": {
-            NEW_METHOD_KEY: g_new,
-            "old_hetero_s7": g_s7,
+            method_key: g_new,
+            f"old_{old_seed_key}": g_old,
             "old_Hetero-MAPPO_3seed": g_hm,
             UP2_KEY: g_up2,
         },
         "paired": {
-            "new_vs_old_s7": p_vs_s7,
+            f"new_vs_old_{seed_label}": p_vs_old,
             "new_vs_old_hm3": p_vs_hm,
             "new_vs_up2": p_vs_up2,
         },
@@ -111,6 +134,14 @@ def main() -> None:
     parser.add_argument("--stress-archive-root", type=Path, default=Path("outputs/bw-upgrade-stress-1221-r1/stress"))
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=20)
+    parser.add_argument("--seed-label", default="s7", help="匹配既有存档 hetero_<seed_label> 的标签")
+    parser.add_argument("--method-key", default=NEW_METHOD_KEY, help="新模型内部运行键")
+    parser.add_argument(
+        "--candidate-ckpts",
+        nargs="+",
+        default=None,
+        help="候选检查点列表，格式 tag:filename（如 u10:update-0010.pt）",
+    )
     args = parser.parse_args()
 
     if not (has_cpp_btrdr() and has_cpp_pat()):
@@ -118,13 +149,17 @@ def main() -> None:
     if not 1 <= args.workers <= 20:
         raise ValueError("工作进程数须在 1 至 20 之间")
 
+    method_key = str(args.method_key).strip()
+    seed_label = str(args.seed_label).strip()
+    candidates = _parse_candidate_ckpts(args.candidate_ckpts)
+
     ckpt_methods: dict[str, dict] = {}
     ckpt_paths: dict[str, Path] = {}
-    for tag, fname in CANDIDATE_CKPTS:
+    for tag, fname in candidates:
         fp = args.train_dir / fname
         if not fp.is_file():
             raise FileNotFoundError(f"缺少候选检查点：{fp}")
-        key = f"{NEW_METHOD_KEY}_{tag}"
+        key = f"{method_key}_{tag}"
         ckpt_paths[key] = fp
         ckpt_methods[key] = {
             "kind": "checkpoint",
@@ -169,7 +204,7 @@ def main() -> None:
         }
     # 完全同分时取较早的检查点，避免过度拟合尾段
     best_key = min(
-        [f"{NEW_METHOD_KEY}_{tag}" for tag, _ in CANDIDATE_CKPTS],
+        [f"{method_key}_{tag}" for tag, _ in candidates],
         key=lambda k: val_scores[k]["val_cost_mean"],
     )
     best_path = ckpt_paths[best_key]
@@ -183,7 +218,7 @@ def main() -> None:
     # 2) 干净口径配对盲测（仅运行最优检查点）
     base_clean = _load_clean_eval_raw(args.config, switch_weight=0.0, exempt_proactive_s=None)
     eval_spec = {
-        NEW_METHOD_KEY: {
+        method_key: {
             "kind": "checkpoint",
             "path": str(best_path.resolve()),
             "deterministic": True,
@@ -233,7 +268,14 @@ def main() -> None:
         _verify_eval_integrity(rep, HORIZON)
         write_eval_outputs(rep, args.output_dir / r_name)
         check_pairing_units(rep["runs"], ref_csv, seeds, [ORDER_SINGLE])
-        results[r_name] = _build_eval_compare(r_name, rep["runs"], ref_csv, up2_csv)
+        results[r_name] = _build_eval_compare(
+            r_name,
+            rep["runs"],
+            ref_csv,
+            up2_csv,
+            method_key=method_key,
+            seed_label=seed_label,
+        )
         done_offset += len(seeds)
 
     summary = {"val_selection": val_selection, "results": results}

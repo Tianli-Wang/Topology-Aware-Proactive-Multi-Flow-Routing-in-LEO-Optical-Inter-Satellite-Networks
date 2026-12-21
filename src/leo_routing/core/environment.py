@@ -567,6 +567,71 @@ class RoutingEnv:
         rem_tx = flow.remaining_data / max(eff_rate, 1e-6)
         return (min_life <= thresh) and (rem_tx > min_life)
 
+    def _is_target_viable_on_time(self, flow: Flow, deadline_s: float) -> bool:
+        """严格因果地判断流当前在建目标是否仍健康且预计能在旧路失效前就绪。
+
+        对于随机视场不确定度（FOU）链路，仅使用已耗时 `age` 与冻结描述符计算条件
+        剩余就绪分布，绝不读取 `self._pat_success` 或真实剩余倒计时。
+        """
+        target = flow.target_path
+        if not target:
+            return False
+        # 先计算目标路径自身最小几何剩余寿命，作为窗口截止上限
+        min_life_target = math.inf
+        for edge in target:
+            link = self.links.get(edge)
+            if link is None or link.status == LinkStatus.OFF:
+                return False
+            life_e = float(self.geometry.lifetime(edge, self.time, self.config.lookahead))
+            if life_e <= 0.0:
+                return False
+            if life_e < min_life_target:
+                min_life_target = life_e
+        if not math.isfinite(min_life_target):
+            return False
+
+        from leo_routing.core.pat import ConditionalRemCDF, joint_max_mean_and_quantile
+
+        hop_cdfs: list[ConditionalRemCDF] = []
+        for edge in target:
+            link = self.links[edge]
+            if link.status == LinkStatus.ACTIVE:
+                continue
+            age = max(0.0, float(self.time - self._pat_started.get(edge, self.time)))
+            desc = self._pat_descriptors.get(edge)
+            if desc is not None:
+                prob_e, hop_cdf = desc.conditional_rem_cdf(age).success_before(min_life_target)
+            else:
+                # 确定性或名义 PAT 模式使用可观测的名义剩余建链时间
+                rem_e = max(0.0, float(self.config.pat_duration) - age)
+                hop_cdf = ConditionalRemCDF.deterministic(rem_e)
+                prob_e = 1.0 if hop_cdf.point_rem < min_life_target else 0.0
+            if prob_e <= 0.0:
+                return False
+            hop_cdfs.append(hop_cdf)
+        if not hop_cdfs:
+            return True
+        expected_ready_s, _ = joint_max_mean_and_quantile(hop_cdfs, 0.9)
+        return bool(expected_ready_s <= float(deadline_s) and expected_ready_s < min_life_target)
+
+    def _is_exempt_proactive_route(self, flow: Flow, target: Path | None, attempts: dict) -> bool:
+        """统一判定在服流的新路径切换是否豁免训练塑形罚项（供 _try_action 与 _execute_ordered 共用）。"""
+        if not self._is_necessary_proactive_switch(flow):
+            return False
+        if (
+            self.config.retarget_charge_viable_target
+            and flow.target_path is not None
+            and target is not None
+            and any(e in attempts for e in target)
+        ):
+            service_min_life = min(
+                (self.geometry.lifetime(e, self.time, self.config.lookahead) for e in flow.service_path),
+                default=0.0,
+            )
+            if self._is_target_viable_on_time(flow, service_min_life):
+                return False
+        return True
+
     def _try_action(self, flow: Flow, action: Action) -> bool:
         """仅提交通过检查的选项。端口或容量冲突不会改变该流原有路径。"""
         fid = flow.id
@@ -602,15 +667,14 @@ class RoutingEnv:
         # 目标路、未分配完成的槽位或已递增的随机尝试编号。
         attempts = {edge: self._sample_attempt(edge) for edge in path
                     if self.links[edge].status == LinkStatus.OFF}
+        is_necessary = self._is_exempt_proactive_route(flow, path, attempts)
         if flow.service_path is not None and path != flow.service_path:
-            if not self._is_necessary_proactive_switch(flow):
+            if not is_necessary:
                 self._unnecessary_switches += 1
                 if hasattr(self, "_step_flow_switches"):
                     self._step_flow_switches[fid] += 1
             self._count("switches")
-        exempt_pat = bool(
-            self.config.pat_shaping_exempt_proactive and self._is_necessary_proactive_switch(flow)
-        )
+        exempt_pat = bool(self.config.pat_shaping_exempt_proactive and is_necessary)
         flow.service_path = service
         flow.target_path = path
         self._cleanup()
@@ -1115,7 +1179,7 @@ class RoutingEnv:
                 and target != old.target_path
                 and target != old.service_path
             ):
-                if not self._is_necessary_proactive_switch(old):
+                if not self._is_exempt_proactive_route(old, target, attempts):
                     self._unnecessary_switches += 1
                     if hasattr(self, "_step_flow_switches"):
                         self._step_flow_switches[fid] += 1

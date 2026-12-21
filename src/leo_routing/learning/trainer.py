@@ -194,6 +194,8 @@ class TrainConfig:
     enable_critic_bw_head: bool = False
     peer_opp_bw_prior_scale: float = 0.0
     train_pat_exempt_proactive: bool = False
+    # 方案 A：仅对“原在建目标健康且预计按期就绪、却仍改切冷链”的临期重选动作取消豁免
+    train_retarget_charge_viable_target: bool = False
     # Wave 3 调优：12 维同伴残差头独立学习率倍率，以及仅清空同伴维度、保留自身带宽的公平消融开关
     actor_peer_head_lr_scale: float = 1.0
     ablate_peer_opp_peer_cols: bool = False
@@ -442,6 +444,8 @@ class TrainConfig:
             raise ValueError("peer_opp_bw_prior_scale 必须是非负有限数")
         if not isinstance(self.train_pat_exempt_proactive, bool):
             raise ValueError("train_pat_exempt_proactive 必须是布尔值")
+        if not isinstance(self.train_retarget_charge_viable_target, bool):
+            raise ValueError("train_retarget_charge_viable_target 必须是布尔值")
         if (
             isinstance(self.actor_peer_head_lr_scale, bool)
             or not isinstance(self.actor_peer_head_lr_scale, (int, float))

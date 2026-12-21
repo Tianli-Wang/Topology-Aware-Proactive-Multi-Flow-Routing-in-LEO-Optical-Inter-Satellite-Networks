@@ -58,6 +58,12 @@ def build_hetbw_train_config(
     coop_hier_gating: bool = False,
     hier_bw_upgrade_bias: float = 0.5,
     hier_peer_unblock_bias: float = -1.0,
+    retarget_charge_viable_target: bool = False,
+    init_checkpoint: Path | None = None,
+    critic_lr: float | None = None,
+    critic_warmup_updates: int = 4,
+    actor_warmup_updates: int = 3,
+    entropy_coef: float | None = None,
 ) -> dict:
     """构造同时兼容场景 A 与场景 B 的纯 RL 双轨训练配置字典。"""
     cfg_raw = deepcopy(base_raw)
@@ -89,8 +95,9 @@ def build_hetbw_train_config(
             "seed": int(seed),
             "device": "cuda",
             "bc_warmup_steps": 0,
-            "init_bc_checkpoint": None,
+            "init_bc_checkpoint": str(init_checkpoint) if init_checkpoint is not None else None,
             "init_cf_checkpoint": None,
+            "critic_steady_state_init": False if init_checkpoint is not None else tr.get("critic_steady_state_init", True),
             "bc_kl_coef": 0.0,
             "cf_kl_coef": 0.0,
             "actor_encoder_lr_scale": 1.0,
@@ -100,8 +107,8 @@ def build_hetbw_train_config(
             "lr_schedule": "cosine",
             "learning_rate": float(learning_rate),
             "actor_lr_min_ratio": 0.1,
-            "critic_warmup_updates": 4,
-            "actor_warmup_updates": 3,
+            "critic_warmup_updates": int(critic_warmup_updates),
+            "actor_warmup_updates": int(actor_warmup_updates),
             "reset_env_every_updates": 10,
             "enable_peer_opp_head": bool(enable_peer_opp_head),
             "peer_opp_dim": resolved_peer_dim,
@@ -116,11 +123,14 @@ def build_hetbw_train_config(
             "train_pat_start_anneal_end_ratio": float(pat_anneal_end_ratio),
             "enable_critic_bw_head": resolved_critic_bw,
             "train_pat_exempt_proactive": resolved_pat_exempt,
+            "train_retarget_charge_viable_target": bool(retarget_charge_viable_target),
             "peer_opp_bw_prior_scale": float(peer_opp_bw_prior_scale),
             "actor_peer_head_lr_scale": float(peer_head_lr_scale),
             "ablate_peer_opp_peer_cols": bool(ablate_peer_opp_peer_cols),
         }
     )
+    if critic_lr is not None:
+        tr["critic_learning_rate"] = float(critic_lr)
 
     if arm == "t1_anneal":
         tr.update(
@@ -156,7 +166,7 @@ def build_hetbw_train_config(
                 "train_switch_weight": float(switch_weight),
                 "train_switch_exempt_proactive_s": 10.0,
                 # 按每事件活跃流数自适应缩放熵系数，防止高熵正则压过协作梯度
-                "entropy_coefficient": 0.0004,
+                "entropy_coefficient": (0.0004 if entropy_coef is None else float(entropy_coef)),
                 "entropy_coefficient_final": (
                     0.0001 if entropy_final is None else float(entropy_final)
                 ),
@@ -240,6 +250,21 @@ def main(argv: list[str] | None = None) -> None:
         default=-1.0,
         help="6 态分层门控中“同伴解堵协同让路态”初始路由偏置",
     )
+    parser.add_argument(
+        "--retarget-charge-viable-target",
+        action="store_true",
+        help="方案 A：仅对原在建目标健康且因果预计按期就绪、却仍改切冷链的临期重选取消豁免",
+    )
+    parser.add_argument(
+        "--init-checkpoint",
+        type=Path,
+        default=None,
+        help="方案 B：可选热启动检查点路径（复用权重并保留 Critic 偏置）",
+    )
+    parser.add_argument("--critic-lr", type=float, default=None, help="覆写 Critic 学习率")
+    parser.add_argument("--critic-warmup-updates", type=int, default=4, help="Critic 独立预热轮数")
+    parser.add_argument("--actor-warmup-updates", type=int, default=3, help="Actor 线性预热轮数")
+    parser.add_argument("--entropy-coef", type=float, default=None, help="覆写初始熵系数")
     parser.add_argument("--checkpoint-updates", type=int, nargs="*", default=None)
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args(argv)
@@ -291,6 +316,12 @@ def main(argv: list[str] | None = None) -> None:
         coop_hier_gating=bool(args.coop_hier_gating),
         hier_bw_upgrade_bias=args.hier_bw_upgrade_bias,
         hier_peer_unblock_bias=args.hier_peer_unblock_bias,
+        retarget_charge_viable_target=bool(args.retarget_charge_viable_target),
+        init_checkpoint=args.init_checkpoint,
+        critic_lr=args.critic_lr,
+        critic_warmup_updates=args.critic_warmup_updates,
+        actor_warmup_updates=args.actor_warmup_updates,
+        entropy_coef=args.entropy_coef,
     )
     args.output_config.parent.mkdir(parents=True, exist_ok=True)
     args.output_config.write_text(
@@ -313,6 +344,8 @@ def main(argv: list[str] | None = None) -> None:
         f"bw_prior={eff_bw_prior} ablate_peer_cols={eff_abl_cols} "
         f"pat={args.pat_start_weight}->{args.pat_start_weight_final}@{args.pat_anneal_start_ratio}..{args.pat_anneal_end_ratio} "
         f"switch={args.switch_weight} "
+        f"retarget_charge={bool(args.retarget_charge_viable_target)} "
+        f"init_ckpt={args.init_checkpoint} "
         f"peer_head={enable_peer_head} ablate_share={ablate_share} ablate_port={ablate_port} "
         f"ckpts={ckpts} config={args.output_config}",
         flush=True,

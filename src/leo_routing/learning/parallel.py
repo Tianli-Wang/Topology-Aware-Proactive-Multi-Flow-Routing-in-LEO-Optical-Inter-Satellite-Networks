@@ -127,6 +127,7 @@ def apply_training_shaping_weights(
     pat_start_weight: float | None = None,
     exempt_proactive_s: float | None = None,
     pat_exempt_proactive: bool | None = None,
+    retarget_charge_viable_target: bool | None = None,
 ) -> dict:
     """生成仅用于训练环境采样的配置副本，在不改动原始配置的前提下覆写训练塑形权重与预切豁免阈值。"""
     cfg_copy = deepcopy(raw_config)
@@ -135,6 +136,7 @@ def apply_training_shaping_weights(
         and pat_start_weight is None
         and exempt_proactive_s is None
         and pat_exempt_proactive is None
+        and retarget_charge_viable_target is None
     ):
         return cfg_copy
     env_cfg = dict(cfg_copy.get("environment") or {})
@@ -149,6 +151,8 @@ def apply_training_shaping_weights(
         env_cfg["switch_shaping_exempt_proactive_s"] = float(exempt_proactive_s)
     if pat_exempt_proactive is not None:
         env_cfg["pat_shaping_exempt_proactive"] = bool(pat_exempt_proactive)
+    if retarget_charge_viable_target is not None:
+        env_cfg["retarget_charge_viable_target"] = bool(retarget_charge_viable_target)
     cfg_copy["environment"] = env_cfg
     return cfg_copy
 
@@ -161,6 +165,9 @@ def _restore_unshaped_weights(raw_config: dict, env_config_dict: dict) -> None:
     )
     env_config_dict["pat_shaping_exempt_proactive"] = bool(
         orig_env.get("pat_shaping_exempt_proactive", False)
+    )
+    env_config_dict["retarget_charge_viable_target"] = bool(
+        orig_env.get("retarget_charge_viable_target", False)
     )
     orig_weights = orig_env.get("weights")
     if isinstance(orig_weights, dict):
@@ -3158,6 +3165,7 @@ def train_parallel_mappo(
             pat_start_weight=config.train_pat_start_weight,
             exempt_proactive_s=config.train_switch_exempt_proactive_s,
             pat_exempt_proactive=config.train_pat_exempt_proactive,
+            retarget_charge_viable_target=config.train_retarget_charge_viable_target,
         )
         with ParallelRolloutPool(
             train_raw,

@@ -427,6 +427,92 @@ def test_pat_shaping_exempt_proactive_switches():
     assert res_unnec.components["switch"] == pytest.approx(0.5, abs=1e-12)
 
 
+def test_retarget_charge_viable_target_distinguishes_churn_from_rescue():
+    """方案 A 五边界单元测试：区分无故弃建冷链抖动与超时救命改道/全激活共享路切入。"""
+    from leo_routing.core.models import LinkStatus
+
+    e_old_1 = Edge(0, 0, 1, 1)
+    e_old_2 = Edge(1, 0, 2, 1)
+    e_new_1 = Edge(0, 3, 2, 2)
+    e_new_2 = Edge(0, 4, 2, 3)
+    e_shared = Edge(0, 5, 2, 4)
+
+    def _make_env(pat_dur: float, *, retarget_flag: bool, activate_shared: bool = False):
+        geom = _FiniteLifeGeometry(
+            (e_old_1, e_old_2, e_new_1, e_new_2, e_shared),
+            {e_old_1: 3.0, e_old_2: 100.0, e_new_1: 100.0, e_new_2: 100.0, e_shared: 100.0},
+            planes=8,
+            sats_per_plane=4,
+        )
+        cfg_init = EnvConfig(
+            delta_t=1.0,
+            pat_duration=0.0,
+            event_driven=True,
+            pat_mode="deterministic",
+            switch_shaping_exempt_proactive_s=10.0,
+            pat_shaping_exempt_proactive=True,
+            retarget_charge_viable_target=retarget_flag,
+            weights=CostWeights(switch=0.5, pat_start=0.2),
+        )
+        flows = [Flow(0, 0, 2, 0.0, 10_000_000.0, 10_000_000.0, 1_000_000.0)]
+        if activate_shared:
+            flows.append(Flow(1, 0, 2, 0.0, 10_000_000.0, 10_000_000.0, 1_000_000.0))
+        env = RoutingEnv(cfg_init, geom, ScriptedTraffic(flows))
+        init_actions = {0: Action.route((e_old_1, e_old_2))}
+        if activate_shared:
+            init_actions[1] = Action.route((e_shared,))
+        init_order = (0, 1) if activate_shared else (0,)
+        env.step(init_actions, order=init_order, until=1.0)
+        assert env.flows[0].service_path == (e_old_1, e_old_2)
+        if activate_shared:
+            assert env.links[e_shared].status == LinkStatus.ACTIVE
+        env.config = EnvConfig(
+            delta_t=1.0,
+            pat_duration=pat_dur,
+            event_driven=True,
+            pat_mode="deterministic",
+            switch_shaping_exempt_proactive_s=10.0,
+            pat_shaping_exempt_proactive=True,
+            retarget_charge_viable_target=retarget_flag,
+            weights=CostWeights(switch=0.5, pat_start=0.2),
+        )
+        return env
+
+    # 1) 默认关闭时，健康在建目标半路改切冷链仍保持豁免
+    env_off = _make_env(2.0, retarget_flag=False)
+    env_off.step({0: Action.route((e_new_1,))}, order=(0,), until=1.5)
+    res_off = env_off.step({0: Action.route((e_new_2,))}, order=(0,))
+    assert res_off.components["switch"] == pytest.approx(0.0, abs=1e-12)
+    assert res_off.components["pat_start"] == pytest.approx(0.0, abs=1e-12)
+
+    # 2) 开启后首次临期预切（target_path 为空）仍豁免；
+    # 3) 健康按期目标（剩余 1.5s <= 旧路寿命 2.5s）半路改切冷链必须计费 switch=0.5 与 pat_start=0.2
+    env_on = _make_env(2.0, retarget_flag=True)
+    res_first = env_on.step({0: Action.route((e_new_1,))}, order=(0,), until=1.5)
+    assert res_first.components["switch"] == pytest.approx(0.0, abs=1e-12)
+    assert res_first.components["pat_start"] == pytest.approx(0.0, abs=1e-12)
+    res_churn = env_on.step({0: Action.route((e_new_2,))}, order=(0,))
+    assert res_churn.events["switches"] == 1
+    assert res_churn.events["pat_starts"] == 1
+    assert res_churn.components["switch"] == pytest.approx(0.5, abs=1e-12)
+    assert res_churn.components["pat_start"] == pytest.approx(0.2, abs=1e-12)
+
+    # 4) 开启后原目标预计超时（剩余 4.5s > 旧路寿命 2.5s）救命改切冷链仍保持豁免
+    env_rescue = _make_env(5.0, retarget_flag=True)
+    env_rescue.step({0: Action.route((e_new_1,))}, order=(0,), until=1.5)
+    res_rescue = env_rescue.step({0: Action.route((e_new_2,))}, order=(0,))
+    assert res_rescue.components["switch"] == pytest.approx(0.0, abs=1e-12)
+    assert res_rescue.components["pat_start"] == pytest.approx(0.0, abs=1e-12)
+
+    # 5) 开启后原目标健康按期但改切全边已 ACTIVE 的共享路径（无新冷建链）保持豁免
+    env_shared = _make_env(2.0, retarget_flag=True, activate_shared=True)
+    env_shared.step({0: Action.route((e_new_1,)), 1: Action.keep()}, order=(0, 1), until=1.5)
+    res_shared = env_shared.step({0: Action.route((e_shared,)), 1: Action.keep()}, order=(0, 1))
+    assert res_shared.events["pat_starts"] == 0
+    assert res_shared.components["switch"] == pytest.approx(0.0, abs=1e-12)
+    assert res_shared.components["pat_start"] == pytest.approx(0.0, abs=1e-12)
+
+
 def test_critic_bw_head_and_peer_opp_bw_prior_roundtrip(tmp_path: Path):
     """验证 Critic 4 维真实瓶颈带宽特征、PPO 梯度反传、检查点自动加载与 12 维先验初值。"""
     e_fast = Edge(0, 0, 1, 1)    # 同轨 2.0 Mbps

@@ -54,6 +54,9 @@ class EnvConfig:
     switch_shaping_exempt_proactive_s: float | None = None
     # 训练期可选：为 True 时，对满足“必要临期主动预切换”的冷建链 PAT 启动豁免 pat_start 塑形惩罚
     pat_shaping_exempt_proactive: bool = False
+    # 训练期可选（方案 A）：为 True 时，仅当临期流原在建目标仍健康且因果预计能按期就绪、
+    # 却仍主动改切需要新冷建链的路径时取消豁免；救命改道与切向全激活共享路仍保持豁免
+    retarget_charge_viable_target: bool = False
     # 异构链路瓶颈带宽配置：None 时严格保持全网均质速率 fast-path，非空时按链路类型/覆盖项计算 min_e b_e
     link_bandwidth_profile: dict | None = None
 
@@ -88,6 +91,8 @@ class EnvConfig:
             raise ValueError("switch_shaping_exempt_proactive_s 必须是 None 或非负有限数")
         if not isinstance(self.pat_shaping_exempt_proactive, bool):
             raise ValueError("pat_shaping_exempt_proactive 必须是布尔值")
+        if not isinstance(self.retarget_charge_viable_target, bool):
+            raise ValueError("retarget_charge_viable_target 必须是布尔值")
         if self.switch_protocol not in ("make_before_break", "break_before_make"):
             raise ValueError("切换协议只能选择 make_before_break 或 break_before_make")
         if self.pat_mode not in ("deterministic", "fou"):
