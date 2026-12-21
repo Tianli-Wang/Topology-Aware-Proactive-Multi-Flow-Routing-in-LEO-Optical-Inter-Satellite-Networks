@@ -217,14 +217,16 @@ def test_grouting_group2_end_to_end_mini_train_and_eval(tmp_path: Path) -> None:
         use_local_graph=True,
         skip_forced_transitions=True,
         max_transitions_per_worker=16,
-        q_steady_state_init=True,
+        q_steady_state_init=False,
         lr_schedule="cosine",
         lr_min_ratio=0.1,
         checkpoint_updates=(1,),
         enable_action_type_bias=True,
-        route_type_bias_init=(-3.5, 3.0, 2.0, -2.5, 0.5),
-        cancel_bias_init=-2.5,
+        route_type_bias_init=(-1.5, 2.0, 2.0, -1.5, 0.3),
+        cancel_bias_init=-1.5,
         stable_epsilon_scale=0.05,
+        reward_mode="per_flow",
+        enable_dueling=True,
     )
     summary = train_grouting(raw_cfg, cfg, out_dir, num_workers=2, phase_stride_s=15.0)
     assert (out_dir / "update-0001.pt").is_file()
@@ -234,7 +236,8 @@ def test_grouting_group2_end_to_end_mini_train_and_eval(tmp_path: Path) -> None:
     assert summary["last_update"]["total_invalid"] == 0
     assert math.isfinite(summary["last_update"]["td_loss"])
     assert math.isfinite(summary["last_update"]["q_mean"])
-    assert summary["q_init_info"] is not None
+    assert summary["last_update"]["q_mean"] > -500.0
+    assert "mean_flow_reward" in summary["last_update"]
 
     # 校验落盘检查点已还原未含训练塑形的原始权重与豁免阈值
     for ckpt_name in ("update-0001.pt", "checkpoint.pt"):
@@ -247,10 +250,12 @@ def test_grouting_group2_end_to_end_mini_train_and_eval(tmp_path: Path) -> None:
         assert "q_route_type_bias" in saved["model_state"]
         assert saved["model_state"]["q_route_type_bias"].shape == (5,)
         assert torch.isfinite(saved["model_state"]["q_route_type_bias"]).all()
+        assert "v_head.2.bias" in saved["model_state"]
         pol = load_any_policy(out_dir / ckpt_name, deterministic=True, device="cpu")
         assert pol.enable_path_bw_features is True
         assert pol.use_local_graph is True
         assert pol.q_net.enable_action_type_bias is True
+        assert pol.q_net.enable_dueling is True
 
     # 校验统一评估器可正常加载、触发 on_run_complete 双参数回调并零违例完赛
     cb_calls: list[tuple[int, int]] = []

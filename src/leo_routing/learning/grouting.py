@@ -243,8 +243,13 @@ class GRoutingTrainConfig:
     route_type_bias_init: tuple[float, ...] = (-3.5, 3.0, 2.0, -2.5, 0.5)
     cancel_bias_init: float = -2.5
     stable_epsilon_scale: float = 1.0
+    # 独立 RL 奖励口径与 Dueling 价值-优势解耦（消除全局团队回报终止悬崖与大基线回归干扰）
+    reward_mode: str = "team"
+    enable_dueling: bool = False
 
     def __post_init__(self) -> None:
+        if self.reward_mode not in ("team", "per_flow"):
+            raise ValueError("reward_mode 须为 team 或 per_flow")
         if not isinstance(self.checkpoint_updates, tuple):
             object.__setattr__(
                 self, "checkpoint_updates", tuple(int(x) for x in self.checkpoint_updates)
@@ -381,11 +386,13 @@ class GRoutingQNetwork(nn.Module):
         enable_action_type_bias: bool = False,
         route_type_bias_init: tuple[float, ...] = (-3.5, 3.0, 2.0, -2.5, 0.5),
         cancel_bias_init: float = -2.5,
+        enable_dueling: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
         self.enable_path_bw_features = bool(enable_path_bw_features)
         self.enable_action_type_bias = bool(enable_action_type_bias)
+        self.enable_dueling = bool(enable_dueling)
         self.encoder = LinkStateGNNEncoder(hidden_dim=hidden_dim, num_layers=num_layers)
         self.flow_proj = _mlp(HETERO_FLOW_DIM, hidden_dim, hidden_dim)
         path_in_dim = HETERO_PATH_DIM + hidden_dim + (
@@ -410,6 +417,15 @@ class GRoutingQNetwork(nn.Module):
             nn.LeakyReLU(0.1),
             nn.Linear(hidden_dim, 1),
         )
+        self.v_head: nn.Sequential | None = (
+            nn.Sequential(
+                nn.Linear(ctrl_in_dim, hidden_dim),
+                nn.LeakyReLU(0.1),
+                nn.Linear(hidden_dim, 1),
+            )
+            if self.enable_dueling
+            else None
+        )
         self.q_route_type_bias: nn.Parameter | None = (
             nn.Parameter(torch.tensor(tuple(float(x) for x in route_type_bias_init), dtype=torch.float32))
             if self.enable_action_type_bias
@@ -421,6 +437,23 @@ class GRoutingQNetwork(nn.Module):
                 self.q_keep_head[-1].bias.zero_()
                 self.q_route_head[-1].bias.zero_()
                 self.q_cancel_head[-1].bias.fill_(float(cancel_bias_init))
+
+    def _apply_dueling(
+        self,
+        v_val: torch.Tensor,
+        a_vec: torch.Tensor,
+        valid_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Dueling 合成 Q(s,a)=V(s)+(A(s,a)-mean_{a'∈V} A(s,a'))，使用零同步 masked mean。"""
+        if valid_mask is not None and valid_mask.numel() == a_vec.numel():
+            vm = valid_mask.to(device=a_vec.device, dtype=torch.bool)
+            wf = vm.to(dtype=a_vec.dtype)
+            cnt = wf.sum().clamp_min(1.0)
+            a_safe = torch.where(vm, a_vec, torch.zeros_like(a_vec))
+            a_mean = a_safe.sum() / cnt
+        else:
+            a_mean = a_vec.mean()
+        return v_val.reshape(()) + (a_vec - a_mean)
 
     def _global_edge_context(
         self, h_edge: torch.Tensor, graph: HeteroGraphInput, device: torch.device
@@ -461,6 +494,7 @@ class GRoutingQNetwork(nn.Module):
         *,
         path_bw_feats: torch.Tensor | None = None,
         flow_bw_ctx: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """为单张图内指定流计算 [KEEP, (可选 CANCEL), ROUTE...] 动作的 Q 值向量。"""
         device = next(self.parameters()).device
@@ -517,8 +551,13 @@ class GRoutingQNetwork(nn.Module):
                 )
                 regime = _own_flow_regime(has_srv, has_tar, is_exp, has_up)
                 q_routes = q_routes + self.q_route_type_bias[regime].to(dtype=q_routes.dtype)
-            return self._align_route_q_vec(q_keep, q_cancel, q_routes, p_slots, n_actions)
-        return self._align_route_q_vec(q_keep, q_cancel, None, None, n_actions)
+            q_vec = self._align_route_q_vec(q_keep, q_cancel, q_routes, p_slots, n_actions)
+        else:
+            q_vec = self._align_route_q_vec(q_keep, q_cancel, None, None, n_actions)
+        if self.enable_dueling and self.v_head is not None:
+            v_val = self.v_head(base_ctx).squeeze(-1)
+            return self._apply_dueling(v_val, q_vec, valid_mask)
+        return q_vec
 
     def q_values_batch(
         self,
@@ -554,9 +593,14 @@ class GRoutingQNetwork(nn.Module):
             f_bw_all = None
             base_all = torch.cat([h_flow_all[gf_tensor], edge_ctx_all], dim=-1)
 
-        # 单次合批计算全部样本的 KEEP / CANCEL Q 值，避免 256 次串行小 Linear 内核启动
+        # 单次合批计算全部样本的 KEEP / CANCEL（及 Dueling 状态价值 V）
         q_keep_all = self.q_keep_head(base_all).squeeze(-1)
         q_cancel_all = self.q_cancel_head(base_all).squeeze(-1)
+        v_all = (
+            self.v_head(base_all).squeeze(-1)
+            if (self.enable_dueling and self.v_head is not None)
+            else None
+        )
 
         # 在 CPU 上一次性解析每条样本目标流的路径索引与动作槽位，彻底消除循环内 CUDA host-sync
         owner_ref = p_owner_cpu if p_owner_cpu is not None else bg.path_owner_flow.detach().cpu()
@@ -651,6 +695,8 @@ class GRoutingQNetwork(nn.Module):
                 q_vec = self._align_route_q_vec(q_keep, q_cancel, q_r, slots_dev, n_actions)
             else:
                 q_vec = self._align_route_q_vec(q_keep, q_cancel, None, None, n_actions)
+            if v_all is not None:
+                q_vec = self._apply_dueling(v_all[i], q_vec, masks_dev[i])
             q_lists.append(q_vec)
             max_qs.append(q_vec.masked_fill(~masks_dev[i], -1e9).max())
         return q_lists, torch.stack(max_qs)
@@ -747,6 +793,7 @@ def _collect_dqn_transitions(
     skip_forced_transitions: bool = False,
     max_transitions_per_worker: int | None = None,
     stable_epsilon_scale: float = 1.0,
+    reward_mode: str = "team",
 ) -> tuple[list[DQNTransition], dict]:
     """在 CPU 环境上按物理掩码执行 ε-greedy 逐流采样并构造连续折扣转移。
 
@@ -762,6 +809,8 @@ def _collect_dqn_transitions(
     transitions: list[DQNTransition] = []
     compact = len(env.geometry.edges) > 500
     reward_sum = 0.0
+    flow_reward_sum = 0.0
+    flow_reward_count = 0
     total_cand = 0
     masked_cand = 0
     flow_steps = 0
@@ -958,12 +1007,13 @@ def _collect_dqn_transitions(
                     if exp_rng.random() < eff_eps:
                         act_idx = exp_rng.choice(valid_indices)
                     else:
-                        if enable_path_bw_features:
+                        if enable_path_bw_features or getattr(q_net, "enable_dueling", False):
                             q_vec = q_net.q_values_single(
                                 graph,
                                 f_idx,
                                 path_bw_feats=path_bw,
                                 flow_bw_ctx=flow_bw,
+                                valid_mask=mask if getattr(q_net, "enable_dueling", False) else None,
                             )
                         else:
                             q_vec = q_net.q_values_single(graph, f_idx)
@@ -1001,9 +1051,21 @@ def _collect_dqn_transitions(
             raw_cost_sum += w_c + i_c + l_c
             non_exempt_switch_penalty_sum += sw_c
             last_result_snapshot = result.snapshot
+            flow_rews = None
+            if reward_mode == "per_flow":
+                flow_rews = getattr(result, "flow_discounted_rewards", None)
+                if flow_rews is None:
+                    f_costs = getattr(result, "flow_costs", None)
+                    flow_rews = {k: -float(v) for k, v in f_costs.items()} if f_costs else None
             for fid_cur, rec in round_records.items():
                 g_r, fi_r, m_r, ai_r, pbw_r, fbw_r = rec
-                pending[fid_cur] = (g_r, fi_r, m_r, ai_r, rew, dur, pbw_r, fbw_r)
+                if reward_mode == "per_flow" and flow_rews is not None:
+                    rew_use = float(flow_rews.get(fid_cur, 0.0))
+                else:
+                    rew_use = rew
+                flow_reward_sum += rew_use
+                flow_reward_count += 1
+                pending[fid_cur] = (g_r, fi_r, m_r, ai_r, rew_use, dur, pbw_r, fbw_r)
 
         if pending and last_result_snapshot is not None:
             _close_exited_flows(last_result_snapshot.flows.keys())
@@ -1097,12 +1159,13 @@ def _collect_dqn_transitions(
                         )
                     if not pending:
                         break
-                    if enable_path_bw_features:
+                    if enable_path_bw_features or getattr(q_net, "enable_dueling", False):
                         q_vec = q_net.q_values_single(
                             graph,
                             f_idx,
                             path_bw_feats=path_bw,
                             flow_bw_ctx=flow_bw,
+                            valid_mask=mask if getattr(q_net, "enable_dueling", False) else None,
                         )
                     else:
                         q_vec = q_net.q_values_single(graph, f_idx)
@@ -1129,6 +1192,8 @@ def _collect_dqn_transitions(
     stats = {
         "mean_reward": reward_sum / max(events_done, 1),
         "reward_sum": reward_sum,
+        "mean_flow_reward": (flow_reward_sum / max(flow_reward_count, 1)) if flow_reward_count > 0 else 0.0,
+        "flow_reward_sum": flow_reward_sum,
         "events": events_done,
         "physical_s": float(env.time) - t0_env,
         "flow_steps": flow_steps,
@@ -1181,6 +1246,7 @@ def _dqn_worker_collect(args: tuple) -> tuple[list[DQNTransition], dict]:
         enable_action_type_bias=cfg.enable_action_type_bias,
         route_type_bias_init=cfg.route_type_bias_init,
         cancel_bias_init=cfg.cancel_bias_init,
+        enable_dueling=cfg.enable_dueling,
     ).to("cpu")
     net.load_state_dict(state_cpu)
     net.eval()
@@ -1201,6 +1267,7 @@ def _dqn_worker_collect(args: tuple) -> tuple[list[DQNTransition], dict]:
         skip_forced_transitions=cfg.skip_forced_transitions,
         max_transitions_per_worker=cfg.max_transitions_per_worker,
         stable_epsilon_scale=cfg.stable_epsilon_scale,
+        reward_mode=cfg.reward_mode,
     )
 
 
@@ -1342,6 +1409,7 @@ def _dqn_persistent_worker(
             enable_action_type_bias=cfg.enable_action_type_bias,
             route_type_bias_init=cfg.route_type_bias_init,
             cancel_bias_init=cfg.cancel_bias_init,
+            enable_dueling=cfg.enable_dueling,
         ).to("cpu")
         net.eval()
         order_rng = random.Random(base_order_seed)
@@ -1404,6 +1472,7 @@ def _dqn_persistent_worker(
                 skip_forced_transitions=cfg.skip_forced_transitions,
                 max_transitions_per_worker=cfg.max_transitions_per_worker,
                 stable_epsilon_scale=cfg.stable_epsilon_scale,
+                reward_mode=cfg.reward_mode,
             )
             conn.send(("ok", _transitions_to_ipc(trans), stats))
     except BaseException as exc:  # pragma: no cover
@@ -1551,6 +1620,22 @@ def _calibrate_q_steady_state_bias(
         return None
     reward_rate = float(total_reward_sum) / float(total_physical_s)
     target_q = reward_rate / float(discount_rate)
+    if q_net.enable_dueling and q_net.v_head is not None:
+        # Dueling 架构仅平移状态价值头 v_head，严格保持优势头的相对零均值结构
+        last_v = q_net.v_head[-1]
+        if getattr(last_v, "bias", None) is None:
+            return None
+        cur_mean = float(last_v.bias.detach().mean().item())
+        shift = target_q - cur_mean
+        with torch.no_grad():
+            last_v.bias.add_(shift)
+        target_net.load_state_dict(q_net.state_dict())
+        return {
+            "reward_rate": reward_rate,
+            "target_q0": target_q,
+            "cur_q0": cur_mean,
+            "shift": shift,
+        }
     heads = (q_net.q_keep_head[-1], q_net.q_cancel_head[-1], q_net.q_route_head[-1])
     if getattr(q_net.q_keep_head[-1], "bias", None) is None:
         return None
@@ -1622,6 +1707,7 @@ def train_grouting(
         enable_action_type_bias=config.enable_action_type_bias,
         route_type_bias_init=config.route_type_bias_init,
         cancel_bias_init=config.cancel_bias_init,
+        enable_dueling=config.enable_dueling,
     ).to(device)
     target_net = GRoutingQNetwork(
         hidden_dim=config.hidden_dim,
@@ -1630,6 +1716,7 @@ def train_grouting(
         enable_action_type_bias=config.enable_action_type_bias,
         route_type_bias_init=config.route_type_bias_init,
         cancel_bias_init=config.cancel_bias_init,
+        enable_dueling=config.enable_dueling,
     ).to(device)
     target_net.load_state_dict(q_net.state_dict())
     target_net.eval()
@@ -1662,6 +1749,7 @@ def train_grouting(
             enable_action_type_bias=config.enable_action_type_bias,
             route_type_bias_init=config.route_type_bias_init,
             cancel_bias_init=config.cancel_bias_init,
+            enable_dueling=config.enable_dueling,
         ).to("cpu")
         single_cpu_net.eval()
         single_order_rng = random.Random(config.order_seed)
@@ -1789,6 +1877,7 @@ def train_grouting(
                         skip_forced_transitions=config.skip_forced_transitions,
                         max_transitions_per_worker=config.max_transitions_per_worker,
                         stable_epsilon_scale=config.stable_epsilon_scale,
+                        reward_mode=config.reward_mode,
                     )
                     replay.extend(trans)
                     worker_stats.append(st)
@@ -1861,6 +1950,8 @@ def train_grouting(
                     "gradient_norm": (sum(gnorms) / len(gnorms)) if gnorms else 0.0,
                     "grad_updates": len(losses),
                     "mean_reward": sum(s["mean_reward"] for s in worker_stats) / len(worker_stats),
+                    "mean_flow_reward": sum(float(s.get("mean_flow_reward", 0.0)) for s in worker_stats)
+                    / len(worker_stats),
                     "reward_per_physical_s": batch_reward_sum / denom_s,
                     "batch_total_physical_s": batch_total_physical_s,
                     "cumulative_physical_s": cumulative_physical_s,
@@ -2082,6 +2173,7 @@ class LoadedGRoutingPolicy:
                     f_idx,
                     path_bw_feats=path_bw,
                     flow_bw_ctx=flow_bw,
+                    valid_mask=mask if getattr(self.q_net, "enable_dueling", False) else None,
                 )
                 masked_q = q_vec.masked_fill(~mask, -torch.inf)
                 act_idx = int(masked_q.argmax())
@@ -2150,6 +2242,7 @@ def load_grouting_policy(
         enable_action_type_bias=cfg.enable_action_type_bias,
         route_type_bias_init=cfg.route_type_bias_init,
         cancel_bias_init=cfg.cancel_bias_init,
+        enable_dueling=cfg.enable_dueling,
     ).to(target_dev)
     net.load_state_dict(saved["model_state"])
     return LoadedGRoutingPolicy(
