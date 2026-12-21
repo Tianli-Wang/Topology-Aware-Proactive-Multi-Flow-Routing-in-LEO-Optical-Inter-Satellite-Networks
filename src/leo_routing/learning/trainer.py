@@ -120,6 +120,8 @@ class TrainConfig:
     train_pat_start_weight_final: float | None = None
     # 冷建链塑形权重开始线性退火的训练进度比例（0.5 表示前半程维持初值、后半程线性退火至 final）
     train_pat_start_anneal_start_ratio: float = 0.5
+    # 冷建链塑形权重线性退火结束的训练进度比例（默认 1.0 保持旧行为；设为 0.5 等可提前结束退火，后半程保持终值常量）
+    train_pat_start_anneal_end_ratio: float = 1.0
     # 训练期切换塑形豁免阈值（秒）：对服务路径剩余寿命 ≤ 该阈值且未传完的流免除 switch 惩罚
     train_switch_exempt_proactive_s: float | None = None
     # Actor 解冻后线性学习率预热轮数与逐步衰减的 BC 锚定 KL 正则系数
@@ -303,6 +305,15 @@ class TrainConfig:
             or not (0.0 <= float(self.train_pat_start_anneal_start_ratio) <= 1.0)
         ):
             raise ValueError("train_pat_start_anneal_start_ratio 必须在 [0.0, 1.0] 内")
+        if (
+            isinstance(self.train_pat_start_anneal_end_ratio, bool)
+            or not isinstance(self.train_pat_start_anneal_end_ratio, (int, float))
+            or not math.isfinite(self.train_pat_start_anneal_end_ratio)
+            or not (0.0 <= float(self.train_pat_start_anneal_end_ratio) <= 1.0)
+        ):
+            raise ValueError("train_pat_start_anneal_end_ratio 必须在 [0.0, 1.0] 内")
+        if float(self.train_pat_start_anneal_end_ratio) < float(self.train_pat_start_anneal_start_ratio):
+            raise ValueError("train_pat_start_anneal_end_ratio 不能小于 train_pat_start_anneal_start_ratio")
         if (
             isinstance(self.actor_warmup_updates, bool)
             or not isinstance(self.actor_warmup_updates, int)

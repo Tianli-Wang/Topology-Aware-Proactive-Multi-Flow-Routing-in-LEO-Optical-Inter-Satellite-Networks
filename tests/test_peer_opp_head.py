@@ -848,6 +848,35 @@ def test_pat_annealing_schedule_and_hier_bias_init_passthrough():
     assert model.actor_hier_route_bias.detach().tolist() == pytest.approx([-3.5, 2.5, 2.0, -2.5])
 
 
+def test_pat_start_early_stop_anneal_schedule():
+    """验证捕获惩罚早停非零下限退火：25%–50% 线性退火，后 50% 保持终值常量，并拒绝非法区间。"""
+    from leo_routing.learning.parallel import scheduled_pat_start_weight
+    from leo_routing.learning.trainer import TrainConfig
+
+    cfg_early = TrainConfig(
+        updates=201,
+        train_pat_start_weight=0.20,
+        train_pat_start_weight_final=0.10,
+        train_pat_start_anneal_start_ratio=0.25,
+        train_pat_start_anneal_end_ratio=0.50,
+    )
+    assert scheduled_pat_start_weight(cfg_early, 0) == pytest.approx(0.20)
+    assert scheduled_pat_start_weight(cfg_early, 50) == pytest.approx(0.20)
+    assert scheduled_pat_start_weight(cfg_early, 75) == pytest.approx(0.15)
+    assert scheduled_pat_start_weight(cfg_early, 100) == pytest.approx(0.10)
+    assert scheduled_pat_start_weight(cfg_early, 150) == pytest.approx(0.10)
+    assert scheduled_pat_start_weight(cfg_early, 200) == pytest.approx(0.10)
+
+    with pytest.raises(ValueError):
+        TrainConfig(
+            train_pat_start_anneal_start_ratio=0.6,
+            train_pat_start_anneal_end_ratio=0.4,
+        )
+    for bad in (-0.1, 1.1, True, float("nan")):
+        with pytest.raises(ValueError):
+            TrainConfig(train_pat_start_anneal_end_ratio=bad)
+
+
 def test_wo_peer_msg_and_no_peer_head_zero_peer_leak():
     """验证关闭底层同伴消息 (wo_peer_msg) 与顶层同伴头后，同伴存在与否对 Actor 打分零泄漏。"""
     from leo_routing.experiment.phase3 import _build_mappo_config

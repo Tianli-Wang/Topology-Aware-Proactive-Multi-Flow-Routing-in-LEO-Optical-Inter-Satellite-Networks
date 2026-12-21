@@ -95,7 +95,8 @@ def scheduled_pat_start_weight(cfg: TrainConfig, batch_idx: int) -> float | None
     """计算第 batch_idx 轮（0-indexed）生效的冷建链 PAT 塑形权重。
 
     未设置 ``train_pat_start_weight`` 时返回 ``None``；未设置 ``train_pat_start_weight_final`` 时
-    全程保持常量；否则在进度超过 ``train_pat_start_anneal_start_ratio`` 后线性退火至目标终值。
+    全程保持常量；否则在进度区间 ``[start_ratio, end_ratio]`` 内线性退火至目标终值，
+    此后保持 ``final`` 常量以保证训练尾段奖励平稳。
     """
     if cfg.train_pat_start_weight is None:
         return None
@@ -108,10 +109,14 @@ def scheduled_pat_start_weight(cfg: TrainConfig, batch_idx: int) -> float | None
     if idx >= total:
         return w1
     start_ratio = float(cfg.train_pat_start_anneal_start_ratio)
+    end_ratio = float(cfg.train_pat_start_anneal_end_ratio)
     start_idx = start_ratio * float(total)
-    if float(idx) <= start_ratio * float(total) or start_idx >= float(total):
+    end_idx = end_ratio * float(total)
+    if float(idx) >= end_idx and start_idx < float(total):
+        return w1
+    if float(idx) <= start_idx or start_idx >= float(total):
         return w0
-    frac = min(1.0, max(0.0, (float(idx) - start_idx) / max(1e-12, float(total) - start_idx)))
+    frac = min(1.0, max(0.0, (float(idx) - start_idx) / max(1e-12, end_idx - start_idx)))
     return w0 + frac * (w1 - w0)
 
 

@@ -42,6 +42,7 @@ def build_hetbw_train_config(
     pat_start_weight: float = 0.15,
     pat_start_weight_final: float = 0.05,
     pat_anneal_start_ratio: float = 0.5,
+    pat_anneal_end_ratio: float = 1.0,
     hier_expiring_bias: float = 2.5,
     peer_opp_dim: int | None = None,
     enable_peer_opp_head: bool = True,
@@ -112,6 +113,7 @@ def build_hetbw_train_config(
             "train_pat_start_weight": float(pat_start_weight),
             "train_pat_start_weight_final": float(pat_start_weight_final),
             "train_pat_start_anneal_start_ratio": float(pat_anneal_start_ratio),
+            "train_pat_start_anneal_end_ratio": float(pat_anneal_end_ratio),
             "enable_critic_bw_head": resolved_critic_bw,
             "train_pat_exempt_proactive": resolved_pat_exempt,
             "peer_opp_bw_prior_scale": float(peer_opp_bw_prior_scale),
@@ -179,6 +181,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--pat-start-weight", type=float, default=0.15)
     parser.add_argument("--pat-start-weight-final", type=float, default=0.05)
     parser.add_argument("--pat-anneal-start-ratio", type=float, default=0.5)
+    parser.add_argument("--pat-anneal-end-ratio", type=float, default=1.0)
     parser.add_argument("--hier-expiring-bias", type=float, default=2.5)
     parser.add_argument("--peer-opp-dim", type=int, default=None, help="覆写同伴特征维度（均质=8，异构=12）")
     parser.add_argument("--no-peer-opp-head", action="store_true", help="关闭顶层同伴机会成本残差头")
@@ -272,6 +275,7 @@ def main(argv: list[str] | None = None) -> None:
         pat_start_weight=args.pat_start_weight,
         pat_start_weight_final=args.pat_start_weight_final,
         pat_anneal_start_ratio=args.pat_anneal_start_ratio,
+        pat_anneal_end_ratio=args.pat_anneal_end_ratio,
         hier_expiring_bias=args.hier_expiring_bias,
         peer_opp_dim=args.peer_opp_dim,
         enable_peer_opp_head=enable_peer_head,
@@ -307,7 +311,8 @@ def main(argv: list[str] | None = None) -> None:
         f"coop_hier={bool(args.coop_hier_gating)} hier_bias={eff_hier_bias} "
         f"lr={eff_lr} peer_lr_scale={eff_peer_lr} critic_bw={eff_critic_bw} pat_exempt_proactive={eff_pat_ex} "
         f"bw_prior={eff_bw_prior} ablate_peer_cols={eff_abl_cols} "
-        f"pat={args.pat_start_weight}->{args.pat_start_weight_final}@{args.pat_anneal_start_ratio} "
+        f"pat={args.pat_start_weight}->{args.pat_start_weight_final}@{args.pat_anneal_start_ratio}..{args.pat_anneal_end_ratio} "
+        f"switch={args.switch_weight} "
         f"peer_head={enable_peer_head} ablate_share={ablate_share} ablate_port={ablate_port} "
         f"ckpts={ckpts} config={args.output_config}",
         flush=True,

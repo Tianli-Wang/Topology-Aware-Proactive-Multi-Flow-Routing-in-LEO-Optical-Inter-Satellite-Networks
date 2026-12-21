@@ -555,9 +555,14 @@ class RoutingEnv:
         return min(float(flow.rate), float(bn))
 
     def _is_necessary_proactive_switch(self, flow: Flow) -> bool:
-        """判定当前在服流是否因服务路径濒临几何失效且余量不足而必须主动预切。"""
+        """判定当前在服流是否因服务路径濒临几何失效且余量不足而必须发起首次主动预切。
+
+        仅对尚未存在在建目标（`flow.target_path is None`）的临期在服流免除切换与
+        冷建链惩罚；一旦已经发起预切建链，半路变卦改换目标路径必须照常计费，
+        避免慢捕获工况下反复撤换目标引发高频抖动。
+        """
         thresh = self.config.switch_shaping_exempt_proactive_s
-        if thresh is None or flow.service_path is None:
+        if thresh is None or flow.service_path is None or flow.target_path is not None:
             return False
         min_life = min(
             (self.geometry.lifetime(e, self.time, self.config.lookahead) for e in flow.service_path),
