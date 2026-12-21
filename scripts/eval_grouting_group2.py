@@ -153,13 +153,9 @@ def _summarize_method(rows: list[dict], method_name: str) -> dict:
 
 
 def _progress_printer(prefix: str, total: int):
-    def _cb(done: int, tot: int, row: dict) -> None:
-        print(
-            f"[{done}/{tot}] {prefix} | {row.get('method')} s={row.get('seed')} "
-            f"cost={float(row.get(COST_COL, 0.0)):.3f} "
-            f"sw={row.get('switches')} inv={row.get('invalid')}",
-            flush=True,
-        )
+    """返回适配 `evaluate_methods_parallel(..., on_run_complete=...)` 的双参数进度回调。"""
+    def _cb(done: int, tot: int) -> None:
+        print(f"[{done}/{tot}] {prefix} 已完成", flush=True)
     return _cb
 
 
@@ -213,7 +209,8 @@ def main() -> None:
         max_steps=int(args.max_steps),
         order_seeds=[ORDER_SEED],
         num_workers=int(args.workers),
-        on_progress=_progress_printer("val", val_total),
+        show_progress=True,
+        on_run_complete=_progress_printer("val", val_total),
     )
     write_eval_outputs(val_rep, val_dir)
     val_rows = val_rep["runs"]
@@ -300,7 +297,8 @@ def main() -> None:
         max_steps=int(args.max_steps),
         order_seeds=[ORDER_SEED],
         num_workers=int(args.workers),
-        on_progress=_progress_printer("test", test_total),
+        show_progress=True,
+        on_run_complete=_progress_printer("test", test_total),
     )
     write_eval_outputs(test_rep, test_dir)
     test_rows = test_rep["runs"]

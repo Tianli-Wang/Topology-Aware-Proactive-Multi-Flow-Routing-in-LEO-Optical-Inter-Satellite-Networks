@@ -252,7 +252,8 @@ def test_grouting_group2_end_to_end_mini_train_and_eval(tmp_path: Path) -> None:
         assert pol.use_local_graph is True
         assert pol.q_net.enable_action_type_bias is True
 
-    # 校验统一评估器可正常加载并零违例完赛
+    # 校验统一评估器可正常加载、触发 on_run_complete 双参数回调并零违例完赛
+    cb_calls: list[tuple[int, int]] = []
     eval_rep = evaluate_methods_parallel(
         raw_cfg,
         {
@@ -264,7 +265,9 @@ def test_grouting_group2_end_to_end_mini_train_and_eval(tmp_path: Path) -> None:
         max_steps=200,
         order_seeds=[17],
         num_workers=2,
+        on_run_complete=lambda done, tot: cb_calls.append((done, tot)),
     )
     assert len(eval_rep["runs"]) == 4
+    assert len(cb_calls) == 4 and cb_calls[-1] == (4, 4)
     assert all(int(r["invalid"]) == 0 for r in eval_rep["runs"])
     assert all(not r["hit_max_steps"] for r in eval_rep["runs"])
