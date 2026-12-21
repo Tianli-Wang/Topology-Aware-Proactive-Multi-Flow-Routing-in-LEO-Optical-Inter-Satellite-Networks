@@ -41,6 +41,7 @@ from .graph import (
 from .hetero_model import _mlp, _scatter_mean
 from .parallel import (
     ParallelRolloutPool,
+    _raise_nofile_limit,
     _restore_unshaped_weights,
     _warmup_env_with_btrdr,
     apply_training_shaping_weights,
@@ -1070,6 +1071,106 @@ def _dqn_worker_collect(args: tuple) -> tuple[list[DQNTransition], dict]:
     )
 
 
+def _graph_tensors_to_numpy(graph: HeteroGraphInput | None) -> HeteroGraphInput | None:
+    """将 HeteroGraphInput 中的全部张量字段转为纯 NumPy 数组，消除跨进程 /dev/shm 与 DupFd 开销。"""
+    if graph is None:
+        return None
+    updates = {}
+    for k, v in graph.__dict__.items():
+        if isinstance(v, torch.Tensor):
+            updates[k] = v.detach().cpu().numpy()
+    return replace(graph, **updates) if updates else graph
+
+
+def _graph_numpy_to_tensors(graph: HeteroGraphInput | None) -> HeteroGraphInput | None:
+    """将 _graph_tensors_to_numpy 输出的图对象零拷贝还原为 CPU PyTorch 张量。"""
+    if graph is None:
+        return None
+    import numpy as np
+
+    updates = {}
+    for k, v in graph.__dict__.items():
+        if isinstance(v, np.ndarray):
+            updates[k] = torch.from_numpy(v)
+    return replace(graph, **updates) if updates else graph
+
+
+def _transitions_to_ipc(trans: list[DQNTransition]) -> list[DQNTransition]:
+    """将一批 DQNTransition 的全部张量字段转为纯 NumPy，供 64 进程 Pipe 无句柄回传。"""
+    out: list[DQNTransition] = []
+    for t in trans:
+        out.append(
+            DQNTransition(
+                graph=_graph_tensors_to_numpy(t.graph),  # type: ignore[arg-type]
+                flow_index=t.flow_index,
+                mask=t.mask.detach().cpu().numpy(),  # type: ignore[arg-type]
+                action_index=t.action_index,
+                reward=t.reward,
+                duration_s=t.duration_s,
+                next_graph=_graph_tensors_to_numpy(t.next_graph),
+                next_flow_index=t.next_flow_index,
+                next_mask=None if t.next_mask is None else t.next_mask.detach().cpu().numpy(),  # type: ignore[arg-type]
+                path_bw_feats=None if t.path_bw_feats is None else t.path_bw_feats.detach().cpu().numpy(),  # type: ignore[arg-type]
+                flow_bw_ctx=None if t.flow_bw_ctx is None else t.flow_bw_ctx.detach().cpu().numpy(),  # type: ignore[arg-type]
+                next_path_bw_feats=None if t.next_path_bw_feats is None else t.next_path_bw_feats.detach().cpu().numpy(),  # type: ignore[arg-type]
+                next_flow_bw_ctx=None if t.next_flow_bw_ctx is None else t.next_flow_bw_ctx.detach().cpu().numpy(),  # type: ignore[arg-type]
+            )
+        )
+    return out
+
+
+def _transitions_from_ipc(trans: list[DQNTransition]) -> list[DQNTransition]:
+    """在主进程侧将 Pipe 接收的 NumPy 转移样本零拷贝还原为 CPU PyTorch 张量。"""
+    out: list[DQNTransition] = []
+    for t in trans:
+        out.append(
+            DQNTransition(
+                graph=_graph_numpy_to_tensors(t.graph),  # type: ignore[arg-type]
+                flow_index=t.flow_index,
+                mask=torch.from_numpy(t.mask) if not isinstance(t.mask, torch.Tensor) else t.mask,
+                action_index=t.action_index,
+                reward=t.reward,
+                duration_s=t.duration_s,
+                next_graph=_graph_numpy_to_tensors(t.next_graph),
+                next_flow_index=t.next_flow_index,
+                next_mask=(
+                    None
+                    if t.next_mask is None
+                    else (torch.from_numpy(t.next_mask) if not isinstance(t.next_mask, torch.Tensor) else t.next_mask)
+                ),
+                path_bw_feats=(
+                    None
+                    if t.path_bw_feats is None
+                    else (torch.from_numpy(t.path_bw_feats) if not isinstance(t.path_bw_feats, torch.Tensor) else t.path_bw_feats)
+                ),
+                flow_bw_ctx=(
+                    None
+                    if t.flow_bw_ctx is None
+                    else (torch.from_numpy(t.flow_bw_ctx) if not isinstance(t.flow_bw_ctx, torch.Tensor) else t.flow_bw_ctx)
+                ),
+                next_path_bw_feats=(
+                    None
+                    if t.next_path_bw_feats is None
+                    else (
+                        torch.from_numpy(t.next_path_bw_feats)
+                        if not isinstance(t.next_path_bw_feats, torch.Tensor)
+                        else t.next_path_bw_feats
+                    )
+                ),
+                next_flow_bw_ctx=(
+                    None
+                    if t.next_flow_bw_ctx is None
+                    else (
+                        torch.from_numpy(t.next_flow_bw_ctx)
+                        if not isinstance(t.next_flow_bw_ctx, torch.Tensor)
+                        else t.next_flow_bw_ctx
+                    )
+                ),
+            )
+        )
+    return out
+
+
 def _dqn_persistent_worker(
     conn,
     raw_config: dict,
@@ -1146,6 +1247,9 @@ def _dqn_persistent_worker(
                     weights=replace(env.config.weights, pat_start=cur_pat_w),
                 )
 
+            # 兼容 NumPy 零 fd 权重字典与原生 PyTorch state_dict
+            if state_cpu and not isinstance(next(iter(state_cpu.values())), torch.Tensor):
+                state_cpu = {k: torch.from_numpy(v) for k, v in state_cpu.items()}
             net.load_state_dict(state_cpu)
             trans, stats = _collect_dqn_transitions(
                 env,
@@ -1164,7 +1268,7 @@ def _dqn_persistent_worker(
                 skip_forced_transitions=cfg.skip_forced_transitions,
                 max_transitions_per_worker=cfg.max_transitions_per_worker,
             )
-            conn.send(("ok", trans, stats))
+            conn.send(("ok", _transitions_to_ipc(trans), stats))
     except BaseException as exc:  # pragma: no cover
         conn.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
@@ -1423,6 +1527,8 @@ def train_grouting(
     t_start = perf_counter()
     try:
         if num_workers > 1:
+            # 提前抬高父进程 fd 上限（Pipe 与共享表），图与权重均走纯 NumPy 零句柄序列化
+            _raise_nofile_limit()
             from leo_routing.scenario.mega_constellation import SharedWalkerGeometryTable
 
             # 多进程下由主进程统一构建只读星座共享内存表，子进程按起始偏移切片零拷贝挂载
@@ -1536,13 +1642,15 @@ def train_grouting(
                     replay.extend(trans)
                     worker_stats.append(st)
                 else:
+                    # 权重转为纯 NumPy 数组下发，避免为 64 个进程重复创建 PyTorch 共享内存句柄
+                    state_np = {k: v.numpy() for k, v in state_cpu.items()}
                     for conn in conns:
-                        conn.send((state_cpu, config.rollout_steps, epsilon, cur_pat_w, do_reset))
+                        conn.send((state_np, config.rollout_steps, epsilon, cur_pat_w, do_reset))
                     for wid, conn in enumerate(conns):
                         reply = conn.recv()
                         if not isinstance(reply, tuple) or reply[0] != "ok":
                             raise RuntimeError(f"GRouting 工作进程 {wid} 失败：{reply}")
-                        replay.extend(reply[1])
+                        replay.extend(_transitions_from_ipc(reply[1]))
                         worker_stats.append(reply[2])
                 t_collect = perf_counter() - t0
 
