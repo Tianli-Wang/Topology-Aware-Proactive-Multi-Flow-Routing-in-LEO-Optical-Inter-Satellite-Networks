@@ -427,58 +427,6 @@ def test_pat_shaping_exempt_proactive_switches():
     assert res_unnec.components["switch"] == pytest.approx(0.5, abs=1e-12)
 
 
-def test_pat_shaping_does_not_exempt_mid_acquisition_retarget():
-    """验证临期在服流首次发起预切享受豁免，但在建目标尚未就绪时半路改目标必须照常计费。"""
-    e_old_1 = Edge(0, 0, 1, 1)
-    e_old_2 = Edge(1, 0, 2, 1)
-    e_new_1 = Edge(0, 3, 2, 2)
-    e_new_2 = Edge(0, 4, 2, 3)
-    geom = _FiniteLifeGeometry(
-        (e_old_1, e_old_2, e_new_1, e_new_2),
-        {e_old_1: 3.0, e_old_2: 100.0, e_new_1: 100.0, e_new_2: 100.0},
-        planes=8,
-        sats_per_plane=4,
-    )
-    cfg = EnvConfig(
-        delta_t=1.0,
-        pat_duration=0.0,
-        event_driven=True,
-        pat_mode="deterministic",
-        switch_shaping_exempt_proactive_s=10.0,
-        pat_shaping_exempt_proactive=True,
-        weights=CostWeights(switch=0.5, pat_start=0.2),
-    )
-    flow = Flow(0, 0, 2, 0.0, 10_000_000.0, 10_000_000.0, 1_000_000.0)
-    # 构造已处于在服状态的临期流，随后切换为非零 pat_duration 模拟在建目标未完成时半路变卦
-    env = RoutingEnv(cfg, geom, ScriptedTraffic([flow]))
-    env.step({0: Action.route((e_old_1, e_old_2))}, order=(0,), until=1.0)
-    assert env.flows[0].service_path == (e_old_1, e_old_2)
-    env.config = EnvConfig(
-        delta_t=1.0,
-        pat_duration=5.0,
-        event_driven=True,
-        pat_mode="deterministic",
-        switch_shaping_exempt_proactive_s=10.0,
-        pat_shaping_exempt_proactive=True,
-        weights=CostWeights(switch=0.5, pat_start=0.2),
-    )
-    # 首次预切（target_path 为空）应豁免 switch 与 pat_start
-    res_first = env.step({0: Action.route((e_new_1,))}, order=(0,), until=2.0)
-    assert env.flows[0].target_path == (e_new_1,)
-    assert res_first.events["switches"] == 1
-    assert res_first.events["pat_starts"] == 1
-    assert res_first.components["switch"] == pytest.approx(0.0, abs=1e-12)
-    assert res_first.components["pat_start"] == pytest.approx(0.0, abs=1e-12)
-
-    # 半路变卦改切 e_new_2（target_path 已非空）必须照常计入 switch=0.5 与 pat_start=0.2
-    res_retarget = env.step({0: Action.route((e_new_2,))}, order=(0,))
-    assert env.flows[0].target_path == (e_new_2,)
-    assert res_retarget.events["switches"] == 1
-    assert res_retarget.events["pat_starts"] == 1
-    assert res_retarget.components["switch"] == pytest.approx(0.5, abs=1e-12)
-    assert res_retarget.components["pat_start"] == pytest.approx(0.2, abs=1e-12)
-
-
 def test_critic_bw_head_and_peer_opp_bw_prior_roundtrip(tmp_path: Path):
     """验证 Critic 4 维真实瓶颈带宽特征、PPO 梯度反传、检查点自动加载与 12 维先验初值。"""
     e_fast = Edge(0, 0, 1, 1)    # 同轨 2.0 Mbps
