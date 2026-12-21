@@ -513,6 +513,31 @@ def test_retarget_charge_viable_target_distinguishes_churn_from_rescue():
     assert res_shared.components["pat_start"] == pytest.approx(0.0, abs=1e-12)
 
 
+def test_train_pat_dwell_scale_range_validation_and_sampling():
+    """方案 C 单元测试：验证扫描驻留时长随机化区间校验与确定性无副作用采样。"""
+    from leo_routing.core.pat import FOUPATConfig
+    from leo_routing.learning.parallel import _sample_pat_dwell_scaled_raw
+    from leo_routing.learning.trainer import TrainConfig
+
+    cfg_ok = TrainConfig(train_pat_dwell_scale_range=[0.8, 1.8])  # type: ignore[arg-type]
+    assert cfg_ok.train_pat_dwell_scale_range == (0.8, 1.8)
+    for bad in ([0.0, 1.0], [-0.5, 1.0], [1.5, 1.0], [0.8], [0.8, True], [0.8, float("inf")]):
+        with pytest.raises(ValueError):
+            TrainConfig(train_pat_dwell_scale_range=bad)  # type: ignore[arg-type]
+
+    base_dwell = FOUPATConfig().dwell_s
+    raw = {"environment": {"pat_mode": "fou"}}
+    assert _sample_pat_dwell_scaled_raw(raw, None, 123) is raw
+
+    sampled_a = _sample_pat_dwell_scaled_raw(raw, (0.8, 1.8), 123)
+    sampled_b = _sample_pat_dwell_scaled_raw(raw, (0.8, 1.8), 123)
+    assert sampled_a is not raw
+    assert "fou_pat" not in raw["environment"]
+    dwell_a = sampled_a["environment"]["fou_pat"]["dwell_s"]
+    assert dwell_a == pytest.approx(sampled_b["environment"]["fou_pat"]["dwell_s"], abs=1e-12)
+    assert 0.8 * base_dwell <= dwell_a <= 1.8 * base_dwell
+
+
 def test_critic_bw_head_and_peer_opp_bw_prior_roundtrip(tmp_path: Path):
     """验证 Critic 4 维真实瓶颈带宽特征、PPO 梯度反传、检查点自动加载与 12 维先验初值。"""
     e_fast = Edge(0, 0, 1, 1)    # 同轨 2.0 Mbps

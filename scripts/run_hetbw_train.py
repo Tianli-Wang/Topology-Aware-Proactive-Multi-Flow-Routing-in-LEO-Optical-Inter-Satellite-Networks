@@ -59,6 +59,7 @@ def build_hetbw_train_config(
     hier_bw_upgrade_bias: float = 0.5,
     hier_peer_unblock_bias: float = -1.0,
     retarget_charge_viable_target: bool = False,
+    pat_dwell_scale_range: tuple[float, float] | None = None,
     init_checkpoint: Path | None = None,
     critic_lr: float | None = None,
     critic_warmup_updates: int = 4,
@@ -124,6 +125,11 @@ def build_hetbw_train_config(
             "enable_critic_bw_head": resolved_critic_bw,
             "train_pat_exempt_proactive": resolved_pat_exempt,
             "train_retarget_charge_viable_target": bool(retarget_charge_viable_target),
+            "train_pat_dwell_scale_range": (
+                [float(pat_dwell_scale_range[0]), float(pat_dwell_scale_range[1])]
+                if pat_dwell_scale_range is not None
+                else None
+            ),
             "peer_opp_bw_prior_scale": float(peer_opp_bw_prior_scale),
             "actor_peer_head_lr_scale": float(peer_head_lr_scale),
             "ablate_peer_opp_peer_cols": bool(ablate_peer_opp_peer_cols),
@@ -256,6 +262,14 @@ def main(argv: list[str] | None = None) -> None:
         help="方案 A：仅对原在建目标健康且因果预计按期就绪、却仍改切冷链的临期重选取消豁免",
     )
     parser.add_argument(
+        "--pat-dwell-scale-range",
+        type=float,
+        nargs=2,
+        default=None,
+        metavar=("LOW", "HIGH"),
+        help="方案 C：训练期 FOU 扫描驻留时长随机化倍率区间（如 0.8 1.8）",
+    )
+    parser.add_argument(
         "--init-checkpoint",
         type=Path,
         default=None,
@@ -317,6 +331,11 @@ def main(argv: list[str] | None = None) -> None:
         hier_bw_upgrade_bias=args.hier_bw_upgrade_bias,
         hier_peer_unblock_bias=args.hier_peer_unblock_bias,
         retarget_charge_viable_target=bool(args.retarget_charge_viable_target),
+        pat_dwell_scale_range=(
+            (float(args.pat_dwell_scale_range[0]), float(args.pat_dwell_scale_range[1]))
+            if args.pat_dwell_scale_range is not None
+            else None
+        ),
         init_checkpoint=args.init_checkpoint,
         critic_lr=args.critic_lr,
         critic_warmup_updates=args.critic_warmup_updates,
@@ -345,6 +364,7 @@ def main(argv: list[str] | None = None) -> None:
         f"pat={args.pat_start_weight}->{args.pat_start_weight_final}@{args.pat_anneal_start_ratio}..{args.pat_anneal_end_ratio} "
         f"switch={args.switch_weight} "
         f"retarget_charge={bool(args.retarget_charge_viable_target)} "
+        f"pat_dwell_range={args.pat_dwell_scale_range} "
         f"init_ckpt={args.init_checkpoint} "
         f"peer_head={enable_peer_head} ablate_share={ablate_share} ablate_port={ablate_port} "
         f"ckpts={ckpts} config={args.output_config}",

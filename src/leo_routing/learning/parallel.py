@@ -120,6 +120,30 @@ def scheduled_pat_start_weight(cfg: TrainConfig, batch_idx: int) -> float | None
     return w0 + frac * (w1 - w0)
 
 
+def _sample_pat_dwell_scaled_raw(
+    raw_config: dict,
+    scale_range: tuple[float, float] | None,
+    sample_seed: int,
+) -> dict:
+    """方案 C：按确定性种子在指定倍率区间内缩放训练环境的 FOU 扫描驻留时长（不改动原配置）。"""
+    if scale_range is None:
+        return raw_config
+    from leo_routing.core.pat import FOUPATConfig
+
+    lo, hi = float(scale_range[0]), float(scale_range[1])
+    mult = random.Random(int(sample_seed) * 2654435761 + 17).uniform(lo, hi)
+    cfg_copy = deepcopy(raw_config)
+    env_cfg = dict(cfg_copy.get("environment") or {})
+    fou_pat = dict(env_cfg.get("fou_pat") or {})
+    base_dwell = float(fou_pat.get("dwell_s", FOUPATConfig().dwell_s))
+    fou_pat["dwell_s"] = base_dwell * mult
+    # 在构建仿真环境前先校验物理参数合法性
+    FOUPATConfig(**fou_pat)
+    env_cfg["fou_pat"] = fou_pat
+    cfg_copy["environment"] = env_cfg
+    return cfg_copy
+
+
 def apply_training_shaping_weights(
     raw_config: dict,
     *,
@@ -1295,7 +1319,7 @@ def _rollout_worker_loop(
         torch.manual_seed(worker_seed)
         env = build_env_from_raw(
             worker_seed,
-            raw_config,
+            _sample_pat_dwell_scaled_raw(raw_config, cfg.train_pat_dwell_scale_range, worker_seed),
             start_time_offset_s=worker_id * phase_stride_s,
             shared_table_spec=shared_table_spec,
         )
@@ -1384,7 +1408,7 @@ def _rollout_worker_loop(
                 cur_order_seed = worker_order_seed + reset_epoch * 100_003
                 env = build_env_from_raw(
                     cur_seed,
-                    raw_config,
+                    _sample_pat_dwell_scaled_raw(raw_config, cfg.train_pat_dwell_scale_range, cur_seed),
                     start_time_offset_s=worker_id * phase_stride_s,
                     shared_table_spec=shared_table_spec,
                 )
@@ -1614,7 +1638,10 @@ class ParallelRolloutPool:
         self._single_reset_epoch = 0
 
         if self.num_workers == 1:
-            self._single_env = build_env_from_raw(config.seed, self.raw_config)
+            self._single_env = build_env_from_raw(
+                config.seed,
+                _sample_pat_dwell_scaled_raw(self.raw_config, config.train_pat_dwell_scale_range, config.seed),
+            )
             if not self._single_env.config.event_driven:
                 raise ValueError("逐流异构图 MAPPO 训练需要启用 event_driven")
             _warmup_env_with_btrdr(
@@ -1833,7 +1860,10 @@ class ParallelRolloutPool:
                     self._single_env.geometry.close()
                 cur_seed = self.config.seed + self._single_reset_epoch * 100_003
                 cur_order_seed = self.config.order_seed + self._single_reset_epoch * 100_003
-                self._single_env = build_env_from_raw(cur_seed, self.raw_config)
+                self._single_env = build_env_from_raw(
+                    cur_seed,
+                    _sample_pat_dwell_scaled_raw(self.raw_config, self.config.train_pat_dwell_scale_range, cur_seed),
+                )
                 _warmup_env_with_btrdr(
                     self._single_env,
                     self.config.warmup_seconds,

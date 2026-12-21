@@ -196,6 +196,8 @@ class TrainConfig:
     train_pat_exempt_proactive: bool = False
     # 方案 A：仅对“原在建目标健康且预计按期就绪、却仍改切冷链”的临期重选动作取消豁免
     train_retarget_charge_viable_target: bool = False
+    # 方案 C：训练期 FOU 扫描驻留时长随机化倍率区间 (low, high)；None 表示保持 1.0× 不变
+    train_pat_dwell_scale_range: tuple[float, float] | None = None
     # Wave 3 调优：12 维同伴残差头独立学习率倍率，以及仅清空同伴维度、保留自身带宽的公平消融开关
     actor_peer_head_lr_scale: float = 1.0
     ablate_peer_opp_peer_cols: bool = False
@@ -446,6 +448,24 @@ class TrainConfig:
             raise ValueError("train_pat_exempt_proactive 必须是布尔值")
         if not isinstance(self.train_retarget_charge_viable_target, bool):
             raise ValueError("train_retarget_charge_viable_target 必须是布尔值")
+        if self.train_pat_dwell_scale_range is not None:
+            if (
+                not isinstance(self.train_pat_dwell_scale_range, (tuple, list))
+                or len(self.train_pat_dwell_scale_range) != 2
+            ):
+                raise ValueError("train_pat_dwell_scale_range 必须是 None 或长度为 2 的正数区间")
+            lo_raw, hi_raw = self.train_pat_dwell_scale_range
+            if (
+                isinstance(lo_raw, bool)
+                or isinstance(hi_raw, bool)
+                or not isinstance(lo_raw, (int, float))
+                or not isinstance(hi_raw, (int, float))
+            ):
+                raise ValueError("train_pat_dwell_scale_range 端点必须是有限正实数")
+            lo, hi = float(lo_raw), float(hi_raw)
+            if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 < lo <= hi):
+                raise ValueError("train_pat_dwell_scale_range 须满足 0 < low <= high 且为有限数")
+            object.__setattr__(self, "train_pat_dwell_scale_range", (lo, hi))
         if (
             isinstance(self.actor_peer_head_lr_scale, bool)
             or not isinstance(self.actor_peer_head_lr_scale, (int, float))
