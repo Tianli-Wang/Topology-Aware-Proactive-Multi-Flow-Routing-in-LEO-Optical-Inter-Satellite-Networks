@@ -3,42 +3,42 @@
 A faster path can shorten the focal transfer while delaying several others. We first define a bandwidth-aware control that can upgrade early. We then derive a decision boundary under random acquisition and release. Finally, we relate the total cost difference between two rules to the decisions at which they disagree, allowing all subsequent reservations to change.
 
 \subsection{A Greedy Control With Early Upgrades}
-Write $R_s=R_i(S_i)$, $R_p=R_i(p)$, $L_s=L_{S_i}$, and $B=b_i/R_s$ for a served flow with no pending target. The original BTRDR-BW rule considers a replacement only if $L_s\le5$~s and $B>L_s$. In states where it would keep, we additionally consider feasible paths with $R_p>1.01R_s$, $P_p>0$, and $\widehat R_p<L_p$. Let $u_p=\min\{\widehat R_p,L_s\}$. If $B\le u_p$, the old path can finish within the overlap, so set $G_p=0$. Otherwise, it delivers $R_s u_p$ bits during the projected overlap, giving a predicted saving in seconds of
+Write $R_s=R_i(S_i)$, $R_p=R_i(p)$, $L_s=L_{S_i}$, and $T_s=b_i/R_s$ for a served flow with no pending target. The original BTRDR-BW rule considers a replacement only if $L_s\le5$~s and $T_s>L_s$. In states where it would keep, we additionally consider feasible paths with $R_p>1.01R_s$, $P_p>0$, and $\widehat R_p<L_p$. Let $\tau_{{\rm ov},p}=\min\{\widehat R_p,L_s\}$. If $T_s\le \tau_{{\rm ov},p}$, the old path can finish within the overlap, so set $G_p=0$. Otherwise, it delivers $R_s \tau_{{\rm ov},p}$ bits during the projected overlap, giving a predicted saving in seconds of
 \begin{equation}
- G_p=B-\widehat R_p-\frac{b_i-R_s u_p}{R_p}.
+ G_p=T_s-\widehat R_p-\frac{b_i-R_s \tau_{{\rm ov},p}}{R_p}.
  \label{eq:upgrade}
 \end{equation}
-We take the first maximizer in candidate order only if its saving strictly exceeds $g\ge0$. Initial admission, pending targets, and the original expiry rule are unchanged. If $B>L_s$, the reference $B$ extrapolates the serving rate beyond contact. Equation~\eqref{eq:upgrade} is then a local projection.
+We take the first maximizer in candidate order only if its saving strictly exceeds $\delta_{\mathrm{up}}\ge0$. Initial admission, pending targets, and the original expiry rule are unchanged. If $T_s>L_s$, the reference $T_s$ extrapolates the serving rate beyond contact. Equation~\eqref{eq:upgrade} is then a local projection.
 
 \subsection{Random Acquisition and the Cost to Waiting Peers}
-Consider one upgrade in a window long enough to finish the affected transfers. Assume $B\le\min\{L_s,L_p\}$, constant rates and per-second transmission costs $k_s,k_p$ from \eqref{eq:cost}, and no further change to the focal path except the proposed cutover. Let $X$ be its potential readiness time, with $X=\infty$ on failure. For $0\le t\le L_p$, $\Pr(X\le t)=F_p(t)$ from \eqref{eq:prob}. Write $\rho=R_s/R_p<1$.
+Consider one upgrade in a window long enough to finish the affected transfers. Assume $T_s\le\min\{L_s,L_p\}$, constant rates and per-second transmission costs $k_s,k_p$ from \eqref{eq:cost}, and no further change to the focal path except the proposed cutover. Let $X$ be its potential readiness time, with $X=\infty$ on failure. For $0\le t\le L_p$, $\Pr(X\le t)=F_p(t)$ from \eqref{eq:prob}. Write $\varrho_p=R_s/R_p<1$.
 
 Consider $m$ peers awaiting first service. For peer $j$, all paths blocked by this reservation remain unavailable until $U_j$. Peer $j$ can wait for release or irrevocably start a surviving alternative with extra setup time $d_j^0=a'_j(p)-a_j\ge0$. It knows the release law but observes only whether release has occurred. This is a continuous rent-or-buy decision \cite{timeout}. Waiting costs one second per second elapsed, whereas the detour incurs a fixed extra time. Assume fixed setup durations, no competition among these peers, and identical integrated costs after their admission under either option. Keeping the old path leaves the original fastest setups available immediately. After release they are again available with the same setup durations. All other transfers incur the same costs under both plans. Release times are bounded. They can depend on $X$ and each other, but are unaffected by the peers' choices.
 
 \emph{Theorem 1 (stochastic upgrade boundary).}
 Let $\overline F_j^U(t)=\Pr(U_j>t)$ and define
 \begin{align}
- A_p&=\int_0^B F_p(t)\,dt,\label{eq:area}\\
+ A_p&=\int_0^{T_s} F_p(t)\,dt,\label{eq:area}\\
  M_j&=\inf_{s\ge0}\left\{\int_0^s \overline F_j^U(t)\,dt+d_j^0 \overline F_j^U(s)\right\}.
  \label{eq:timeout}
 \end{align}
 If no alternative survives, set $M_j=\E U_j$. Under optimal peer responses with the stated information, the expected reduction in integrated service cost is
 \begin{equation}
- V_p=(k_s-\rho k_p)A_p-w_w\sum_j M_j .
+ V_p=(k_s-\varrho_p k_p)A_p-w_w\sum_j M_j .
  \label{eq:netbenefit}
 \end{equation}
 Thus an upgrade with additional expected charge $c$ improves the objective exactly when $V_p>c$.
 
-\emph{Proof.} Put $Y=\min\{X,B\}$. The old route serves for $Y$ seconds and the new route for $\rho(B-Y)$ seconds. The saving in completion time is $(1-\rho)(B-Y)$ and the reduction in transmission cost is $(k_s-\rho k_p)(B-Y)$. Integrating the indicator of $X\le t$ over $[0,B]$ and taking expectations gives $\E(B-Y)=A_p$.
+\emph{Proof.} Put $Y=\min\{X,T_s\}$. The old route serves for $Y$ seconds and the new route for $\varrho_p(T_s-Y)$ seconds. The saving in completion time is $(1-\varrho_p)(T_s-Y)$ and the reduction in transmission cost is $(k_s-\varrho_p k_p)(T_s-Y)$. Integrating the indicator of $X\le t$ over $[0,T_s]$ and taking expectations gives $\E(T_s-Y)=A_p$.
 
 Before release, any deterministic peer rule has a first time $s$ at which it would abandon waiting if still blocked. Its extra waiting is $\min(U_j,s)+d_j^0\ind\{U_j>s\}$, with release taking priority at a tie. Taking expectations gives \eqref{eq:timeout}. Randomizing the deadline mixes these costs and cannot improve their infimum. Decoupled responses allow the minima to add even for dependent releases.\nobreak\hfill$\square$
 
-Using a mean setup time can miss both failure and the possibility of finishing before setup. For $P_p>0$ let $\widehat A_p=\pos{B-\widehat R_p}$. In the stable regime of Theorem~1, the positive part of the predicted time saving is $(1-\rho)\widehat A_p$. The expected time saving is $(1-\rho)A_p$, where
+Using a mean setup time can miss both failure and the possibility of finishing before setup. For $P_p>0$ let $\widehat A_p=\pos{T_s-\widehat R_p}$. In the stable regime of Theorem~1, the positive part of the predicted time saving is $(1-\varrho_p)\widehat A_p$. The expected time saving is $(1-\varrho_p)A_p$, where
 \begin{equation}
- P_p\widehat A_p\le A_p\le P_p B(1-\widehat R_p/L_p).
+ P_p\widehat A_p\le A_p\le P_p T_s(1-\widehat R_p/L_p).
  \label{eq:areabounds}
 \end{equation}
-Apply the classical bounds for a convex function with known mean and range \cite{moments}. Conditional on success by $L_p$, the function $\pos{B-X}$ lies below its endpoint chord on $[0,L_p]$ and its expectation is at least its value at the mean. Failure contributes zero. In particular, $G_p$ can miss a positive expected saving when $\widehat R_p\ge B$ but some acquisitions finish earlier.
+Apply the classical bounds for a convex function with known mean and range \cite{moments}. Conditional on success by $L_p$, the function $\pos{T_s-X}$ lies below its endpoint chord on $[0,L_p]$ and its expectation is at least its value at the mean. Failure contributes zero. In particular, $G_p$ can miss a positive expected saving when $\widehat R_p\ge T_s$ but some acquisitions finish earlier.
 
 \emph{Corollary 2 (error of a fixed release proxy).}
 For finite $d_j^0$, the best attainable waiting penalty satisfies
@@ -55,7 +55,7 @@ In particular, for $d_j(p)$ in \eqref{eq:peer},
 
 Replacing $M_j$ in \eqref{eq:netbenefit} by $d_j(p)$ while keeping the readiness distribution changes $V_p$ by at most $w_w\sum_j\E|U_j-\tau_i(p)|$. Thus a predicted net gain larger in magnitude than this error bound retains its sign. This is a conditional guarantee for the waiting approximation, independent of how a neural policy scores a path.
 
-For a deterministic release at $\tau_i(p)$, both bounds coincide with \eqref{eq:peer}. Yet no threshold on $G_p$ alone suffices. Set $B=12$~s, $X=2$~s, $\rho=1/2$, and $k_s=k_p=0.6$. The upgrade saves 5~s and releases a contested terminal at completion at 7~s. For one waiting peer and $w_w=1$, a fallback penalty of 1~s yields $V_p=2$, whereas a penalty of 6~s yields $V_p=-3$. Every threshold on the predicted saving chooses the same action in these two states. Even a randomized rule observing only the saving has worst-case excess cost at least $6/5$ by Corollary~1.
+For a deterministic release at $\tau_i(p)$, both bounds coincide with \eqref{eq:peer}. Yet no threshold on $G_p$ alone suffices. Set $T_s=12$~s, $X=2$~s, $\varrho_p=1/2$, and $k_s=k_p=0.6$. The upgrade saves 5~s and releases a contested terminal at completion at 7~s. For one waiting peer and $w_w=1$, a fallback penalty of 1~s yields $V_p=2$, whereas a penalty of 6~s yields $V_p=-3$. Every threshold on the predicted saving chooses the same action in these two states. Even a randomized rule observing only the saving has worst-case excess cost at least $6/5$ by Corollary~1.
 
 \subsection{What Can Be Decided From Means Alone?}
 A controller may have a mean holding time but lack the release distribution. In this case \eqref{eq:peerbounds} still requires the unknown expectation of a minimum. The following bounds use only the mean and a range.
@@ -78,33 +78,33 @@ Both endpoints are attainable. For $d_j^0=\infty$ they coincide at $\mu_j$.
 \]
 This proves the lower bound for every deadline. The law placing mass $(\mu-l)/(h-l)$ at $h$ and the rest at $l$ attains it by choosing the best of deadlines $0,l,h$. The constant release $U=\mu$ attains the upper bound in \eqref{eq:peerbounds}. \hfill$\square$
 
-We can now certify an upgrade without knowing either distribution. Let $A^-,A^+$ be the endpoints in \eqref{eq:areabounds}, $\kappa=k_s-\rho k_p$, and $K^-,K^+$ the smaller and larger of $\kappa A^-$ and $\kappa A^+$. Then
+We can now certify an upgrade without knowing either distribution. Let $A^-,A^+$ be the endpoints in \eqref{eq:areabounds}, $\varpi_p=k_s-\varrho_p k_p$, and $K^-,K^+$ the smaller and larger of $\varpi_p A^-$ and $\varpi_p A^+$. Then
 \begin{equation}
  K^- - w_w\sum_j M_j^+ \le V_p \le K^+ - w_w\sum_j M_j^- .
  \label{eq:robust}
 \end{equation}
 If the lower bound exceeds the extra charge $c$, upgrading is beneficial for every admissible law. If the upper bound is below $c$, keeping is better. These endpoints are sharp when the only constraints are the separate marginal summaries and peers optimize for their actual laws. Conditional on success, constant readiness $\widehat R_p$ attains $A^-$, while a mixture at $0$ and $L_p$ with the same mean attains $A^+$. Combine either law with the extremizers in Theorem~2. Physical coupling of readiness and release may narrow the interval.
 
-\emph{Release at completion.} One physical coupling retains sharpness. Suppose $x_-\le X\le x_+\le B$ almost surely, with $x_-<x_+$. All contested resources are held until the focal transfer finishes. Then
+\emph{Release at completion.} One physical coupling retains sharpness. Suppose $x_-\le X\le x_+\le T_s$ almost surely, with $x_-<x_+$. All contested resources are held until the focal transfer finishes. Then
 \begin{equation}
- U_j=\rho B+(1-\rho)X,\qquad A_p=B-\widehat R_p .
+ U_j=\varrho_p T_s+(1-\varrho_p)X,\qquad A_p=T_s-\widehat R_p .
  \label{eq:coupling}
 \end{equation}
 Use this same affine map on $x_-,x_+,\widehat R_p$ to obtain $l_j,h_j,\mu_j$. The focal gain is fixed by the mean. A single two-point readiness law realizes all lower waiting bounds simultaneously. Constant readiness realizes all upper bounds. Hence \eqref{eq:robust} with this exact $A_p$ remains sharp even with perfectly correlated releases.
 
-Take $B=10$~s, $\rho=0.2$, $k_s=1.3$, $k_p=0.6$, $w_w=1$, and one peer with $d^0=6$~s. Compare readiness at either 1 or 9~s with equal probabilities to constant readiness at 5~s. In both cases the focal gain is 5.9 units, $G_p=4$~s, and \eqref{eq:peer} gives 6~s. In the first case, waiting until 2.8~s and then taking the detour if still blocked costs $2.8+6/2=5.8$~s on average. In the second, immediate diversion costs 6~s. The optimal upgrade decisions at zero charge are opposite. Means alone can therefore miss the value of observing whether a resource has been released.
+Take $T_s=10$~s, $\varrho_p=0.2$, $k_s=1.3$, $k_p=0.6$, $w_w=1$, and one peer with $d^0=6$~s. Compare readiness at either 1 or 9~s with equal probabilities to constant readiness at 5~s. In both cases the focal gain is 5.9 units, $G_p=4$~s, and \eqref{eq:peer} gives 6~s. In the first case, waiting until 2.8~s and then taking the detour if still blocked costs $2.8+6/2=5.8$~s on average. In the second, immediate diversion costs 6~s. The optimal upgrade decisions at zero charge are opposite. Means alone can therefore miss the value of observing whether a resource has been released.
 
 \subsection{Accounting for Subsequent Decisions}
-We now drop the local restrictions on other transfers. Consider the original rule $\pi_{\rm b}$ and its early-upgrade setting $\pi_g$ with identical ordering and preview protocols. A history $h$ includes physical time, the current order, and all earlier actions in this round. For analysis we include the simulator state so that continuation costs are defined even on prefixes never visited by $\pi_{\rm b}$. Let $Q_{\rm b}(h,a)$ be expected remaining integrated cost after action $a$ followed by $\pi_{\rm b}$, with later flows reconsidered on the resulting prefix. Define $\mathcal H_g$ as the histories on a run of $\pi_g$ at which it overrides keep. For runs with finitely many decisions and integrable cumulative sums, a finite-horizon form of the performance difference identity \cite{trpo} gives
+We now drop the local restrictions on other transfers. Consider the original rule $\pi_{\rm b}$ and its early-upgrade setting $\pi_{\rm up}$ with identical ordering and preview protocols. A history $h$ includes physical time, the current order, and all earlier actions in this round. For analysis we include the simulator state so that continuation costs are defined even on prefixes never visited by $\pi_{\rm b}$. Let $\mathcal Q_{\rm b}(h,a)$ be expected remaining integrated cost after action $a$ followed by $\pi_{\rm b}$, with later flows reconsidered on the resulting prefix. Define $\mathcal H_{\rm up}$ as the histories on a run of $\pi_{\rm up}$ at which it overrides keep. For runs with finitely many decisions and integrable cumulative sums, a finite-horizon form of the performance difference identity \cite{trpo} gives
 \begin{equation}
 \begin{aligned}
- T\,\E[J_T^{\pi_{\rm b}}-J_T^{\pi_g}]
-  &=\E_{\pi_g}\sum_{h\in\mathcal H_g}\Delta_{\rm b}(h),\\
- \Delta_{\rm b}(h)&=Q_{\rm b}(h,\K)-Q_{\rm b}(h,\Route(p_h)).
+ T\,\E[J_T^{\pi_{\rm b}}-J_T^{\pi_{\rm up}}]
+  &=\E_{\pi_{\rm up}}\sum_{h\in\mathcal H_{\rm up}}\Delta_{\rm b}(h),\\
+ \Delta_{\rm b}(h)&=\mathcal Q_{\rm b}(h,\K)-\mathcal Q_{\rm b}(h,\Route(p_h)).
 \end{aligned}
 \label{eq:prefixdiff}
 \end{equation}
 
-\emph{Proof.} Let $V_{\rm b}(h)=Q_{\rm b}(h,\pi_{\rm b}(h))$. Charge zero cost between actions in a round and integrate \eqref{eq:cost} once from commit to the next round or horizon. Include a dummy transition for intervals with no decisions. If $c_h$ is this transition cost and $h'$ the next history, then $Q_{\rm b}(h,a)=\E[c_h+V_{\rm b}(h')\mid h,a]$. Summing $V_{\rm b}(h)-c_h-V_{\rm b}(h')$ along $\pi_g$ telescopes, with a common initial distribution and zero terminal value. Only overrides contribute in expectation.\nobreak\hfill$\square$
+\emph{Proof.} Let $V_{\rm b}(h)=\mathcal Q_{\rm b}(h,\pi_{\rm b}(h))$. Charge zero cost between actions in a round and integrate \eqref{eq:cost} once from commit to the next round or horizon. Include a dummy transition for intervals with no decisions. If $c_h$ is this transition cost and $h'$ the next history, then $\mathcal Q_{\rm b}(h,a)=\E[c_h+V_{\rm b}(h')\mid h,a]$. Summing $V_{\rm b}(h)-c_h-V_{\rm b}(h')$ along $\pi_{\rm up}$ telescopes, with a common initial distribution and zero terminal value. Only overrides contribute in expectation.\nobreak\hfill$\square$
 
-This identity needs no alignment of event times across policies. Dividing by $\E_{\pi_g}|\mathcal H_g|>0$ gives the decision-weighted mean continuation gain per override. The denominator counts early upgrade requests, even when an upgrade prevents a later switch. The aggregate difference cannot identify the gain of any particular action.
+This identity needs no alignment of event times across policies. Dividing by $\E_{\pi_{\rm up}}|\mathcal H_{\rm up}|>0$ gives the decision-weighted mean continuation gain per override. The denominator counts early upgrade requests, even when an upgrade prevents a later switch. The aggregate difference cannot identify the gain of any particular action.

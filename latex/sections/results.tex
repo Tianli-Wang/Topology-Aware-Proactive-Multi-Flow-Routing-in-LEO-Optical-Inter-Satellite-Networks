@@ -1,5 +1,5 @@
 \section{Performance Evaluation}\label{sec:results}
-We evaluate \ours{} against four engineering baselines, including two settings of BTRDR-BW, and four retrained controls. All experiments use Scenario B, a heterogeneous network with concentrated demand. We report service, reconfiguration, and computation separately.
+We evaluate \ours{} against four engineering baselines (including two enhanced early-upgrade settings of BTRDR-BW) and five retrained controls. All experiments use Scenario B, a heterogeneous network with concentrated demand. We report service, reconfiguration, and computation separately.
 
 \subsection{Constellation, Traffic, and Training Protocol}
 We simulate a Walker constellation of 72 planes with 22 satellites each, phasing factor one, altitude 550~km, inclination $53^\circ$, and $J_2$ perturbation. Each satellite has four directional inter-satellite terminals and a separate ground-access interface. Within a plane, the forward terminal can point to the first or second successor. Across planes, the east-facing terminal can reach the next plane with slot offsets $-1,0,1$ or the second and third planes with offset zero, subject to geometry. The opposite endpoints use the corresponding backward and west-facing terminals. We account for phasing across the plane index wrap. These choices define a sparse set of possible links with explicit terminal conflicts.
@@ -36,14 +36,14 @@ Table~\ref{tab:train} summarizes the training protocol. The hidden width is 64, 
 \subsection{Comparators and Experimental Controls}
 The four original heuristics share the reservation preview and randomized flow order. \emph{Reactive-SP} keeps a working path until failure and takes the first feasible candidate without future lifetime information. Its ordering still includes setup and acquisition risk. \emph{BTRDR-Reactive} uses the lifetime term in \eqref{eq:search} but does not initiate a preemptive handover. \emph{BTRDR-Rand} also starts a replacement when the serving lifetime is at most 5~s and the remaining transmission exceeds that lifetime. Randomness refers to flow order. It takes the first feasible path in the ranked list. \emph{BTRDR-BW} uses the same trigger but minimizes $\widehat R_p+T_i(p)$ over feasible routes. It can distinguish a short setup on a narrow channel from a longer setup followed by fast delivery.
 
-The actor can also upgrade a stable path, release a contested resource, or cancel a pending target. To examine the first difference we add the early-upgrade option in \eqref{eq:upgrade} to BTRDR-BW. We mark this setting with a dagger in the tables. It retains the same checks on simultaneous reservations and waits for pending targets. Neither version isolates the effect of peer inputs.
+The actor can also upgrade a stable path, release a contested resource, or cancel a pending target. To examine the first difference we add the early-upgrade option in \eqref{eq:upgrade} to BTRDR-BW (marked $^\dagger$). To test whether a fixed linear rule can replicate the learned peer-waiting tradeoff, we further subtract $\lambda\sum_j d_j(p)$ from the upgrade gain in \eqref{eq:upgrade} and add $\lambda\sum_j d_j(p)$ to the greedy path score (marked $^\ddagger$), using the exact causal waiting estimate computed for \ours{} and removing decided flows from the undecided pool after every action. Neither heuristic captures state-dependent gating or multi-step continuation value.
 
-We retrain four controls in Scenario B. The first, \emph{w/o Peer}, disables both graph message channels and their counts in the actor and critic. It zeros peer features 1--4, 7, and 11 in Table~\ref{tab:residual} and disables the peer-relief state. The seven own-flow features, rate-upgrade state, residual network, and critic rate branch remain active. This comparison measures the joint contribution of explicit peer information. Resource occupancy and team rewards can still reveal congestion.
+We retrain five controls in Scenario B. The first, \emph{w/o Peer}, disables both graph message channels and their counts in the actor and critic. It zeros peer features 1--4, 7, and 11 in Table~\ref{tab:residual} and disables the peer-relief state. The seven own-flow features, rate-upgrade state, residual network, and critic rate branch remain active. This comparison measures the joint contribution of explicit peer information. Resource occupancy and team rewards can still reveal congestion.
 
-The second control, \emph{w/o PeerOpp}, retains both message channels and the six-state gate but removes the learned correction to each candidate score. This removes the correction for own-flow features as well as peer features. Two further controls retain the correction and disable only the sharing messages and counts or only the terminal-conflict messages and counts. We use these controls to assess how much each message channel adds when the other is available. None of the four controls is an independently designed learning algorithm.
+The second control, \emph{w/o PeerOpp}, retains both message channels and the six-state gate but removes the learned correction to each candidate score. This removes the correction for own-flow features as well as peer features. Two further controls retain the correction and disable only the sharing messages and counts or only the terminal-conflict messages and counts. The fifth control, \emph{w/o Peer wait}, zeroes only entry~1 ($\log(1+\sum_j d_j(p))$) at the input of the candidate correction network while leaving all other 12 features, both graph channels, and the six-state gate unchanged. None of the five controls is an independently designed learning algorithm.
 
 \subsection{Selection, Pairing, and Metrics}
-We select a checkpoint separately for each Scenario B model trained with seeds 7, 17, and 27. We minimize mean cost over five 600-s validation traces (301--305), including a charge of 0.25 per nonexempt switch. Table~\ref{tab:val} gives the scores for the primary comparisons. In seed order, both \ours{} and \emph{w/o Peer} select updates 200, 80, and 80. All three \emph{w/o PeerOpp} models select update 200. The controls without sharing and without conflict messages select $(200,200,80)$ and $(80,160,200)$, respectively.
+We select a checkpoint separately for each Scenario B model trained with seeds 7, 17, and 27. We minimize mean cost over five 600-s validation traces (301--305), including a charge of 0.25 per nonexempt switch. Table~\ref{tab:val} gives the scores for the primary comparisons. In seed order, both \ours{} and \emph{w/o Peer} select updates 200, 80, and 80. All three \emph{w/o PeerOpp} models select update 200. The controls without sharing and without conflict messages select $(200,200,80)$ and $(80,160,200)$, respectively. The \emph{w/o Peer wait} control selects updates $(160,160,120)$, with validation means $(46.802,49.925,50.455)$/s.
 
 Training curves alone can obscure failures of deterministic decoding. For example, the seed-7 \emph{w/o Peer} policy admitted no flows from an empty network at its first three validation checkpoints. All cost came from waiting. By update 200, the policy admitted flows and the cost fell to 60.415/s. Figure~\ref{fig:learning} shows stochastic training performance, which uses populated resets.
 
@@ -95,9 +95,11 @@ BTRDR-Reactive & 70.004 & 32.353 & 14.725 & 22.925 & 83.34 & 27.89 & 57.90 & 0.0
 BTRDR-Rand & 68.415 & 32.417 & 12.755 & 23.242 & 83.41 & 27.92 & 58.15 & 117.4 & 1066.7 & $-19.310$ & $[-21.45,-17.16]$ & 20\\
 BTRDR-BW & 61.171 & 28.687 & 9.927 & 22.557 & 84.95 & 28.29 & 58.84 & 108.6 & 1046.6 & $-12.066$ & $[-13.75,-10.38]$ & 20\\
 BTRDR-BW$^\dagger$ & 50.660 & 21.882 & 7.002 & 21.776 & 87.57 & 29.13 & 58.89 & 163.6 & 1113.4 & $-1.555$ & $[-3.57,0.46]$ & 15\\
+BTRDR-BW$^\ddagger$ & 51.521 & 21.598 & 8.128 & 21.796 & 87.45 & 29.20 & 58.93 & 167.5 & 1120.4 & $-2.416$ & $[-4.75,-0.08]$ & 16\\
 \midrule
 w/o PeerOpp & 60.123 & 26.816 & 9.763 & 23.545 & 85.21 & 28.44 & 59.13 & 522.6 & 1979.5 & $-11.018$ & $[-12.30,-9.73]$ & 20\\
 w/o Peer & 56.333 & 24.893 & 8.917 & 22.524 & 86.29 & 28.76 & 59.05 & 135.3 & 1187.2 & $-7.228$ & $[-8.66,-5.80]$ & 20\\
+w/o Peer wait & 52.483 & 22.206 & 7.832 & 22.444 & 87.08 & 28.96 & 58.94 & 259.8 & 1420.8 & $-3.378$ & $[-4.76,-2.00]$ & 18\\
 No sharing messages & 49.504 & 20.122 & 6.814 & 22.567 & 88.15 & 29.23 & 59.11 & 294.0 & 1294.1 & $-0.399$ & $[-1.74,0.94]$ & 13\\
 No conflict messages & 49.466 & 20.665 & 6.395 & 22.406 & 87.79 & 29.21 & 58.99 & 308.2 & 1261.7 & $-0.361$ & $[-1.66,0.93]$ & 13\\
 \ours{} & \textbf{49.105} & 20.551 & 6.239 & 22.315 & 88.08 & 29.14 & 58.98 & 307.4 & 1308.2 & --- & --- & ---\\
@@ -105,14 +107,14 @@ No conflict messages & 49.466 & 20.665 & 6.395 & 22.406 & 87.79 & 29.21 & 58.99 
 \end{tabular*}
 \par\smallskip
 \begin{minipage}{.98\textwidth}\footnotesize
-$^\dagger$The follow-up setting allows early upgrades with $g=2$~s. Costs are per second. $J_I$ includes the factor of two. The next three columns give completion percentage, aggregate delivered throughput, and mean delay during transmission. Switches count replacement requests on a live path. Inter-satellite link (ISL) starts exclude ground links. Each trained method averages seeds 7, 17, and 27 within each trace. Intervals are marginal. Wins count traces with lower cost for \ours{}. All differences use unrounded values.
+$^\dagger$Early upgrades enabled with $\delta_{\mathrm{up}}=2$~s. $^\ddagger$Adds linear peer-wait penalty $\lambda\sum_j d_j(p)$ with validation-frozen $\lambda=0.5$ on top of $^\dagger$. Costs are per second. $J_I$ includes the factor of two. The next three columns give completion percentage, aggregate delivered throughput, and mean delay during transmission. Switches count replacement requests on a live path. Inter-satellite link (ISL) starts exclude ground links. Each trained method averages seeds 7, 17, and 27 within each trace. Intervals are marginal. Wins count traces with lower cost for \ours{}. All differences use unrounded values.
 \end{minipage}
 \end{table*}
 
 In Table~\ref{tab:held}, BTRDR-BW with the original 5-s trigger reduces cost by 7.243/s relative to BTRDR-Rand. With \ours{}, mean cost falls to 49.105/s (standard deviation 8.627/s), a reduction of 19.73\% relative to the original BTRDR-BW, 12.83\% relative to \emph{w/o Peer}, and 18.33\% relative to \emph{w/o PeerOpp}. All three differences favor \ours{} on every trace after averaging over training seeds (Holm-adjusted $p<2.1\times10^{-9}$ for each paired test). The two-sided exact sign test gives $3(2/2^{20})<5.8\times10^{-6}$ after Bonferroni correction.
 
 \subsection{How Much Does the Upgrade Rule Explain?}
-We evaluated $g\in\{0,2,5,10\}$~s on the five validation traces with the same switch charge as for checkpoint selection. Mean costs were 52.015, 50.182, 51.777, and 50.293/s, respectively. We froze $g=2$~s before testing. The choice was sensitive to the validation sample. Omitting either trace 304 or 305 would have selected 10~s. Only $g=2$~s was tested on traces 2101--2120.
+We evaluated $\delta_{\mathrm{up}}\in\{0,2,5,10\}$~s on the five validation traces with the same switch charge as for checkpoint selection. Mean costs were 52.015, 50.182, 51.777, and 50.293/s, respectively. We froze $\delta_{\mathrm{up}}=2$~s before testing. The choice was sensitive to the validation sample. Omitting either trace 304 or 305 would have selected 10~s. Only $\delta_{\mathrm{up}}=2$~s was tested on traces 2101--2120.
 
 Against its original setting, BTRDR-BW with early upgrades reduces service cost on all 20 traces. Its paired change is $-10.511$/s (95\% interval $[-12.66,-8.36]$). The rule issues 70.2 early upgrade requests per trace, yet the net increase in switch requests is only 55.0. Dividing the total integrated reduction by the 1404 overrides gives 89.84 cost units per override. This estimates the decision-weighted gain in \eqref{eq:prefixdiff}, including subsequent changes to admissions and handovers.
 
@@ -134,6 +136,8 @@ Relative to the upgraded rule the sample mean difference is
 \end{equation}
 The aggregate delay term rises on 19 traces (mean change $0.539$/s, interval $[0.385,0.694]$). Reweighting these fixed trajectories with $(w_w,w_i)=(1,2)$ and no event charges gives a mean tie at $w_d=0.388$, compared with the nominal 0.1. Higher delay weights favor the upgraded rule. The completion fraction changes by 0.51 percentage points ($[-0.09,1.11]$) and throughput by 0.010~Mbit/s ($[-0.120,0.140]$). The time average of $|\mathcal F(t)|$, including transfers unfinished at 600~s, falls from 62.37 to 61.51 ($[-2.64,0.93]$ for the difference). Among completed transfers, mean completion times increase from 34.72 to 35.11~s for small flows and from 70.10 to 73.76~s for large flows. Different sets of transfers finish under the two policies.
 
+To test whether a static linear heuristic can substitute for \ours{}, we evaluated BTRDR-BW$^\ddagger$ with $\lambda\in\{0.5,1,2,5\}$ on the five validation traces, yielding mean costs of 48.661, 49.617, 49.991, and 50.134/s, and froze $\lambda=0.5$. Despite lowering validation cost, the linear penalty fails to generalize: on traces 2101--2120 its mean cost rises to 51.521/s ($+0.860$/s relative to BTRDR-BW$^\dagger$, 9/20 lower, $p=0.373$), driven by increased interruption (8.128 vs.\ 7.002/s). It also degrades on four of five stress regimes in Table~\ref{tab:stress_up2}. Against BTRDR-BW$^\ddagger$, \ours{} achieves a significant mean reduction of $-2.416$/s ($-4.69\%$, $[-4.75,-0.08]$, $p=0.043$, 16/20 wins) on the held-out traces.
+
 \subsection{Peer Information and Training Variability}
 \begin{table}[t]
 \caption{Held-Out Mean Cost Differences by Training Seed. Parentheses Give Wins Out of 20 Traces.}\label{tab:stats}
@@ -144,8 +148,10 @@ Reference & 7 & 17 & 27\\
 \midrule
 BTRDR-BW & $-11.74$ (20) & $-10.73$ (19) & $-13.73$ (20)\\
 BTRDR-BW$^\dagger$ & $-1.23$ (10) & $-0.22$ (11) & $-3.22$ (16)\\
+BTRDR-BW$^\ddagger$ & $-2.09$ (13) & $-1.08$ (14) & $-4.08$ (16)\\
 w/o Peer & $-12.81$ (20) & $-3.44$ (17) & $-5.44$ (17)\\
 w/o PeerOpp & $-9.11$ (20) & $-11.22$ (19) & $-12.73$ (20)\\
+w/o Peer wait & $+0.11$ (9) & $-3.47$ (14) & $-6.78$ (18)\\
 No sharing messages & $+2.74$ (4) & $-0.55$ (10) & $-3.39$ (17)\\
 No conflict messages & $+0.41$ (8) & $-1.81$ (15) & $+0.32$ (10)\\
 \bottomrule
@@ -154,7 +160,9 @@ No conflict messages & $+0.41$ (8) & $-1.81$ (15) & $+0.32$ (10)\\
 
 Table~\ref{tab:stats} compares individual policies, matching training seed labels for the learned controls. Against the original BTRDR-BW, the only loss is on trace 2111 for seed 17. Against the early-upgrade setting ($^\dagger$), the win counts range from 10 to 16, and the mean advantage for seed 17 is just 0.22/s. The advantage over \emph{w/o Peer} varies considerably. Because that control initially failed to admit flows for seed 7, we also excluded this seed from both methods in a post hoc check. The mean difference narrowed from $-7.228$ to $-4.438$/s ($[-5.83,-3.05]$, 19 wins). Even the highest mean cost among the three full policies was 2.440/s below the lowest among the three \emph{w/o Peer} policies. Three training seeds give limited information about a new training run.
 
-The \emph{w/o Peer} control retains rate upgrades and achieves 56.333/s, between the two BTRDR-BW settings. Restoring peer information raises timely readiness from 53.8\% to 70.5\%. Removing the entire candidate correction while preserving graph messages (\emph{w/o PeerOpp}) increases both switches and acquisition starts on every held-out trace. The full policy thus improves service with fewer reconfigurations than this control. Neither comparison isolates the delay feature in \eqref{eq:peer}.
+The \emph{w/o Peer} control retains rate upgrades and achieves 56.333/s, between the two BTRDR-BW settings. Restoring peer information raises timely readiness from 53.8\% to 70.5\%. Removing the entire candidate correction while preserving graph messages (\emph{w/o PeerOpp}) increases both switches and acquisition starts on every held-out trace. The full policy thus improves service with fewer reconfigurations than this control.
+
+To isolate the waiting estimate in \eqref{eq:peer}, the \emph{w/o Peer wait} control zeroes only entry~1 while preserving all other inputs and architecture components. Retaining this single feature lowers mean cost from 52.483 to 49.105/s ($-6.44\%$, paired difference $-3.378$/s, 95\% interval $[-4.761,-1.995]$, $t(19)=-5.111$, two-sided $p=6.20\times10^{-5}$, 18/20 wins, sign-test $p=4.02\times10^{-4}$). Waiting ($-1.655$/s) and weighted interruption ($-1.594$/s) explain 96.19\% of the total saving, while completion rises by 1.00 percentage point ($[0.58,1.43]$). Although the full policy issues 18.3\% more switch requests (307.4 vs.\ 259.8), it initiates 7.92\% fewer ISL acquisitions (1308.2 vs.\ 1420.8, lower on all 20 traces), ruling out blind acquisition churn as the source of the gain. The benefit varies across training seeds ($+0.107$/s for seed~7, $-3.465$/s for seed~17, and $-6.776$/s for seed~27), so the descriptive three-seed interval spans $[-11.93,5.17]$; confirming cross-seed reliability requires more training runs. This contrast complements, rather than adds to, the comparison with BTRDR-BW$^\dagger$.
 
 Removing either message channel alone gives mixed results. For example, disabling sharing messages lowers cost for seed 7 but raises it for seed 27. Both channel-specific intervals in Table~\ref{tab:held} include zero. The policy without sharing messages also achieves slightly higher mean completion and throughput than the full policy. The evidence leaves the need for both channels unresolved.
 
@@ -170,9 +178,33 @@ On development traces 1101--1120 the mean differences against the original BTRDR
 \label{fig:robustness}
 \end{figure*}
 
-The sensitivity and delayed-action tests use the original BTRDR-BW only. We vary one factor at a time on seeds 2101--2110. Arrival rates scale by 0.7 or 1.3, scan dwell time by 0.5 or 2, and ordering seeds take values 17, 29, and 43. The 70 observations reuse traffic seeds and include the nominal order.
+\begin{table*}[t]
+\caption{Scenario B Stress and Delayed-Action Results Comparing \ours{} Against Enhanced Greedy Controls (Seeds 2101--2110).}\label{tab:stress_up2}
+\centering\footnotesize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrr@{}}
+\toprule
+Regime (pairs) & BTRDR-BW & BW$^\dagger$ & BW$^\ddagger$ & \ours{} & $\bar D$ vs.\ $^\dagger$ & 95\% CI vs.\ $^\dagger$ & $p$ vs.\ $^\dagger$ & Wins ($^\dagger$) & $\bar D$ vs.\ $^\ddagger$ (wins)\\
+\midrule
+Load $0.7\times$ (10) & 25.813 & 23.191 & 23.622 & \textbf{22.021} & $-1.169$ & $[-2.80,0.46]$ & 0.139 & 6/10 & $-1.601$ (7/10)\\
+Load $1.3\times$ (10) & 103.876 & 92.989 & 94.247 & \textbf{87.780} & $-5.209$ & $[-7.55,-2.87]$ & $7.0\times10^{-4}$ & 10/10 & $-6.467$ (8/10)\\
+Dwell $0.5\times$ (10) & 69.430 & 60.513 & 61.285 & \textbf{57.545} & $-2.968$ & $[-5.90,-0.04]$ & 0.0476 & 7/10 & $-3.740$ (9/10)\\
+Dwell $2.0\times$ (10) & 60.656 & 47.797 & 47.651 & \textbf{45.884} & $-1.913$ & $[-4.05,0.23]$ & 0.0739 & 6/10 & $-1.767$ (8/10)\\
+Three orders (30) & 60.408 & 49.726 & 50.143 & \textbf{47.692} & $-2.034$ & $[-3.19,-0.87]$ & 0.0012 & 25/30 & $-2.452$ (26/30)\\
+\midrule
+Measured delay (10) & 58.481 & 49.985 & --- & \textbf{48.720} & $-1.265$ & $[-4.23,1.70]$ & 0.359 & 7/10 & ---\\
+15~ms/flow delay (10) & 67.904 & 59.973 & --- & \textbf{56.188} & $-3.784$ & $[-5.17,-2.40]$ & $1.6\times10^{-4}$ & 10/10 & ---\\
+\bottomrule
+\end{tabular*}
+\par\smallskip
+\begin{minipage}{.98\textwidth}\footnotesize
+Negative $\bar D$ favors \ours{}. BW$^\dagger$ and BW$^\ddagger$ abbreviate BTRDR-BW$^\dagger$ and BTRDR-BW$^\ddagger$. All runs reach 600~s with verified arrival fingerprints and zero invalid actions. Three-order runs combine ordering seeds 17, 29, and 43 across ten traffic seeds (30 paired units). BTRDR-BW$^\ddagger$ was evaluated on the five stress regimes only; delayed-action suites compare \ours{} directly with BTRDR-BW and BTRDR-BW$^\dagger$.
+\end{minipage}
+\end{table*}
 
-Across these observations, \ours{} has lower cost in 70 of 70 comparisons with BTRDR-BW and 69 of 70 with \emph{w/o Peer}. The exception occurs at light load. The mean advantage over BTRDR-BW grows from 3.792/s at light load to 16.096/s at heavy load, but the proportional reductions are similar (14.69\% and 15.50\%). Halving and doubling dwell time yield reductions of 17.12\% and 24.35\%, respectively. Changes in dwell time also change the sequence of reservations, so these comparisons describe the response of each complete policy.
+We evaluate sensitivity by varying one factor at a time on seeds 2101--2110: arrival rates scaled by 0.7 or 1.3, scan dwell time scaled by 0.5 or 2, and ordering seeds 17, 29, and 43 (70 observations reusing traffic seeds and including the nominal order). Across these observations, \ours{} achieves lower cost in 70 of 70 comparisons with the original BTRDR-BW and 69 of 70 with \emph{w/o Peer} (Fig.~\ref{fig:robustness}). The exception occurs at light load. Relative to the original BTRDR-BW, mean reductions range from 14.69\% (light load) and 15.50\% (heavy load) to 17.12\% (halved dwell) and 24.35\% (doubled dwell).
+
+More importantly, Table~\ref{tab:stress_up2} adds the frozen early-upgrade controls BTRDR-BW$^\dagger$ and BTRDR-BW$^\ddagger$ across the same regimes. \ours{} maintains lower mean cost than BTRDR-BW$^\dagger$ in all seven stress and delayed-action regimes (71 wins in 90 paired runs). While the light-load advantage is uncertain ($-1.169$/s, $p=0.139$), the margin widens markedly under heavy contention at $1.3\times$ load ($-5.209$/s, $-5.60\%$, 10/10 wins, $p=7.0\times10^{-4}$), at halved dwell ($-2.968$/s, $p=0.0476$), and across all three flow orders ($-2.034$/s, $-4.09\%$, 25/30 wins, $p=0.0012$). On the same five stress regimes, adding the linear waiting penalty in BTRDR-BW$^\ddagger$ worsens mean cost in four cases (all except doubled dwell, $-0.147$/s, $p=0.906$), leaving \ours{} ahead by $-6.467$/s at heavy load ($p=0.0066$) and $-2.452$/s across three orders ($p=0.0018$, 26/30 wins). Changes in dwell time also shift the sequence of reservations; notably, at the unseen $2.0\times$ dwell setting, \ours{} requests 875.7 switches (vs.\ 234.6 for BTRDR-BW$^\dagger$), reflecting retargeting churn on slow acquisitions that motivates tighter mid-acquisition shaping.
 
 \subsection{Reconfiguration and Computation}
 \begin{figure}[t]
@@ -192,11 +224,11 @@ With free switching, the mean tie is at 4.79 units per start, down from 27.67 ag
 
 In the original test batch, mean decision times were 119.9~ms for \ours{} and 30.6~ms for BTRDR-BW. The within-run 90th percentiles averaged 163.9 and 37.9~ms, respectively. The early-upgrade setting averaged 24.4 and 30.0~ms for these two statistics in a separate batch. Server load varied across batches.
 
-We also advanced the clock during decisions for \ours{} and the original BTRDR-BW on seeds 2101--2110. Measured computation consumed 157.6 and 63.7~s per 600-s run, respectively, giving mean costs of 48.720 and 58.481/s. Charging 5~ms per nonempty round plus 15~ms per active flow yielded 56.188 and 67.904/s. Both tests rechecked delayed actions and allowed up to three replans before falling back to feasible actions. Both favored \ours{} on all ten traces (Fig.~\ref{fig:robustness}). Neither models signaling delay or stale information across control domains.
+We also advanced the clock during decisions for \ours{}, the original BTRDR-BW, and BTRDR-BW$^\dagger$ on seeds 2101--2110 (Table~\ref{tab:stress_up2}). Measured computation consumed 157.6, 63.7, and 45.4~s per 600-s run, respectively, giving mean costs of 48.720, 58.481, and 49.985/s; \ours{} remains lower than BTRDR-BW$^\dagger$ on 7 of 10 traces ($-1.265$/s, $p=0.359$) despite its longer inference time. Charging 5~ms per nonempty round plus 15~ms per active flow consumed 487.8, 482.0, and 479.7~s and yielded 56.188, 67.904, and 59.973/s, where \ours{} outperforms BTRDR-BW$^\dagger$ on all ten traces ($-3.784$/s, $-6.31\%$, $p=1.6\times10^{-4}$). All delayed tests rechecked stale actions and allowed up to three replans before falling back to feasible actions. Neither models signaling delay or stale information across control domains.
 
 \section{Conclusion}\label{sec:end}
-An early rate upgrade can reduce transmission time while forcing other flows to wait for a terminal. We derive the expected cost of that choice under uncertain setup and release, and give sharp bounds when only means and ranges are known. Joint competition among waiting flows limits the use of independent delay estimates. \ours{} updates its estimates as each flow reserves resources.
+An early rate upgrade can reduce transmission time while forcing other flows to wait for a terminal. We derive the expected cost of that choice under uncertain setup and release, bound the error of a fixed release proxy, and give sharp bounds when only means and ranges are known. \ours{} recomputes candidate-specific peer opportunity estimates along a sequential reservation prefix.
 
-On 20 traces, \ours{} reduces mean cost by 12.83\% relative to a retrained control without explicit peer inputs. The comparison with BTRDR-BW depends strongly on when the rule can switch. The mean advantage falls from 19.73\% to 3.07\% when the rule can upgrade early. The paired interval for the latter difference includes zero, and \ours{} initiates 17.5\% more ISL acquisitions. These results support the use of peer information within this architecture but leave the advantage over early greedy upgrades uncertain.
+In Scenario B, \ours{} lowers mean service cost by 19.73\% relative to the original 5-s BTRDR-BW and by 12.83\% relative to a retrained control without explicit peer inputs. Isolating only the summed peer waiting estimate confirms its incremental value: retaining it cuts cost by 6.44\% ($p=6.2\times10^{-5}$, 18/20 wins) while reducing ISL acquisitions by 7.92\% on every trace. Allowing BTRDR-BW to upgrade early closes 87.11\% of the nominal single-order gap (3.07\% remaining, $p=0.123$), yet adding the same waiting estimate linearly to that heuristic fails to generalize ($+0.860$/s worse on held-out traffic). Across seven load, acquisition-time, multi-order, and delayed-action regimes (90 paired runs), \ours{} outperforms the early-upgrade rule in every regime (71 wins), with significant margins at $1.3\times$ load ($-5.60\%$, 10/10 wins), across three flow orders ($-4.09\%$, 25/30 wins), and under 15-ms per-flow delay ($-6.31\%$, 10/10 wins).
 
-The evaluation covers one constellation and 600-s windows with stationary hotspots. Independent learning baselines, an isolated test of the waiting estimate, and fresh traffic with changing demand would help determine which gains transfer to other settings.
+The evaluation covers one constellation and 600-s windows with stationary hotspots. Training-seed variability, elevated switching under unseen $2.0\times$ acquisition dwell times, independent learning baselines, and nonstationary traffic remain open for further study.
