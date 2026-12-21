@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 import json
 import math
@@ -24,7 +25,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from leo_routing.core.candidates import btrdr_candidate_snapshot, path_node_sequence
-from leo_routing.core.models import ActionKind
+from leo_routing.core.models import Action, ActionKind, Snapshot
 from leo_routing.core.progress import make_progress
 from .batching import _merge_disjoint_graphs, _to_device_graph
 from .graph import (
@@ -33,12 +34,123 @@ from .graph import (
     HETERO_PATH_DIM,
     HETERO_TERMINAL_DIM,
     HeteroGraphInput,
+    RoundGraphCache,
     build_hetero_graph,
     compute_endpoint_avail_ratios,
 )
 from .hetero_model import _mlp, _scatter_mean
-from .parallel import ParallelRolloutPool, build_env_from_raw
+from .parallel import (
+    ParallelRolloutPool,
+    _restore_unshaped_weights,
+    _warmup_env_with_btrdr,
+    apply_training_shaping_weights,
+    build_env_from_raw,
+)
 from .trainer import _resolve_device
+
+# 光链路适配版 GRouting 仅面向自身流提取异构带宽特征（严格不包含任何同伴竞争特征）
+GROUTING_PATH_BW_DIM: int = 6
+GROUTING_FLOW_BW_DIM: int = 3
+
+
+def _own_effective_rate(env, flow, path) -> float:
+    """读取流在指定路径上的瓶颈受限有效速率；均质环境或缺少接口时回落到 flow.rate。"""
+    fn = getattr(env, "path_effective_rate", None)
+    if fn is not None:
+        return float(fn(flow, path))
+    return float(flow.rate)
+
+
+def _own_bottleneck_bw(env, flow, path) -> float:
+    """读取路径最小物理链路带宽；均质环境或缺少接口时回落到 flow.rate。"""
+    fn = getattr(env, "path_bottleneck_bandwidth", None)
+    if fn is not None:
+        bn = fn(path)
+        if bn is not None:
+            return float(bn)
+    return float(flow.rate)
+
+
+def compute_grouting_own_bw_features(
+    env,
+    snapshot: Snapshot,
+    fid: int,
+    options: tuple[Action, ...] | list[Action],
+    valid_flags: tuple[bool, ...] | list[bool],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """为 GRouting 提取严格“仅自身流”异构带宽感知特征（绝不访问他流状态或候选）。
+
+    返回 `(path_bw_feats, flow_bw_ctx)`：
+    - `flow_bw_ctx` 形状 `(3,)`：
+      - `[0]` 是否存在在服路径 `has_srv`（0/1）
+      - `[1]` 当前在服有效速率满足比 `min(1, eff_srv / req_rate)`（无在服时为 0）
+      - `[2]` 当前在服剩余传输时长对数 `log1p(rem_tx_srv)`（无在服时为 0）
+    - `path_bw_feats` 形状 `(num_routes, 6)`，按 `options` 中 `ROUTE` 动作出现顺序一一对齐：
+      - `[0]` 候选路径有效速率满足比 `min(1, eff_rate_p / req_rate)`
+      - `[1]` 相对自身最快合法候选的传输耗时惩罚 `log1p(max(0, tx_time_p - min_own_tx_time))`（非法候选置 0）
+      - `[2]` 过配带宽比例 `max(0, (bn_bw_p - flow.rate) / max(max_own_bn_bw, req_rate))`
+      - `[3]` 主动带宽升级收益 `min(1, (eff_rate_p - eff_srv) / req_rate)`（仅在服无目标且合法路径严格更快 >1% 时激活）
+      - `[4]` 当前在服有效速率满足比 `min(1, eff_srv / req_rate)`（无在服时为 0）
+      - `[5]` 候选路径剩余传输时长对数 `log1p(tx_time_p)`
+    """
+    flow = snapshot.flows[fid]
+    req_rate = max(float(flow.rate), 1e-6)
+    has_srv = flow.service_path is not None
+    eff_srv = _own_effective_rate(env, flow, flow.service_path) if has_srv else float(flow.rate)
+    srv_sat = min(1.0, eff_srv / req_rate) if has_srv else 0.0
+    rem_tx_srv = (flow.remaining_data / max(eff_srv, 1e-6)) if has_srv else 0.0
+    flow_bw_ctx = torch.tensor(
+        [1.0 if has_srv else 0.0, srv_sat, math.log1p(max(0.0, rem_tx_srv)) if has_srv else 0.0],
+        dtype=torch.float32,
+    )
+
+    route_entries: list[tuple[tuple, bool]] = [
+        (opt.path, bool(ok))
+        for opt, ok in zip(options, valid_flags)
+        if opt.kind == ActionKind.ROUTE and opt.path
+    ]
+    if not route_entries:
+        return torch.zeros((0, GROUTING_PATH_BW_DIM), dtype=torch.float32), flow_bw_ctx
+
+    eff_rates: list[float] = []
+    bn_bws: list[float] = []
+    tx_times: list[float] = []
+    min_own_tx_time = math.inf
+    max_own_bn_bw = float(flow.rate)
+    for path, is_ok in route_entries:
+        eff_r = _own_effective_rate(env, flow, path)
+        bn_bw = _own_bottleneck_bw(env, flow, path)
+        tx_t = flow.remaining_data / max(eff_r, 1e-6)
+        eff_rates.append(eff_r)
+        bn_bws.append(bn_bw)
+        tx_times.append(tx_t)
+        if is_ok:
+            if tx_t < min_own_tx_time:
+                min_own_tx_time = tx_t
+            if bn_bw > max_own_bn_bw:
+                max_own_bn_bw = bn_bw
+
+    bn_denom = max(max_own_bn_bw, req_rate)
+    rows: list[list[float]] = []
+    for (path, is_ok), eff_r, bn_bw, tx_t in zip(route_entries, eff_rates, bn_bws, tx_times):
+        sat = min(1.0, eff_r / req_rate)
+        tx_delta = math.log1p(max(0.0, tx_t - min_own_tx_time)) if (is_ok and math.isfinite(min_own_tx_time)) else 0.0
+        over_prov = max(0.0, (bn_bw - float(flow.rate)) / bn_denom)
+        unchanged = path == flow.target_path or (path == flow.service_path and flow.target_path is None)
+        if has_srv and flow.target_path is None and is_ok and not unchanged and eff_r > 1.01 * eff_srv:
+            up_gain = min(1.0, (eff_r - eff_srv) / req_rate)
+        else:
+            up_gain = 0.0
+        rows.append([sat, tx_delta, over_prov, up_gain, srv_sat, math.log1p(max(0.0, tx_t))])
+
+    return torch.tensor(rows, dtype=torch.float32), flow_bw_ctx
+
+
+def _amp_bf16_ctx(device: torch.device, enabled: bool):
+    """在支持 BF16 的 CUDA 设备上启用混合精度前向，数值归约与损失保持 FP32。"""
+    if enabled and device.type == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return nullcontext()
 
 
 @dataclass(frozen=True)
@@ -63,12 +175,38 @@ class GRoutingTrainConfig:
     order_mode: str = "random"
     use_lookahead: bool = True
     device: str = "auto"
+    # 以下为 Group 2 公平对齐增强项（默认保持关闭以完全兼容历史检查点与单元测试）
+    rollout_physical_seconds: float | None = None
+    rollout_event_cap: int = 512
+    warmup_seconds: float = 0.0
+    reset_env_every_updates: int = 0
+    train_switch_weight: float | None = None
+    train_pat_start_weight: float | None = None
+    train_pat_start_weight_final: float | None = None
+    train_pat_start_anneal_start_ratio: float = 0.5
+    train_switch_exempt_proactive_s: float | None = None
+    train_pat_exempt_proactive: bool = False
+    enable_path_bw_features: bool = False
+    use_local_graph: bool = False
+    skip_forced_transitions: bool = False
+    max_transitions_per_worker: int | None = None
+    q_steady_state_init: bool = False
+    lr_schedule: str = "fixed"
+    lr_min_ratio: float = 0.1
+    use_amp_bf16: bool = False
+    checkpoint_updates: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.checkpoint_updates, tuple):
+            object.__setattr__(
+                self, "checkpoint_updates", tuple(int(x) for x in self.checkpoint_updates)
+            )
         if self.order_mode not in ("random", "arrival", "reverse"):
             raise ValueError("order_mode 须为 random、arrival 或 reverse")
         if self.device not in ("cpu", "cuda", "auto"):
             raise ValueError("device 必须是 cpu、cuda 或 auto")
+        if self.lr_schedule not in ("fixed", "cosine"):
+            raise ValueError("lr_schedule 须为 fixed 或 cosine")
         for name in (
             "rollout_steps",
             "updates",
@@ -78,12 +216,58 @@ class GRoutingTrainConfig:
             "replay_capacity",
             "updates_per_collect",
             "target_sync_interval",
+            "rollout_event_cap",
         ):
             v = getattr(self, name)
             if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
                 raise ValueError(f"{name} 必须是正整数")
+        if self.rollout_physical_seconds is not None and (
+            not math.isfinite(self.rollout_physical_seconds) or self.rollout_physical_seconds <= 0.0
+        ):
+            raise ValueError("rollout_physical_seconds 必须是正有限数或 None")
+        if not math.isfinite(self.warmup_seconds) or self.warmup_seconds < 0.0:
+            raise ValueError("warmup_seconds 必须是非负有限数")
+        if isinstance(self.reset_env_every_updates, bool) or self.reset_env_every_updates < 0:
+            raise ValueError("reset_env_every_updates 必须是非负整数")
+        if self.max_transitions_per_worker is not None and (
+            isinstance(self.max_transitions_per_worker, bool) or self.max_transitions_per_worker <= 0
+        ):
+            raise ValueError("max_transitions_per_worker 必须是正整数或 None")
+        if not (0.0 <= self.train_pat_start_anneal_start_ratio <= 1.0):
+            raise ValueError("train_pat_start_anneal_start_ratio 必须在 [0, 1] 内")
+        if not (0.0 < self.lr_min_ratio <= 1.0):
+            raise ValueError("lr_min_ratio 必须在 (0, 1] 内")
         if not math.isfinite(self.discount_rate) or self.discount_rate <= 0.0:
             raise ValueError("discount_rate 必须是正有限数")
+
+
+def _scheduled_pat_start_weight(cfg: GRoutingTrainConfig, upd_idx: int) -> float | None:
+    """按更新轮次（0-indexed）线性退火冷建链 PAT 塑形权重，对齐 Hetero-MAPPO 口径。"""
+    if cfg.train_pat_start_weight is None:
+        return None
+    w0 = float(cfg.train_pat_start_weight)
+    if cfg.train_pat_start_weight_final is None:
+        return w0
+    w1 = float(cfg.train_pat_start_weight_final)
+    total = max(1, int(cfg.updates) - 1)
+    idx = max(0, int(upd_idx))
+    if idx >= total:
+        return w1
+    start_idx = float(cfg.train_pat_start_anneal_start_ratio) * float(total)
+    if float(idx) <= start_idx or start_idx >= float(total):
+        return w0
+    frac = min(1.0, max(0.0, (float(idx) - start_idx) / max(1e-12, float(total) - start_idx)))
+    return w0 + frac * (w1 - w0)
+
+
+def _scheduled_lr(cfg: GRoutingTrainConfig, upd_idx: int) -> float:
+    """计算当前更新轮次（0-indexed）的学习率，支持 fixed 与 cosine 退火。"""
+    if cfg.lr_schedule != "cosine":
+        return float(cfg.learning_rate)
+    total = max(1, int(cfg.updates) - 1)
+    progress = min(1.0, max(0.0, float(upd_idx) / float(total)))
+    min_lr = float(cfg.learning_rate) * float(cfg.lr_min_ratio)
+    return min_lr + 0.5 * (float(cfg.learning_rate) - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
 class LinkStateGNNEncoder(nn.Module):
@@ -132,24 +316,37 @@ class LinkStateGNNEncoder(nn.Module):
 class GRoutingQNetwork(nn.Module):
     """面向 K 条候选完整路径与控制动作的 Graph-DQN 动作价值网络 Q(o_{n,k}, a)。"""
 
-    def __init__(self, hidden_dim: int = 64, num_layers: int = 2) -> None:
+    def __init__(
+        self,
+        hidden_dim: int = 64,
+        num_layers: int = 2,
+        *,
+        enable_path_bw_features: bool = False,
+    ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
+        self.enable_path_bw_features = bool(enable_path_bw_features)
         self.encoder = LinkStateGNNEncoder(hidden_dim=hidden_dim, num_layers=num_layers)
         self.flow_proj = _mlp(HETERO_FLOW_DIM, hidden_dim, hidden_dim)
-        self.path_proj = _mlp(HETERO_PATH_DIM + hidden_dim, hidden_dim, hidden_dim)
+        path_in_dim = HETERO_PATH_DIM + hidden_dim + (
+            GROUTING_PATH_BW_DIM if self.enable_path_bw_features else 0
+        )
+        ctrl_in_dim = 2 * hidden_dim + (
+            GROUTING_FLOW_BW_DIM if self.enable_path_bw_features else 0
+        )
+        self.path_proj = _mlp(path_in_dim, hidden_dim, hidden_dim)
         self.q_route_head = nn.Sequential(
             nn.Linear(2 * hidden_dim, hidden_dim),
             nn.LeakyReLU(0.1),
             nn.Linear(hidden_dim, 1),
         )
         self.q_keep_head = nn.Sequential(
-            nn.Linear(2 * hidden_dim, hidden_dim),
+            nn.Linear(ctrl_in_dim, hidden_dim),
             nn.LeakyReLU(0.1),
             nn.Linear(hidden_dim, 1),
         )
         self.q_cancel_head = nn.Sequential(
-            nn.Linear(2 * hidden_dim, hidden_dim),
+            nn.Linear(ctrl_in_dim, hidden_dim),
             nn.LeakyReLU(0.1),
             nn.Linear(hidden_dim, 1),
         )
@@ -161,8 +358,41 @@ class GRoutingQNetwork(nn.Module):
             return h_edge.new_zeros((self.hidden_dim,))
         return h_edge.mean(dim=0)
 
+    def _align_route_q_vec(
+        self,
+        q_keep: torch.Tensor,
+        q_cancel: torch.Tensor | None,
+        q_routes: torch.Tensor | None,
+        route_slots: torch.Tensor | None,
+        n_actions: int,
+    ) -> torch.Tensor:
+        """按 path_action_slot 严格对齐 [KEEP, (可选 CANCEL), ROUTE...] 输出向量。"""
+        base_len = 2 if q_cancel is not None else 1
+        if q_routes is None or q_routes.numel() == 0:
+            parts = [q_keep]
+            if q_cancel is not None:
+                parts.append(q_cancel)
+            return torch.cat(parts, dim=0)
+        if route_slots is not None and n_actions >= base_len + q_routes.numel():
+            out = q_keep.new_full((n_actions,), -1e9)
+            out[0] = q_keep[0]
+            if q_cancel is not None:
+                out[1] = q_cancel[0]
+            out[route_slots] = q_routes
+            return out
+        parts = [q_keep]
+        if q_cancel is not None:
+            parts.append(q_cancel)
+        parts.append(q_routes)
+        return torch.cat(parts, dim=0)
+
     def q_values_single(
-        self, graph: HeteroGraphInput, flow_index: int
+        self,
+        graph: HeteroGraphInput,
+        flow_index: int,
+        *,
+        path_bw_feats: torch.Tensor | None = None,
+        flow_bw_ctx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """为单张图内指定流计算 [KEEP, (可选 CANCEL), ROUTE...] 动作的 Q 值向量。"""
         device = next(self.parameters()).device
@@ -171,23 +401,43 @@ class GRoutingQNetwork(nn.Module):
 
         x_flow = graph.flow_features.to(device)
         h_f = self.flow_proj(x_flow[flow_index])
-        base_ctx = torch.cat([h_f, edge_ctx], dim=-1)
-        q_parts = [self.q_keep_head(base_ctx)]
-        if graph.has_cancel[flow_index]:
-            q_parts.append(self.q_cancel_head(base_ctx))
+        if self.enable_path_bw_features:
+            if flow_bw_ctx is None:
+                f_bw = h_f.new_zeros((GROUTING_FLOW_BW_DIM,))
+            else:
+                f_bw = flow_bw_ctx.to(device=device, dtype=h_f.dtype)
+            base_ctx = torch.cat([h_f, edge_ctx, f_bw], dim=-1)
+        else:
+            base_ctx = torch.cat([h_f, edge_ctx], dim=-1)
+        q_keep = self.q_keep_head(base_ctx)
+        has_cancel = bool(graph.has_cancel[flow_index])
+        q_cancel = self.q_cancel_head(base_ctx) if has_cancel else None
 
         owner = graph.path_owner_flow.to(device)
         p_mask = owner == flow_index
+        n_actions = len(graph.actions[flow_index])
         if bool(p_mask.any()):
             x_path = graph.path_features.to(device)
             pe_path = graph.pe_path_idx.to(device)
             pe_edge = graph.pe_edge_idx.to(device)
             pooled_e = _scatter_mean(h_edge[pe_edge], pe_path, x_path.shape[0])
-            p_emb = self.path_proj(torch.cat([x_path[p_mask], pooled_e[p_mask]], dim=-1))
+            p_slots = graph.path_action_slot.to(device)[p_mask]
+            if self.enable_path_bw_features:
+                route_start = 2 if has_cancel else 1
+                if path_bw_feats is not None and path_bw_feats.shape[0] > 0:
+                    bw_src = path_bw_feats.to(device=device, dtype=x_path.dtype)
+                    rel_idx = (p_slots - route_start).clamp(0, bw_src.shape[0] - 1)
+                    p_bw = bw_src[rel_idx]
+                else:
+                    p_bw = x_path.new_zeros((int(p_mask.sum()), GROUTING_PATH_BW_DIM))
+                p_in = torch.cat([x_path[p_mask], p_bw, pooled_e[p_mask]], dim=-1)
+            else:
+                p_in = torch.cat([x_path[p_mask], pooled_e[p_mask]], dim=-1)
+            p_emb = self.path_proj(p_in)
             hf_rep = h_f.unsqueeze(0).expand(p_emb.shape[0], -1)
             q_routes = self.q_route_head(torch.cat([hf_rep, p_emb], dim=-1)).squeeze(-1)
-            q_parts.append(q_routes)
-        return torch.cat(q_parts, dim=0)
+            return self._align_route_q_vec(q_keep, q_cancel, q_routes, p_slots, n_actions)
+        return self._align_route_q_vec(q_keep, q_cancel, None, None, n_actions)
 
     def q_values_batch(
         self,
@@ -197,6 +447,10 @@ class GRoutingQNetwork(nn.Module):
         p_slices: list[tuple[int, int]],
         flow_indices: list[int],
         masks_dev: list[torch.Tensor],
+        *,
+        path_bw_list: list[torch.Tensor | None] | None = None,
+        flow_bw_batch: torch.Tensor | None = None,
+        path_action_slots_list: list[torch.Tensor | None] | None = None,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
         """在合并后的分块超图上并行前向计算全批样本的 Q 值向量，加速 GPU 批量梯度更新。"""
         device = next(self.parameters()).device
@@ -207,27 +461,81 @@ class GRoutingQNetwork(nn.Module):
 
         if bg.path_features.shape[0] > 0:
             pooled_e = _scatter_mean(h_edge[bg.pe_edge_idx], bg.pe_path_idx, bg.path_features.shape[0])
-            p_emb_all = self.path_proj(torch.cat([bg.path_features, pooled_e], dim=-1))
+            if self.enable_path_bw_features:
+                # 仅在每个子图的目标流候选路径行填入自身异构带宽特征，其余辅助流路径行置零
+                all_p_bw = bg.path_features.new_zeros((bg.path_features.shape[0], GROUTING_PATH_BW_DIM))
+                if path_bw_list is not None:
+                    for i, f_local in enumerate(flow_indices):
+                        bw_i = path_bw_list[i]
+                        if bw_i is None or bw_i.shape[0] == 0:
+                            continue
+                        pa, pb = p_slices[i]
+                        if pb <= pa:
+                            continue
+                        gf = f_starts[i] + f_local
+                        pm = bg.path_owner_flow[pa:pb] == gf
+                        if not bool(pm.any()):
+                            continue
+                        bw_dev = bw_i.to(device=device, dtype=all_p_bw.dtype)
+                        route_start = 2 if bg.has_cancel[gf] else 1
+                        slots_i = (
+                            path_action_slots_list[i].to(device)
+                            if (path_action_slots_list is not None and path_action_slots_list[i] is not None)
+                            else bg.path_action_slot[pa:pb]
+                        )
+                        rel_idx = (slots_i[pm] - route_start).clamp(0, bw_dev.shape[0] - 1)
+                        p_idx = torch.nonzero(pm, as_tuple=False).squeeze(-1) + pa
+                        all_p_bw[p_idx] = bw_dev[rel_idx]
+                p_in = torch.cat([bg.path_features, all_p_bw, pooled_e], dim=-1)
+            else:
+                p_in = torch.cat([bg.path_features, pooled_e], dim=-1)
+            p_emb_all = self.path_proj(p_in)
             q_route_all = self.q_route_head(
                 torch.cat([h_flow_all[bg.path_owner_flow], p_emb_all], dim=-1)
             ).squeeze(-1)
         else:
             q_route_all = h_flow_all.new_zeros((0,))
 
+        if self.enable_path_bw_features:
+            if flow_bw_batch is None:
+                f_bw_all = h_flow_all.new_zeros((n_sub, GROUTING_FLOW_BW_DIM))
+            else:
+                f_bw_all = flow_bw_batch.to(device=device, dtype=h_flow_all.dtype)
+        else:
+            f_bw_all = None
+
         q_lists: list[torch.Tensor] = []
         max_qs: list[torch.Tensor] = []
         for i, f_local in enumerate(flow_indices):
             gf = f_starts[i] + f_local
-            base = torch.cat([h_flow_all[gf], edge_ctx_all[i]], dim=-1)
-            parts = [self.q_keep_head(base)]
-            if bg.has_cancel[gf]:
-                parts.append(self.q_cancel_head(base))
+            if f_bw_all is not None:
+                base = torch.cat([h_flow_all[gf], edge_ctx_all[i], f_bw_all[i]], dim=-1)
+            else:
+                base = torch.cat([h_flow_all[gf], edge_ctx_all[i]], dim=-1)
+            q_keep = self.q_keep_head(base)
+            has_cancel = bool(bg.has_cancel[gf])
+            q_cancel = self.q_cancel_head(base) if has_cancel else None
             pa, pb = p_slices[i]
+            n_actions = int(masks_dev[i].shape[0])
             if pb > pa:
                 pm = bg.path_owner_flow[pa:pb] == gf
                 if bool(pm.any()):
-                    parts.append(q_route_all[pa:pb][pm])
-            q_vec = torch.cat(parts, dim=0)
+                    slots_i = (
+                        path_action_slots_list[i].to(device)
+                        if (path_action_slots_list is not None and path_action_slots_list[i] is not None)
+                        else bg.path_action_slot[pa:pb]
+                    )
+                    q_vec = self._align_route_q_vec(
+                        q_keep,
+                        q_cancel,
+                        q_route_all[pa:pb][pm],
+                        slots_i[pm] if slots_i.numel() == (pb - pa) else None,
+                        n_actions,
+                    )
+                else:
+                    q_vec = self._align_route_q_vec(q_keep, q_cancel, None, None, n_actions)
+            else:
+                q_vec = self._align_route_q_vec(q_keep, q_cancel, None, None, n_actions)
             q_lists.append(q_vec)
             masked_q = q_vec.masked_fill(~masks_dev[i], -1e9)
             max_qs.append(masked_q.max())
@@ -247,6 +555,10 @@ class DQNTransition:
     next_graph: HeteroGraphInput | None
     next_flow_index: int
     next_mask: torch.Tensor | None
+    path_bw_feats: torch.Tensor | None = None
+    flow_bw_ctx: torch.Tensor | None = None
+    next_path_bw_feats: torch.Tensor | None = None
+    next_flow_bw_ctx: torch.Tensor | None = None
 
 
 def _flow_order(snapshot: Snapshot, order_rng: random.Random, order_mode: str) -> tuple[int, ...]:
@@ -263,6 +575,46 @@ def _flow_order(snapshot: Snapshot, order_rng: random.Random, order_mode: str) -
     )
 
 
+def _build_round_graph_state(
+    snapshot: Snapshot,
+    *,
+    use_lookahead: bool,
+    use_compact: bool,
+    ep_ratios: dict[int, float] | None,
+    readiness_cache: dict,
+    use_local_graph: bool,
+) -> tuple[RoundGraphCache | None, dict[int, int] | None, HeteroGraphInput | None]:
+    """按需初始化本轮增量图缓存，供逐流局部子图加速提取。"""
+    if not use_local_graph or not snapshot.flows:
+        return None, None, None
+    round_cache = RoundGraphCache(snapshot)
+    base_graph = build_hetero_graph(
+        snapshot,
+        allow_cancel=True,
+        use_lookahead=use_lookahead,
+        compact_edges=use_compact,
+        endpoint_avail_ratios=ep_ratios,
+        readiness_cache=readiness_cache,
+        round_cache=round_cache,
+    )
+    if round_cache.base is None or round_cache.topology_overflow:
+        return round_cache, None, base_graph
+    base_f_idx_map = {fid_v: idx_v for idx_v, fid_v in enumerate(base_graph.flow_ids)}
+    return round_cache, base_f_idx_map, base_graph
+
+
+def _valid_flags_for_options(env, work_snap: Snapshot, fid: int, options) -> tuple[list[bool], list | None]:
+    """批量或逐动作校验物理可行掩码。"""
+    can_preview_batch = getattr(env, "can_preview_actions", None)
+    if can_preview_batch is not None:
+        return list(can_preview_batch(work_snap, fid, options)), None
+    can_preview = getattr(env, "can_preview_action", None)
+    if can_preview is not None:
+        return [bool(can_preview(work_snap, fid, opt)) for opt in options], None
+    previews = [env.preview_action(work_snap, fid, opt) for opt in options]
+    return [pv is not None for pv in previews], previews
+
+
 def _collect_dqn_transitions(
     env,
     q_net: GRoutingQNetwork,
@@ -274,6 +626,12 @@ def _collect_dqn_transitions(
     order_mode: str = "random",
     use_lookahead: bool = True,
     discount_rate: float = 0.01,
+    rollout_physical_seconds: float | None = None,
+    rollout_event_cap: int = 512,
+    enable_path_bw_features: bool = False,
+    use_local_graph: bool = False,
+    skip_forced_transitions: bool = False,
+    max_transitions_per_worker: int | None = None,
 ) -> tuple[list[DQNTransition], dict]:
     """在 CPU 环境上按物理掩码执行 ε-greedy 逐流采样并构造连续折扣转移。
 
@@ -281,6 +639,10 @@ def _collect_dqn_transitions(
     上轮转移先暂存于 pending，待该流在下轮实际顺序解码时再闭合写入 transitions；
     对已在中间退出网络的流闭合为终态，rollout 末步则基于当前物理快照做无副作用的
     顺序贪心预览闭合。
+
+    当 skip_forced_transitions=True 时，仅在当前步存在多个合法动作时写入 pending，
+    但下一轮若该流已在 pending 中，即使下一轮是强迫单动作状态仍会用其闭合上一轮转移，
+    以保证 Bellman 目标状态严格一致。
     """
     transitions: list[DQNTransition] = []
     compact = len(env.geometry.edges) > 500
@@ -288,12 +650,45 @@ def _collect_dqn_transitions(
     total_cand = 0
     masked_cand = 0
     flow_steps = 0
-    pending: dict[int, tuple[HeteroGraphInput, int, torch.Tensor, int, float, float]] = {}
+    events_done = 0
+    waiting_cost_sum = 0.0
+    interruption_cost_sum = 0.0
+    latency_cost_sum = 0.0
+    raw_cost_sum = 0.0
+    non_exempt_switch_penalty_sum = 0.0
+    t0_env = float(env.time)
+    pending: dict[
+        int,
+        tuple[
+            HeteroGraphInput,
+            int,
+            torch.Tensor,
+            int,
+            float,
+            float,
+            torch.Tensor | None,
+            torch.Tensor | None,
+        ],
+    ] = {}
     last_result_snapshot: Snapshot | None = None
+    max_events = (
+        rollout_steps
+        if rollout_physical_seconds is None
+        else max(1, int(rollout_event_cap))
+    )
 
     def _close_exited_flows(active_fids: set[int] | frozenset[int]) -> None:
         for fid_done in [k for k in pending if k not in active_fids]:
-            g_cur, f_idx_cur, m_cur, a_idx_cur, rew_cur, dur_cur = pending.pop(fid_done)
+            (
+                g_cur,
+                f_idx_cur,
+                m_cur,
+                a_idx_cur,
+                rew_cur,
+                dur_cur,
+                pbw_cur,
+                fbw_cur,
+            ) = pending.pop(fid_done)
             transitions.append(
                 DQNTransition(
                     graph=g_cur,
@@ -305,12 +700,22 @@ def _collect_dqn_transitions(
                     next_graph=None,
                     next_flow_index=-1,
                     next_mask=None,
+                    path_bw_feats=pbw_cur,
+                    flow_bw_ctx=fbw_cur,
+                    next_path_bw_feats=None,
+                    next_flow_bw_ctx=None,
                 )
             )
 
     with torch.no_grad():
-        for _ in range(rollout_steps):
-            snapshot = env.observe()
+        for _ in range(max_events):
+            if (
+                rollout_physical_seconds is not None
+                and events_done > 0
+                and (float(env.time) - t0_env) >= float(rollout_physical_seconds) - 1e-9
+            ):
+                break
+            snapshot = env.observe() if last_result_snapshot is None else last_result_snapshot
             snapshot = btrdr_candidate_snapshot(
                 snapshot,
                 processing_s=env.config.relay_processing_s,
@@ -321,32 +726,79 @@ def _collect_dqn_transitions(
             _close_exited_flows(snapshot.flows.keys())
             order = _flow_order(snapshot, order_rng, order_mode)
 
-            round_records: dict[int, tuple[HeteroGraphInput, int, torch.Tensor, int]] = {}
+            round_records: dict[
+                int,
+                tuple[
+                    HeteroGraphInput,
+                    int,
+                    torch.Tensor,
+                    int,
+                    torch.Tensor | None,
+                    torch.Tensor | None,
+                ],
+            ] = {}
             actions = {}
             work_snap = snapshot
             use_compact = compact or len(work_snap.links) > 500
             ep_ratios = compute_endpoint_avail_ratios(work_snap) if use_compact else None
+            readiness_cache: dict = {}
+            round_cache, base_f_idx_map, _ = _build_round_graph_state(
+                work_snap,
+                use_lookahead=use_lookahead,
+                use_compact=use_compact,
+                ep_ratios=ep_ratios,
+                readiness_cache=readiness_cache,
+                use_local_graph=use_local_graph,
+            )
             for fid in order:
-                graph = build_hetero_graph(
-                    work_snap,
-                    allow_cancel=True,
-                    use_lookahead=use_lookahead,
-                    compact_edges=use_compact,
-                    endpoint_avail_ratios=ep_ratios,
-                )
-                f_idx = graph.flow_ids.index(fid)
-                options = graph.actions[f_idx]
-                can_preview = getattr(env, "can_preview_action", None)
-                if can_preview is not None:
-                    previews = None
-                    valid_flags = [can_preview(work_snap, fid, opt) for opt in options]
+                if (
+                    round_cache is not None
+                    and base_f_idx_map is not None
+                    and not round_cache.topology_overflow
+                    and fid in base_f_idx_map
+                ):
+                    graph, f_idx = round_cache.build_local_substep_graph(
+                        work_snap,
+                        base_f_idx_map[fid],
+                        allow_cancel=True,
+                        use_lookahead=use_lookahead,
+                        compact_edges=use_compact,
+                        endpoint_avail_ratios=ep_ratios,
+                        readiness_cache=readiness_cache,
+                    )
                 else:
-                    previews = [env.preview_action(work_snap, fid, opt) for opt in options]
-                    valid_flags = [pv is not None for pv in previews]
+                    graph = build_hetero_graph(
+                        work_snap,
+                        allow_cancel=True,
+                        use_lookahead=use_lookahead,
+                        compact_edges=use_compact,
+                        endpoint_avail_ratios=ep_ratios,
+                        readiness_cache=readiness_cache,
+                    )
+                    f_idx = graph.flow_ids.index(fid)
+
+                options = graph.actions[f_idx]
+                valid_flags, previews = _valid_flags_for_options(env, work_snap, fid, options)
                 mask = torch.tensor(valid_flags, dtype=torch.bool)
+                if enable_path_bw_features:
+                    path_bw, flow_bw = compute_grouting_own_bw_features(
+                        env, work_snap, fid, options, valid_flags
+                    )
+                else:
+                    path_bw, flow_bw = None, None
+
                 if fid in pending:
-                    # 用本轮包含前序流实际占用后的图和掩码闭合上一轮样本
-                    g_prev, f_idx_prev, m_prev, a_prev, rew_prev, dur_prev = pending.pop(fid)
+                    # 用本轮包含前序流实际占用后的图、掩码及自身带宽特征闭合上一轮样本
+                    (
+                        g_prev,
+                        f_idx_prev,
+                        m_prev,
+                        a_prev,
+                        rew_prev,
+                        dur_prev,
+                        pbw_prev,
+                        fbw_prev,
+                    ) = pending.pop(fid)
                     transitions.append(
                         DQNTransition(
                             graph=g_prev,
@@ -358,6 +810,10 @@ def _collect_dqn_transitions(
                             next_graph=graph,
                             next_flow_index=f_idx,
                             next_mask=mask,
+                            path_bw_feats=pbw_prev,
+                            flow_bw_ctx=fbw_prev,
+                            next_path_bw_feats=path_bw,
+                            next_flow_bw_ctx=flow_bw,
                         )
                     )
 
@@ -366,32 +822,58 @@ def _collect_dqn_transitions(
                     1 for o, ok in zip(options, valid_flags) if o.kind == ActionKind.ROUTE and not ok
                 )
                 valid_indices = [i for i, ok in enumerate(valid_flags) if ok]
-                if exp_rng.random() < epsilon:
+                is_forced = len(valid_indices) <= 1
+                if is_forced:
+                    act_idx = valid_indices[0]
+                elif exp_rng.random() < epsilon:
                     act_idx = exp_rng.choice(valid_indices)
                 else:
-                    q_vec = q_net.q_values_single(graph, f_idx)
+                    if enable_path_bw_features:
+                        q_vec = q_net.q_values_single(
+                            graph,
+                            f_idx,
+                            path_bw_feats=path_bw,
+                            flow_bw_ctx=flow_bw,
+                        )
+                    else:
+                        q_vec = q_net.q_values_single(graph, f_idx)
                     act_idx = int(q_vec.masked_fill(~mask, -1e9).argmax())
 
-                round_records[fid] = (graph, f_idx, mask, act_idx)
+                if not (skip_forced_transitions and is_forced):
+                    round_records[fid] = (graph, f_idx, mask, act_idx, path_bw, flow_bw)
                 actions[fid] = options[act_idx]
-                work_snap = (
+                next_snap = (
                     env.preview_action(work_snap, fid, options[act_idx])
                     if previews is None
                     else previews[act_idx]
                 )
+                if round_cache is not None and next_snap is not None:
+                    round_cache.advance(work_snap, next_snap, fid)
                 work_snap = replace(
-                    work_snap,
+                    next_snap,
                     candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
                 )
                 flow_steps += 1
 
             result = env.step(actions, order=order, discount_rate=discount_rate)
+            events_done += 1
             rew = float(result.discounted_reward)
             dur = float(result.duration_s)
             reward_sum += rew
+            comps = getattr(result, "components", {}) or {}
+            w_c = float(comps.get("waiting", 0.0))
+            i_c = float(comps.get("interruption", 0.0))
+            l_c = float(comps.get("latency", 0.0))
+            sw_c = float(comps.get("switch", 0.0))
+            waiting_cost_sum += w_c
+            interruption_cost_sum += i_c
+            latency_cost_sum += l_c
+            raw_cost_sum += w_c + i_c + l_c
+            non_exempt_switch_penalty_sum += sw_c
             last_result_snapshot = result.snapshot
             for fid_cur, rec in round_records.items():
-                pending[fid_cur] = (*rec, rew, dur)
+                g_r, fi_r, m_r, ai_r, pbw_r, fbw_r = rec
+                pending[fid_cur] = (g_r, fi_r, m_r, ai_r, rew, dur, pbw_r, fbw_r)
 
         if pending and last_result_snapshot is not None:
             _close_exited_flows(last_result_snapshot.flows.keys())
@@ -410,26 +892,62 @@ def _collect_dqn_transitions(
                 work_snap = term_snap
                 use_compact = compact or len(work_snap.links) > 500
                 ep_ratios = compute_endpoint_avail_ratios(work_snap) if use_compact else None
+                readiness_cache = {}
+                round_cache, base_f_idx_map, _ = _build_round_graph_state(
+                    work_snap,
+                    use_lookahead=use_lookahead,
+                    use_compact=use_compact,
+                    ep_ratios=ep_ratios,
+                    readiness_cache=readiness_cache,
+                    use_local_graph=use_local_graph,
+                )
                 for fid in preview_order:
-                    graph = build_hetero_graph(
-                        work_snap,
-                        allow_cancel=True,
-                        use_lookahead=use_lookahead,
-                        compact_edges=use_compact,
-                        endpoint_avail_ratios=ep_ratios,
-                    )
-                    f_idx = graph.flow_ids.index(fid)
-                    options = graph.actions[f_idx]
-                    can_preview = getattr(env, "can_preview_action", None)
-                    if can_preview is not None:
-                        previews = None
-                        valid_flags = [can_preview(work_snap, fid, opt) for opt in options]
+                    if (
+                        round_cache is not None
+                        and base_f_idx_map is not None
+                        and not round_cache.topology_overflow
+                        and fid in base_f_idx_map
+                    ):
+                        graph, f_idx = round_cache.build_local_substep_graph(
+                            work_snap,
+                            base_f_idx_map[fid],
+                            allow_cancel=True,
+                            use_lookahead=use_lookahead,
+                            compact_edges=use_compact,
+                            endpoint_avail_ratios=ep_ratios,
+                            readiness_cache=readiness_cache,
+                        )
                     else:
-                        previews = [env.preview_action(work_snap, fid, opt) for opt in options]
-                        valid_flags = [pv is not None for pv in previews]
+                        graph = build_hetero_graph(
+                            work_snap,
+                            allow_cancel=True,
+                            use_lookahead=use_lookahead,
+                            compact_edges=use_compact,
+                            endpoint_avail_ratios=ep_ratios,
+                            readiness_cache=readiness_cache,
+                        )
+                        f_idx = graph.flow_ids.index(fid)
+
+                    options = graph.actions[f_idx]
+                    valid_flags, previews = _valid_flags_for_options(env, work_snap, fid, options)
                     mask = torch.tensor(valid_flags, dtype=torch.bool)
+                    if enable_path_bw_features:
+                        path_bw, flow_bw = compute_grouting_own_bw_features(
+                            env, work_snap, fid, options, valid_flags
+                        )
+                    else:
+                        path_bw, flow_bw = None, None
                     if fid in pending:
-                        g_prev, f_idx_prev, m_prev, a_prev, rew_prev, dur_prev = pending.pop(fid)
+                        (
+                            g_prev,
+                            f_idx_prev,
+                            m_prev,
+                            a_prev,
+                            rew_prev,
+                            dur_prev,
+                            pbw_prev,
+                            fbw_prev,
+                        ) = pending.pop(fid)
                         transitions.append(
                             DQNTransition(
                                 graph=g_prev,
@@ -441,30 +959,71 @@ def _collect_dqn_transitions(
                                 next_graph=graph,
                                 next_flow_index=f_idx,
                                 next_mask=mask,
+                                path_bw_feats=pbw_prev,
+                                flow_bw_ctx=fbw_prev,
+                                next_path_bw_feats=path_bw,
+                                next_flow_bw_ctx=flow_bw,
                             )
                         )
                     if not pending:
                         break
-                    q_vec = q_net.q_values_single(graph, f_idx)
+                    if enable_path_bw_features:
+                        q_vec = q_net.q_values_single(
+                            graph,
+                            f_idx,
+                            path_bw_feats=path_bw,
+                            flow_bw_ctx=flow_bw,
+                        )
+                    else:
+                        q_vec = q_net.q_values_single(graph, f_idx)
                     act_idx = int(q_vec.masked_fill(~mask, -1e9).argmax())
-                    work_snap = (
+                    next_snap = (
                         env.preview_action(work_snap, fid, options[act_idx])
                         if previews is None
                         else previews[act_idx]
                     )
+                    if round_cache is not None and next_snap is not None:
+                        round_cache.advance(work_snap, next_snap, fid)
                     work_snap = replace(
-                        work_snap,
+                        next_snap,
                         candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
                     )
 
+    total_transitions_before_cap = len(transitions)
+    if (
+        max_transitions_per_worker is not None
+        and len(transitions) > int(max_transitions_per_worker)
+    ):
+        transitions = exp_rng.sample(transitions, int(max_transitions_per_worker))
+
     stats = {
-        "mean_reward": reward_sum / max(rollout_steps, 1),
+        "mean_reward": reward_sum / max(events_done, 1),
+        "reward_sum": reward_sum,
+        "events": events_done,
+        "physical_s": float(env.time) - t0_env,
         "flow_steps": flow_steps,
+        "waiting_cost_sum": waiting_cost_sum,
+        "interruption_cost_sum": interruption_cost_sum,
+        "latency_cost_sum": latency_cost_sum,
+        "raw_cost_sum": raw_cost_sum,
+        "non_exempt_switch_penalty_sum": non_exempt_switch_penalty_sum,
         "masked_candidate_ratio": (masked_cand / total_cand) if total_cand > 0 else 0.0,
         "env_time": float(env.time),
         "invalid": int(env.totals["invalid"]),
+        "total_transitions_before_cap": total_transitions_before_cap,
     }
     return transitions, stats
+
+
+def _build_shaped_train_raw(raw_config: dict, cfg: GRoutingTrainConfig, pat_start_weight: float | None) -> dict:
+    """生成仅用于训练环境采样的塑形配置副本，绝不修改原始配置字典。"""
+    return apply_training_shaping_weights(
+        raw_config,
+        switch_weight=cfg.train_switch_weight,
+        pat_start_weight=pat_start_weight,
+        exempt_proactive_s=cfg.train_switch_exempt_proactive_s,
+        pat_exempt_proactive=cfg.train_pat_exempt_proactive,
+    )
 
 
 def _dqn_worker_collect(args: tuple) -> tuple[list[DQNTransition], dict]:
@@ -485,7 +1044,11 @@ def _dqn_worker_collect(args: tuple) -> tuple[list[DQNTransition], dict]:
     random.seed(seed)
     torch.manual_seed(seed)
     env = build_env_from_raw(seed, raw_config)
-    net = GRoutingQNetwork(hidden_dim=cfg.hidden_dim, num_layers=cfg.num_gnn_layers).to("cpu")
+    net = GRoutingQNetwork(
+        hidden_dim=cfg.hidden_dim,
+        num_layers=cfg.num_gnn_layers,
+        enable_path_bw_features=cfg.enable_path_bw_features,
+    ).to("cpu")
     net.load_state_dict(state_cpu)
     net.eval()
     return _collect_dqn_transitions(
@@ -498,6 +1061,12 @@ def _dqn_worker_collect(args: tuple) -> tuple[list[DQNTransition], dict]:
         order_mode=cfg.order_mode,
         use_lookahead=cfg.use_lookahead,
         discount_rate=cfg.discount_rate,
+        rollout_physical_seconds=cfg.rollout_physical_seconds,
+        rollout_event_cap=cfg.rollout_event_cap,
+        enable_path_bw_features=cfg.enable_path_bw_features,
+        use_local_graph=cfg.use_local_graph,
+        skip_forced_transitions=cfg.skip_forced_transitions,
+        max_transitions_per_worker=cfg.max_transitions_per_worker,
     )
 
 
@@ -509,32 +1078,74 @@ def _dqn_persistent_worker(
     phase_stride_s: float,
     shared_table_spec: dict | None = None,
 ) -> None:
-    """持久化 GRouting 采样进程，维持连续时间环境不重置。"""
+    """持久化 GRouting 采样进程，支持塑形权重、稳态预热、周期重置与 PAT 惩罚退火。"""
     env = None
     try:
         from .parallel import _configure_worker_threads
 
         _configure_worker_threads()
         cfg = GRoutingTrainConfig(**cfg_dict)
-        seed = cfg.seed + worker_id * 1009
-        random.seed(seed)
-        torch.manual_seed(seed)
+        reset_epoch = 0
+        cur_pat_w = _scheduled_pat_start_weight(cfg, 0)
+        train_raw = _build_shaped_train_raw(raw_config, cfg, cur_pat_w)
+
+        base_seed = cfg.seed + worker_id * 1009
+        base_order_seed = cfg.order_seed + worker_id * 1009
+        random.seed(base_seed)
+        torch.manual_seed(base_seed)
         env = build_env_from_raw(
-            seed,
-            raw_config,
+            base_seed,
+            train_raw,
             start_time_offset_s=worker_id * phase_stride_s,
             shared_table_spec=shared_table_spec,
         )
-        net = GRoutingQNetwork(hidden_dim=cfg.hidden_dim, num_layers=cfg.num_gnn_layers).to("cpu")
+        if cfg.warmup_seconds > 0.0:
+            _warmup_env_with_btrdr(env, cfg.warmup_seconds, base_order_seed, cfg.use_lookahead)
+        net = GRoutingQNetwork(
+            hidden_dim=cfg.hidden_dim,
+            num_layers=cfg.num_gnn_layers,
+            enable_path_bw_features=cfg.enable_path_bw_features,
+        ).to("cpu")
         net.eval()
-        order_rng = random.Random(cfg.order_seed + worker_id * 1009)
+        order_rng = random.Random(base_order_seed)
         exp_rng = random.Random(cfg.seed + 7919 + worker_id * 1009)
         conn.send(("ready", worker_id))
         while True:
             msg = conn.recv()
             if msg is None:
                 break
-            state_cpu, rollout_steps, epsilon = msg
+            if len(msg) == 5:
+                state_cpu, rollout_steps, epsilon, pat_w_msg, do_reset = msg
+            else:
+                state_cpu, rollout_steps, epsilon = msg
+                pat_w_msg = None
+                do_reset = False
+
+            if do_reset:
+                reset_epoch += 1
+                if env is not None and hasattr(env.geometry, "close"):
+                    env.geometry.close()
+                cur_seed = base_seed + reset_epoch * 100_003
+                cur_order_seed = base_order_seed + reset_epoch * 100_003
+                eff_pat_w = pat_w_msg if pat_w_msg is not None else cur_pat_w
+                cur_pat_w = eff_pat_w
+                reset_raw = _build_shaped_train_raw(raw_config, cfg, eff_pat_w)
+                env = build_env_from_raw(
+                    cur_seed,
+                    reset_raw,
+                    start_time_offset_s=worker_id * phase_stride_s,
+                    shared_table_spec=shared_table_spec,
+                )
+                if cfg.warmup_seconds > 0.0:
+                    _warmup_env_with_btrdr(env, cfg.warmup_seconds, cur_order_seed, cfg.use_lookahead)
+                order_rng = random.Random(cur_order_seed)
+            elif pat_w_msg is not None and env.config.weights.pat_start != pat_w_msg:
+                cur_pat_w = float(pat_w_msg)
+                env.config = replace(
+                    env.config,
+                    weights=replace(env.config.weights, pat_start=cur_pat_w),
+                )
+
             net.load_state_dict(state_cpu)
             trans, stats = _collect_dqn_transitions(
                 env,
@@ -546,6 +1157,12 @@ def _dqn_persistent_worker(
                 order_mode=cfg.order_mode,
                 use_lookahead=cfg.use_lookahead,
                 discount_rate=cfg.discount_rate,
+                rollout_physical_seconds=cfg.rollout_physical_seconds,
+                rollout_event_cap=cfg.rollout_event_cap,
+                enable_path_bw_features=cfg.enable_path_bw_features,
+                use_local_graph=cfg.use_local_graph,
+                skip_forced_transitions=cfg.skip_forced_transitions,
+                max_transitions_per_worker=cfg.max_transitions_per_worker,
             )
             conn.send(("ok", trans, stats))
     except BaseException as exc:  # pragma: no cover
@@ -564,16 +1181,41 @@ def _update_double_dqn(
     discount_rate: float,
     max_grad_norm: float,
     device: torch.device,
-) -> tuple[float, float]:
+    *,
+    use_amp_bf16: bool = False,
+) -> tuple[float, float, float]:
     """基于连续时间折扣 γ_n = exp(-β Δt_n) 执行批量 Double-DQN 损失更新。"""
     bg_raw, _, egid_raw, f_starts, p_slices = _merge_disjoint_graphs([t.graph for t in batch])
     bg = _to_device_graph(bg_raw, device)
     egid = egid_raw.to(device)
     masks_dev = [t.mask.to(device) for t in batch]
-    q_lists, _ = q_net.q_values_batch(
-        bg, egid, f_starts, p_slices, [t.flow_index for t in batch], masks_dev
-    )
-    q_taken = torch.stack([q_lists[i][t.action_index] for i, t in enumerate(batch)])
+    slots_list = [t.graph.path_action_slot for t in batch]
+    if q_net.enable_path_bw_features:
+        pbw_list = [t.path_bw_feats for t in batch]
+        fbw_batch = torch.stack(
+            [
+                t.flow_bw_ctx if t.flow_bw_ctx is not None else torch.zeros((GROUTING_FLOW_BW_DIM,))
+                for t in batch
+            ],
+            dim=0,
+        )
+    else:
+        pbw_list = None
+        fbw_batch = None
+
+    with _amp_bf16_ctx(device, use_amp_bf16):
+        q_lists, _ = q_net.q_values_batch(
+            bg,
+            egid,
+            f_starts,
+            p_slices,
+            [t.flow_index for t in batch],
+            masks_dev,
+            path_bw_list=pbw_list,
+            flow_bw_batch=fbw_batch,
+            path_action_slots_list=slots_list,
+        )
+    q_taken = torch.stack([q_lists[i][t.action_index] for i, t in enumerate(batch)]).float()
 
     rewards = torch.tensor([t.reward for t in batch], dtype=torch.float32, device=device)
     durations = torch.tensor([t.duration_s for t in batch], dtype=torch.float32, device=device)
@@ -591,13 +1233,49 @@ def _update_double_dqn(
             negid = negid_raw.to(device)
             n_masks = [t.next_mask.to(device) for t in n_sub]
             n_fidxs = [t.next_flow_index for t in n_sub]
+            n_slots_list = [t.next_graph.path_action_slot for t in n_sub]
+            if q_net.enable_path_bw_features:
+                npbw_list = [t.next_path_bw_feats for t in n_sub]
+                nfbw_batch = torch.stack(
+                    [
+                        t.next_flow_bw_ctx
+                        if t.next_flow_bw_ctx is not None
+                        else torch.zeros((GROUTING_FLOW_BW_DIM,))
+                        for t in n_sub
+                    ],
+                    dim=0,
+                )
+            else:
+                npbw_list = None
+                nfbw_batch = None
             # Double-DQN：在线网选最优合法动作，目标网估值
-            nq_online, _ = q_net.q_values_batch(nbg, negid, nf_starts, np_slices, n_fidxs, n_masks)
-            nq_target, _ = target_net.q_values_batch(nbg, negid, nf_starts, np_slices, n_fidxs, n_masks)
+            with _amp_bf16_ctx(device, use_amp_bf16):
+                nq_online, _ = q_net.q_values_batch(
+                    nbg,
+                    negid,
+                    nf_starts,
+                    np_slices,
+                    n_fidxs,
+                    n_masks,
+                    path_bw_list=npbw_list,
+                    flow_bw_batch=nfbw_batch,
+                    path_action_slots_list=n_slots_list,
+                )
+                nq_target, _ = target_net.q_values_batch(
+                    nbg,
+                    negid,
+                    nf_starts,
+                    np_slices,
+                    n_fidxs,
+                    n_masks,
+                    path_bw_list=npbw_list,
+                    flow_bw_batch=nfbw_batch,
+                    path_action_slots_list=n_slots_list,
+                )
             next_vals = []
             for k in range(len(n_sub)):
-                best_a = int(nq_online[k].masked_fill(~n_masks[k], -1e9).argmax())
-                next_vals.append(nq_target[k][best_a])
+                best_a = int(nq_online[k].float().masked_fill(~n_masks[k], -1e9).argmax())
+                next_vals.append(nq_target[k][best_a].float())
             next_val_t = torch.stack(next_vals)
             idx_t = torch.tensor(non_term_indices, dtype=torch.long, device=device)
             targets[idx_t] = rewards[idx_t] + gammas[idx_t] * next_val_t
@@ -613,7 +1291,61 @@ def _update_double_dqn(
         )
     )
     optimizer.step()
-    return float(loss.detach()), grad_norm
+    return float(loss.detach()), grad_norm, float(q_taken.detach().mean())
+
+
+def _calibrate_q_steady_state_bias(
+    q_net: GRoutingQNetwork,
+    target_net: GRoutingQNetwork,
+    total_reward_sum: float,
+    total_physical_s: float,
+    discount_rate: float,
+) -> dict | None:
+    """按首轮经验稳态奖励率初始化三个动作头末层偏置，消除连续时间 Q 网络初期乐观漂移。"""
+    if total_physical_s <= 1e-9 or not math.isfinite(discount_rate) or discount_rate <= 0.0:
+        return None
+    reward_rate = float(total_reward_sum) / float(total_physical_s)
+    target_q = reward_rate / float(discount_rate)
+    heads = (q_net.q_keep_head[-1], q_net.q_cancel_head[-1], q_net.q_route_head[-1])
+    biases = [float(h.bias.detach().mean().item()) for h in heads if getattr(h, "bias", None) is not None]
+    if not biases:
+        return None
+    cur_mean = sum(biases) / len(biases)
+    shift = target_q - cur_mean
+    with torch.no_grad():
+        for h in heads:
+            if getattr(h, "bias", None) is not None:
+                h.bias.add_(shift)
+    target_net.load_state_dict(q_net.state_dict())
+    return {
+        "reward_rate": reward_rate,
+        "target_q0": target_q,
+        "cur_q0": cur_mean,
+        "shift": shift,
+    }
+
+
+def _save_grouting_checkpoint(
+    path: Path,
+    q_net: GRoutingQNetwork,
+    cfg_dict: dict,
+    env_cfg_dict: dict,
+    sc_cfg_dict: dict | None,
+    summary_dict: dict,
+) -> None:
+    """统一格式落盘 GRouting 检查点，确保 load_any_policy 与中间快照均可直接加载。"""
+    torch.save(
+        {
+            "algorithm": "grouting_dqn",
+            "model_state": {k: v.detach().cpu() for k, v in q_net.state_dict().items()},
+            "config": cfg_dict,
+            "environment_config": env_cfg_dict,
+            "scenario_config": sc_cfg_dict,
+            "allow_rejection": bool(env_cfg_dict.get("allow_rejection", False)),
+            "summary": summary_dict,
+        },
+        path,
+    )
 
 
 def train_grouting(
@@ -638,9 +1370,15 @@ def train_grouting(
     torch.manual_seed(config.seed)
     device = _resolve_device(config.device)
 
-    q_net = GRoutingQNetwork(hidden_dim=config.hidden_dim, num_layers=config.num_gnn_layers).to(device)
+    q_net = GRoutingQNetwork(
+        hidden_dim=config.hidden_dim,
+        num_layers=config.num_gnn_layers,
+        enable_path_bw_features=config.enable_path_bw_features,
+    ).to(device)
     target_net = GRoutingQNetwork(
-        hidden_dim=config.hidden_dim, num_layers=config.num_gnn_layers
+        hidden_dim=config.hidden_dim,
+        num_layers=config.num_gnn_layers,
+        enable_path_bw_features=config.enable_path_bw_features,
     ).to(device)
     target_net.load_state_dict(q_net.state_dict())
     target_net.eval()
@@ -649,6 +1387,7 @@ def train_grouting(
     replay: deque[DQNTransition] = deque(maxlen=config.replay_capacity)
     rng = random.Random(config.seed + 313)
     cfg_dict = asdict(config)
+    ckpt_update_set = set(int(u) for u in config.checkpoint_updates)
 
     # 创建单进程或持久并行环境池
     processes: list = []
@@ -657,19 +1396,30 @@ def train_grouting(
     single_cpu_net = None
     single_order_rng = None
     single_exp_rng = None
+    single_reset_epoch = 0
 
+    init_pat_w = _scheduled_pat_start_weight(config, 0)
     if num_workers <= 1:
-        single_env = build_env_from_raw(config.seed, raw_config)
+        train_raw = _build_shaped_train_raw(raw_config, config, init_pat_w)
+        single_env = build_env_from_raw(config.seed, train_raw)
+        if config.warmup_seconds > 0.0:
+            _warmup_env_with_btrdr(single_env, config.warmup_seconds, config.order_seed, config.use_lookahead)
         single_cpu_net = GRoutingQNetwork(
-            hidden_dim=config.hidden_dim, num_layers=config.num_gnn_layers
+            hidden_dim=config.hidden_dim,
+            num_layers=config.num_gnn_layers,
+            enable_path_bw_features=config.enable_path_bw_features,
         ).to("cpu")
         single_cpu_net.eval()
         single_order_rng = random.Random(config.order_seed)
         single_exp_rng = random.Random(config.seed + 7919)
         env_cfg_dict = asdict(single_env.config)
         sc_cfg_dict = getattr(single_env, "scenario_config", None)
+        _restore_unshaped_weights(raw_config, env_cfg_dict)
     shared_table = None
     history: list[dict] = []
+    cumulative_physical_s = 0.0
+    total_events_accum = 0
+    q_init_info: dict | None = None
     t_start = perf_counter()
     try:
         if num_workers > 1:
@@ -688,6 +1438,7 @@ def train_grouting(
             )
             env_cfg_dict = asdict(probe_env.config)
             sc_cfg_dict = getattr(probe_env, "scenario_config", None)
+            _restore_unshaped_weights(raw_config, env_cfg_dict)
             if hasattr(probe_env.geometry, "close"):
                 probe_env.geometry.close()
             ctx = multiprocessing.get_context("spawn")
@@ -707,6 +1458,23 @@ def train_grouting(
                 if not isinstance(msg, tuple) or msg[0] != "ready":
                     raise RuntimeError(f"GRouting 工作进程 {wid} 启动失败：{msg}")
 
+        # 提前写入 config.json，便于 Studio WebUI 在训练进行中读取完整实验元数据
+        (output_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "scenario": sc_cfg_dict,
+                    "environment": env_cfg_dict,
+                    "training": cfg_dict,
+                    "num_workers": int(num_workers),
+                },
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
         with artifacts[1].open("x", encoding="utf-8") as log_file, make_progress(
             total=config.updates,
             desc=f"train(grouting,w={num_workers})",
@@ -716,10 +1484,37 @@ def train_grouting(
             for upd in range(config.updates):
                 frac = upd / max(1, config.updates - 1)
                 epsilon = config.epsilon_start + frac * (config.epsilon_end - config.epsilon_start)
+                cur_lr = _scheduled_lr(config, upd)
+                for pg in optimizer.param_groups:
+                    pg["lr"] = cur_lr
+                cur_pat_w = _scheduled_pat_start_weight(config, upd)
+                do_reset = (
+                    config.reset_env_every_updates > 0
+                    and upd > 0
+                    and upd % int(config.reset_env_every_updates) == 0
+                )
                 state_cpu = {k: v.detach().cpu() for k, v in q_net.state_dict().items()}
                 t0 = perf_counter()
                 worker_stats: list[dict] = []
                 if num_workers <= 1:
+                    if do_reset:
+                        single_reset_epoch += 1
+                        if hasattr(single_env.geometry, "close"):
+                            single_env.geometry.close()
+                        cur_seed = config.seed + single_reset_epoch * 100_003
+                        cur_order_seed = config.order_seed + single_reset_epoch * 100_003
+                        reset_raw = _build_shaped_train_raw(raw_config, config, cur_pat_w)
+                        single_env = build_env_from_raw(cur_seed, reset_raw)
+                        if config.warmup_seconds > 0.0:
+                            _warmup_env_with_btrdr(
+                                single_env, config.warmup_seconds, cur_order_seed, config.use_lookahead
+                            )
+                        single_order_rng = random.Random(cur_order_seed)
+                    elif cur_pat_w is not None and single_env.config.weights.pat_start != cur_pat_w:
+                        single_env.config = replace(
+                            single_env.config,
+                            weights=replace(single_env.config.weights, pat_start=cur_pat_w),
+                        )
                     single_cpu_net.load_state_dict(state_cpu)
                     trans, st = _collect_dqn_transitions(
                         single_env,
@@ -731,12 +1526,18 @@ def train_grouting(
                         order_mode=config.order_mode,
                         use_lookahead=config.use_lookahead,
                         discount_rate=config.discount_rate,
+                        rollout_physical_seconds=config.rollout_physical_seconds,
+                        rollout_event_cap=config.rollout_event_cap,
+                        enable_path_bw_features=config.enable_path_bw_features,
+                        use_local_graph=config.use_local_graph,
+                        skip_forced_transitions=config.skip_forced_transitions,
+                        max_transitions_per_worker=config.max_transitions_per_worker,
                     )
                     replay.extend(trans)
                     worker_stats.append(st)
                 else:
                     for conn in conns:
-                        conn.send((state_cpu, config.rollout_steps, epsilon))
+                        conn.send((state_cpu, config.rollout_steps, epsilon, cur_pat_w, do_reset))
                     for wid, conn in enumerate(conns):
                         reply = conn.recv()
                         if not isinstance(reply, tuple) or reply[0] != "ok":
@@ -745,16 +1546,34 @@ def train_grouting(
                         worker_stats.append(reply[2])
                 t_collect = perf_counter() - t0
 
+                batch_total_physical_s = sum(float(s.get("physical_s", 0.0)) for s in worker_stats)
+                batch_events = sum(int(s.get("events", 0)) for s in worker_stats)
+                batch_reward_sum = sum(float(s.get("reward_sum", 0.0)) for s in worker_stats)
+                cumulative_physical_s += batch_total_physical_s
+                total_events_accum += batch_events
+                denom_s = max(batch_total_physical_s, 1e-9)
+
+                # 首轮采样后按经验稳态奖励率平移 Q 输出头偏置，消除连续时间初期乐观漂移
+                if upd == 0 and config.q_steady_state_init:
+                    q_init_info = _calibrate_q_steady_state_bias(
+                        q_net,
+                        target_net,
+                        batch_reward_sum,
+                        batch_total_physical_s,
+                        config.discount_rate,
+                    )
+
                 t1 = perf_counter()
                 q_net.train()
                 losses: list[float] = []
                 gnorms: list[float] = []
+                q_means: list[float] = []
                 if len(replay) >= 1:
                     buf_list = list(replay)
                     bs = min(config.batch_size, len(buf_list))
                     for _ in range(config.updates_per_collect):
                         batch = rng.sample(buf_list, bs)
-                        l_val, g_val = _update_double_dqn(
+                        l_val, g_val, qm_val = _update_double_dqn(
                             q_net,
                             target_net,
                             optimizer,
@@ -762,9 +1581,11 @@ def train_grouting(
                             config.discount_rate,
                             config.max_grad_norm,
                             device,
+                            use_amp_bf16=config.use_amp_bf16,
                         )
                         losses.append(l_val)
                         gnorms.append(g_val)
+                        q_means.append(qm_val)
                 q_net.eval()
                 if (upd + 1) % config.target_sync_interval == 0:
                     target_net.load_state_dict(q_net.state_dict())
@@ -773,24 +1594,84 @@ def train_grouting(
                 row = {
                     "update": upd + 1,
                     "epsilon": epsilon,
+                    "lr": cur_lr,
+                    "pat_start_weight": cur_pat_w,
                     "replay_size": len(replay),
                     "td_loss": (sum(losses) / len(losses)) if losses else 0.0,
+                    "q_mean": (sum(q_means) / len(q_means)) if q_means else 0.0,
                     "gradient_norm": (sum(gnorms) / len(gnorms)) if gnorms else 0.0,
+                    "grad_updates": len(losses),
                     "mean_reward": sum(s["mean_reward"] for s in worker_stats) / len(worker_stats),
+                    "reward_per_physical_s": batch_reward_sum / denom_s,
+                    "batch_total_physical_s": batch_total_physical_s,
+                    "cumulative_physical_s": cumulative_physical_s,
+                    "batch_events": batch_events,
+                    "raw_cost_per_physical_s": sum(float(s.get("raw_cost_sum", 0.0)) for s in worker_stats)
+                    / denom_s,
+                    "waiting_per_physical_s": sum(float(s.get("waiting_cost_sum", 0.0)) for s in worker_stats)
+                    / denom_s,
+                    "interruption_per_physical_s": sum(
+                        float(s.get("interruption_cost_sum", 0.0)) for s in worker_stats
+                    )
+                    / denom_s,
+                    "latency_per_physical_s": sum(float(s.get("latency_cost_sum", 0.0)) for s in worker_stats)
+                    / denom_s,
+                    "non_exempt_switch_penalty_per_physical_s": sum(
+                        float(s.get("non_exempt_switch_penalty_sum", 0.0)) for s in worker_stats
+                    )
+                    / denom_s,
                     "masked_candidate_ratio": sum(s["masked_candidate_ratio"] for s in worker_stats)
                     / len(worker_stats),
+                    "transitions_collected": sum(
+                        int(s.get("total_transitions_before_cap", 0)) for s in worker_stats
+                    ),
                     "environment_time": worker_stats[0]["env_time"],
                     "total_invalid": sum(s["invalid"] for s in worker_stats),
                     "rollout_collect_s": t_collect,
                     "dqn_update_s": t_upd,
-                    "steps": (upd + 1) * config.rollout_steps * max(1, num_workers),
+                    "steps": total_events_accum,
                 }
+                if upd == 0 and q_init_info is not None:
+                    row["q_init_shift"] = q_init_info["shift"]
+                    row["q_init_target_q0"] = q_init_info["target_q0"]
                 history.append(row)
                 log_file.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
                 log_file.flush()
+                if (upd + 1) in ckpt_update_set:
+                    mid_summary = {
+                        "algorithm": "grouting_dqn",
+                        "config": cfg_dict,
+                        "num_workers": int(num_workers),
+                        "resolved_device": str(device),
+                        "update": upd + 1,
+                        "cumulative_physical_s": cumulative_physical_s,
+                        "last_update": row,
+                        "environment_config": env_cfg_dict,
+                        "scenario_config": sc_cfg_dict,
+                    }
+                    _save_grouting_checkpoint(
+                        output_dir / f"update-{upd + 1:04d}.pt",
+                        q_net,
+                        cfg_dict,
+                        env_cfg_dict,
+                        sc_cfg_dict,
+                        mid_summary,
+                    )
+                if show_progress:
+                    print(
+                        f"Update {upd + 1}/{config.updates} | "
+                        f"phys={cumulative_physical_s:.0f}s | "
+                        f"raw={row['raw_cost_per_physical_s']:.2f} "
+                        f"(w={row['waiting_per_physical_s']:.2f}, i={row['interruption_per_physical_s']:.2f}, "
+                        f"sw={row['non_exempt_switch_penalty_per_physical_s']:.2f}) | "
+                        f"loss={row['td_loss']:.2f} q={row['q_mean']:.1f} eps={epsilon:.3f} | "
+                        f"inv={row['total_invalid']} | "
+                        f"col={t_collect:.1f}s upd={t_upd:.1f}s",
+                        flush=True,
+                    )
                 pbar.set_postfix(
                     loss=f"{row['td_loss']:.2f}",
-                    r=f"{row['mean_reward']:.1f}",
+                    raw=f"{row['raw_cost_per_physical_s']:.1f}",
                     eps=f"{epsilon:.2f}",
                     refresh=False,
                 )
@@ -818,36 +1699,20 @@ def train_grouting(
         "num_workers": int(num_workers),
         "resolved_device": str(device),
         "total_wall_seconds": perf_counter() - t_start,
-        "total_steps": config.rollout_steps * config.updates * max(1, num_workers),
+        "total_steps": total_events_accum,
+        "cumulative_physical_s": cumulative_physical_s,
+        "q_init_info": q_init_info,
         "last_update": history[-1],
         "environment_config": env_cfg_dict,
         "scenario_config": sc_cfg_dict,
     }
-    (output_dir / "config.json").write_text(
-        json.dumps(
-            {
-                "scenario": sc_cfg_dict,
-                "environment": env_cfg_dict,
-                "training": cfg_dict,
-                "num_workers": int(num_workers),
-            },
-            ensure_ascii=False,
-            indent=2,
-            allow_nan=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    torch.save(
-        {
-            "model_state": {k: v.detach().cpu() for k, v in q_net.state_dict().items()},
-            "config": cfg_dict,
-            "environment_config": env_cfg_dict,
-            "scenario_config": sc_cfg_dict,
-            "allow_rejection": bool(env_cfg_dict.get("allow_rejection", False)),
-            "summary": summary,
-        },
+    _save_grouting_checkpoint(
         artifacts[0],
+        q_net,
+        cfg_dict,
+        env_cfg_dict,
+        sc_cfg_dict,
+        summary,
     )
     artifacts[2].write_text(
         json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False),
@@ -868,6 +1733,8 @@ class LoadedGRoutingPolicy:
         order_mode: str = "random",
         order_seed: int = 17,
         use_lookahead: bool = True,
+        enable_path_bw_features: bool = False,
+        use_local_graph: bool = False,
     ) -> None:
         self.q_net = q_net.eval()
         self.allow_rejection = allow_rejection
@@ -875,6 +1742,8 @@ class LoadedGRoutingPolicy:
         self.order_mode = order_mode
         self.order_rng = random.Random(order_seed)
         self.use_lookahead = use_lookahead
+        self.enable_path_bw_features = bool(enable_path_bw_features)
+        self.use_local_graph = bool(use_local_graph)
         self.last_round_stats: dict = {}
 
     def decide(self, env, snapshot):
@@ -901,28 +1770,60 @@ class LoadedGRoutingPolicy:
         work_snap = snapshot
         compact = len(work_snap.links) > 500
         ep_ratios = compute_endpoint_avail_ratios(work_snap) if compact else None
+        readiness_cache: dict = {}
+        round_cache, base_f_idx_map, _ = _build_round_graph_state(
+            work_snap,
+            use_lookahead=self.use_lookahead,
+            use_compact=compact,
+            ep_ratios=ep_ratios,
+            readiness_cache=readiness_cache,
+            use_local_graph=self.use_local_graph,
+        )
         total_cand = masked_cand = only_keep_cnt = only_kc_cnt = seq_sum = 0
 
         with torch.no_grad():
             for fid in order:
-                graph = build_hetero_graph(
-                    work_snap,
-                    allow_cancel=True,
-                    use_lookahead=self.use_lookahead,
-                    compact_edges=compact,
-                    endpoint_avail_ratios=ep_ratios,
-                )
-                f_idx = graph.flow_ids.index(fid)
-                options = graph.actions[f_idx]
-                can_preview = getattr(env, "can_preview_action", None)
-                if can_preview is not None:
-                    previews = None
-                    valid_flags = [can_preview(work_snap, fid, o) for o in options]
+                if (
+                    round_cache is not None
+                    and base_f_idx_map is not None
+                    and not round_cache.topology_overflow
+                    and fid in base_f_idx_map
+                ):
+                    graph, f_idx = round_cache.build_local_substep_graph(
+                        work_snap,
+                        base_f_idx_map[fid],
+                        allow_cancel=True,
+                        use_lookahead=self.use_lookahead,
+                        compact_edges=compact,
+                        endpoint_avail_ratios=ep_ratios,
+                        readiness_cache=readiness_cache,
+                    )
                 else:
-                    previews = [env.preview_action(work_snap, fid, o) for o in options]
-                    valid_flags = [pv is not None for pv in previews]
+                    graph = build_hetero_graph(
+                        work_snap,
+                        allow_cancel=True,
+                        use_lookahead=self.use_lookahead,
+                        compact_edges=compact,
+                        endpoint_avail_ratios=ep_ratios,
+                        readiness_cache=readiness_cache,
+                    )
+                    f_idx = graph.flow_ids.index(fid)
+
+                options = graph.actions[f_idx]
+                valid_flags, previews = _valid_flags_for_options(env, work_snap, fid, options)
                 mask = torch.tensor(valid_flags, dtype=torch.bool)
-                q_vec = self.q_net.q_values_single(graph, f_idx)
+                if self.enable_path_bw_features:
+                    path_bw, flow_bw = compute_grouting_own_bw_features(
+                        env, work_snap, fid, options, valid_flags
+                    )
+                else:
+                    path_bw, flow_bw = None, None
+                q_vec = self.q_net.q_values_single(
+                    graph,
+                    f_idx,
+                    path_bw_feats=path_bw,
+                    flow_bw_ctx=flow_bw,
+                )
                 masked_q = q_vec.masked_fill(~mask, -torch.inf)
                 act_idx = int(masked_q.argmax())
 
@@ -943,13 +1844,15 @@ class LoadedGRoutingPolicy:
                         only_keep_cnt += 1
 
                 actions[fid] = options[act_idx]
-                work_snap = (
+                next_snap = (
                     env.preview_action(work_snap, fid, options[act_idx])
                     if previews is None
                     else previews[act_idx]
                 )
+                if round_cache is not None and next_snap is not None:
+                    round_cache.advance(work_snap, next_snap, fid)
                 work_snap = replace(
-                    work_snap,
+                    next_snap,
                     candidates={k: v for k, v in work_snap.candidates.items() if k != fid},
                 )
 
@@ -981,7 +1884,11 @@ def load_grouting_policy(
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = GRoutingTrainConfig(**saved["config"])
     target_dev = _resolve_device(device)
-    net = GRoutingQNetwork(hidden_dim=cfg.hidden_dim, num_layers=cfg.num_gnn_layers).to(target_dev)
+    net = GRoutingQNetwork(
+        hidden_dim=cfg.hidden_dim,
+        num_layers=cfg.num_gnn_layers,
+        enable_path_bw_features=cfg.enable_path_bw_features,
+    ).to(target_dev)
     net.load_state_dict(saved["model_state"])
     return LoadedGRoutingPolicy(
         net,
@@ -990,4 +1897,6 @@ def load_grouting_policy(
         order_mode=cfg.order_mode,
         order_seed=cfg.order_seed if order_seed is None else order_seed,
         use_lookahead=cfg.use_lookahead,
+        enable_path_bw_features=cfg.enable_path_bw_features,
+        use_local_graph=cfg.use_local_graph,
     )
