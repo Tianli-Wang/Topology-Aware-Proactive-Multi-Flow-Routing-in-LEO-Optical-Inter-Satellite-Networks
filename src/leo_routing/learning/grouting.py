@@ -51,7 +51,32 @@ from .trainer import _resolve_device
 
 # 光链路适配版 GRouting 仅面向自身流提取异构带宽特征（严格不包含任何同伴竞争特征）
 GROUTING_PATH_BW_DIM: int = 6
-GROUTING_FLOW_BW_DIM: int = 3
+GROUTING_FLOW_BW_DIM: int = 4
+
+
+def _own_flow_regime(
+    has_srv: bool,
+    has_tar: bool,
+    is_expiring: bool,
+    has_bw_upgrade: bool,
+) -> int:
+    """严格基于自身流状态的 5 类动作偏置分区（零同伴信息）。
+
+    - `0`: 稳态在服（无在建、未临期、无带宽升级机会）→ 偏置 `-3.5`，抑制无关换路
+    - `1`: 临期在服（剩余寿命 <= 10s 且传不完）→ 偏置 `+3.0`，积极发起主动预切换
+    - `2`: 待接入 / 中断恢复（无在服、无在建）→ 偏置 `+2.0`，积极接入
+    - `3`: 在建目标（`target_path` 正在 PAT 建链中）→ 偏置 `-2.5`，避免半途频繁取消
+    - `4`: 可提速降速在服（存在严格更快的合法升级路径）→ 偏置 `+0.5`，温和探索升级
+    """
+    if has_tar:
+        return 3
+    if not has_srv:
+        return 2
+    if is_expiring:
+        return 1
+    if has_bw_upgrade:
+        return 4
+    return 0
 
 
 def _own_effective_rate(env, flow, path) -> float:
@@ -78,14 +103,18 @@ def compute_grouting_own_bw_features(
     fid: int,
     options: tuple[Action, ...] | list[Action],
     valid_flags: tuple[bool, ...] | list[bool],
+    *,
+    use_lookahead: bool = True,
+    expiring_trigger_s: float = 10.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """为 GRouting 提取严格“仅自身流”异构带宽感知特征（绝不访问他流状态或候选）。
 
     返回 `(path_bw_feats, flow_bw_ctx)`：
-    - `flow_bw_ctx` 形状 `(3,)`：
+    - `flow_bw_ctx` 形状 `(4,)`：
       - `[0]` 是否存在在服路径 `has_srv`（0/1）
       - `[1]` 当前在服有效速率满足比 `min(1, eff_srv / req_rate)`（无在服时为 0）
       - `[2]` 当前在服剩余传输时长对数 `log1p(rem_tx_srv)`（无在服时为 0）
+      - `[3]` 自身临期标志 `is_expiring`（0/1，仅读取自身在服路径剩余寿命与自身剩余传输时长）
     - `path_bw_feats` 形状 `(num_routes, 6)`，按 `options` 中 `ROUTE` 动作出现顺序一一对齐：
       - `[0]` 候选路径有效速率满足比 `min(1, eff_rate_p / req_rate)`
       - `[1]` 相对自身最快合法候选的传输耗时惩罚 `log1p(max(0, tx_time_p - min_own_tx_time))`（非法候选置 0）
@@ -100,8 +129,21 @@ def compute_grouting_own_bw_features(
     eff_srv = _own_effective_rate(env, flow, flow.service_path) if has_srv else float(flow.rate)
     srv_sat = min(1.0, eff_srv / req_rate) if has_srv else 0.0
     rem_tx_srv = (flow.remaining_data / max(eff_srv, 1e-6)) if has_srv else 0.0
+    is_expiring = 0.0
+    if has_srv and flow.target_path is None and use_lookahead:
+        min_life = min(
+            (snapshot.future_lifetime.get(e, 0.0) for e in flow.service_path),
+            default=0.0,
+        )
+        if min_life <= float(expiring_trigger_s) and rem_tx_srv > min_life:
+            is_expiring = 1.0
     flow_bw_ctx = torch.tensor(
-        [1.0 if has_srv else 0.0, srv_sat, math.log1p(max(0.0, rem_tx_srv)) if has_srv else 0.0],
+        [
+            1.0 if has_srv else 0.0,
+            srv_sat,
+            math.log1p(max(0.0, rem_tx_srv)) if has_srv else 0.0,
+            is_expiring,
+        ],
         dtype=torch.float32,
     )
 
@@ -196,12 +238,25 @@ class GRoutingTrainConfig:
     lr_min_ratio: float = 0.1
     use_amp_bf16: bool = False
     checkpoint_updates: tuple[int, ...] = ()
+    # 自身流 5 态可学习动作偏置与状态感知探索（严格零同伴信息，避免随机初始化扁平动作头引发切换风暴）
+    enable_action_type_bias: bool = False
+    route_type_bias_init: tuple[float, ...] = (-3.5, 3.0, 2.0, -2.5, 0.5)
+    cancel_bias_init: float = -2.5
+    stable_epsilon_scale: float = 1.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.checkpoint_updates, tuple):
             object.__setattr__(
                 self, "checkpoint_updates", tuple(int(x) for x in self.checkpoint_updates)
             )
+        if not isinstance(self.route_type_bias_init, tuple):
+            object.__setattr__(
+                self, "route_type_bias_init", tuple(float(x) for x in self.route_type_bias_init)
+            )
+        if len(self.route_type_bias_init) != 5:
+            raise ValueError("route_type_bias_init 必须包含 5 个自身流状态偏置")
+        if not (0.0 <= self.stable_epsilon_scale <= 1.0):
+            raise ValueError("stable_epsilon_scale 必须在 [0, 1] 内")
         if self.order_mode not in ("random", "arrival", "reverse"):
             raise ValueError("order_mode 须为 random、arrival 或 reverse")
         if self.device not in ("cpu", "cuda", "auto"):
@@ -323,10 +378,14 @@ class GRoutingQNetwork(nn.Module):
         num_layers: int = 2,
         *,
         enable_path_bw_features: bool = False,
+        enable_action_type_bias: bool = False,
+        route_type_bias_init: tuple[float, ...] = (-3.5, 3.0, 2.0, -2.5, 0.5),
+        cancel_bias_init: float = -2.5,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
         self.enable_path_bw_features = bool(enable_path_bw_features)
+        self.enable_action_type_bias = bool(enable_action_type_bias)
         self.encoder = LinkStateGNNEncoder(hidden_dim=hidden_dim, num_layers=num_layers)
         self.flow_proj = _mlp(HETERO_FLOW_DIM, hidden_dim, hidden_dim)
         path_in_dim = HETERO_PATH_DIM + hidden_dim + (
@@ -351,6 +410,17 @@ class GRoutingQNetwork(nn.Module):
             nn.LeakyReLU(0.1),
             nn.Linear(hidden_dim, 1),
         )
+        self.q_route_type_bias: nn.Parameter | None = (
+            nn.Parameter(torch.tensor(tuple(float(x) for x in route_type_bias_init), dtype=torch.float32))
+            if self.enable_action_type_bias
+            else None
+        )
+        if self.enable_action_type_bias:
+            with torch.no_grad():
+                # 仅置位动作类型初始偏置相对间距，确保稳态 Q 平移后依然保持相对优劣
+                self.q_keep_head[-1].bias.zero_()
+                self.q_route_head[-1].bias.zero_()
+                self.q_cancel_head[-1].bias.fill_(float(cancel_bias_init))
 
     def _global_edge_context(
         self, h_edge: torch.Tensor, graph: HeteroGraphInput, device: torch.device
@@ -369,21 +439,18 @@ class GRoutingQNetwork(nn.Module):
     ) -> torch.Tensor:
         """按 path_action_slot 严格对齐 [KEEP, (可选 CANCEL), ROUTE...] 输出向量。"""
         base_len = 2 if q_cancel is not None else 1
+        qk = q_keep.reshape(1)
+        qc = None if q_cancel is None else q_cancel.reshape(1)
         if q_routes is None or q_routes.numel() == 0:
-            parts = [q_keep]
-            if q_cancel is not None:
-                parts.append(q_cancel)
-            return torch.cat(parts, dim=0)
+            return qk if qc is None else torch.cat([qk, qc], dim=0)
         if route_slots is not None and n_actions >= base_len + q_routes.numel():
-            out = q_keep.new_full((n_actions,), -1e9)
-            out[0] = q_keep[0]
-            if q_cancel is not None:
-                out[1] = q_cancel[0]
+            out = qk.new_full((n_actions,), -1e9)
+            out[0] = qk[0]
+            if qc is not None:
+                out[1] = qc[0]
             out[route_slots] = q_routes
             return out
-        parts = [q_keep]
-        if q_cancel is not None:
-            parts.append(q_cancel)
+        parts = [qk] if qc is None else [qk, qc]
         parts.append(q_routes)
         return torch.cat(parts, dim=0)
 
@@ -401,13 +468,15 @@ class GRoutingQNetwork(nn.Module):
         edge_ctx = self._global_edge_context(h_edge, graph, device)
 
         x_flow = graph.flow_features.to(device)
-        h_f = self.flow_proj(x_flow[flow_index])
+        xf_row = x_flow[flow_index]
+        h_f = self.flow_proj(xf_row)
+        f_bw_local: torch.Tensor | None = None
         if self.enable_path_bw_features:
             if flow_bw_ctx is None:
-                f_bw = h_f.new_zeros((GROUTING_FLOW_BW_DIM,))
+                f_bw_local = h_f.new_zeros((GROUTING_FLOW_BW_DIM,))
             else:
-                f_bw = flow_bw_ctx.to(device=device, dtype=h_f.dtype)
-            base_ctx = torch.cat([h_f, edge_ctx, f_bw], dim=-1)
+                f_bw_local = flow_bw_ctx.to(device=device, dtype=h_f.dtype)
+            base_ctx = torch.cat([h_f, edge_ctx, f_bw_local], dim=-1)
         else:
             base_ctx = torch.cat([h_f, edge_ctx], dim=-1)
         q_keep = self.q_keep_head(base_ctx)
@@ -437,6 +506,17 @@ class GRoutingQNetwork(nn.Module):
             p_emb = self.path_proj(p_in)
             hf_rep = h_f.unsqueeze(0).expand(p_emb.shape[0], -1)
             q_routes = self.q_route_head(torch.cat([hf_rep, p_emb], dim=-1)).squeeze(-1)
+            if self.enable_action_type_bias and self.q_route_type_bias is not None:
+                has_srv = bool(xf_row[5].item() > 0.5)
+                has_tar = bool(xf_row[7].item() > 0.5)
+                is_exp = bool(f_bw_local is not None and f_bw_local[3].item() > 0.5)
+                has_up = bool(
+                    path_bw_feats is not None
+                    and path_bw_feats.shape[0] > 0
+                    and (path_bw_feats[:, 3] > 1e-4).any().item()
+                )
+                regime = _own_flow_regime(has_srv, has_tar, is_exp, has_up)
+                q_routes = q_routes + self.q_route_type_bias[regime].to(dtype=q_routes.dtype)
             return self._align_route_q_vec(q_keep, q_cancel, q_routes, p_slots, n_actions)
         return self._align_route_q_vec(q_keep, q_cancel, None, None, n_actions)
 
@@ -452,41 +532,78 @@ class GRoutingQNetwork(nn.Module):
         path_bw_list: list[torch.Tensor | None] | None = None,
         flow_bw_batch: torch.Tensor | None = None,
         path_action_slots_list: list[torch.Tensor | None] | None = None,
+        p_owner_cpu: torch.Tensor | None = None,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
-        """在合并后的分块超图上并行前向计算全批样本的 Q 值向量，加速 GPU 批量梯度更新。"""
+        """在合并后的分块超图上向量化前向计算全批样本的 Q 值向量，消除循环内 CUDA 同步与小内核开销。"""
         device = next(self.parameters()).device
         n_sub = len(flow_indices)
         h_edge = self.encoder.encode_edges(bg, device)
         edge_ctx_all = _scatter_mean(h_edge, edge_gid, n_sub)
         h_flow_all = self.flow_proj(bg.flow_features)
 
+        gf_list = [f_starts[i] + flow_indices[i] for i in range(n_sub)]
+        gf_tensor = torch.tensor(gf_list, device=device, dtype=torch.long)
+
+        if self.enable_path_bw_features:
+            if flow_bw_batch is None:
+                f_bw_all = h_flow_all.new_zeros((n_sub, GROUTING_FLOW_BW_DIM))
+            else:
+                f_bw_all = flow_bw_batch.to(device=device, dtype=h_flow_all.dtype)
+            base_all = torch.cat([h_flow_all[gf_tensor], edge_ctx_all, f_bw_all], dim=-1)
+        else:
+            f_bw_all = None
+            base_all = torch.cat([h_flow_all[gf_tensor], edge_ctx_all], dim=-1)
+
+        # 单次合批计算全部样本的 KEEP / CANCEL Q 值，避免 256 次串行小 Linear 内核启动
+        q_keep_all = self.q_keep_head(base_all).squeeze(-1)
+        q_cancel_all = self.q_cancel_head(base_all).squeeze(-1)
+
+        # 在 CPU 上一次性解析每条样本目标流的路径索引与动作槽位，彻底消除循环内 CUDA host-sync
+        owner_ref = p_owner_cpu if p_owner_cpu is not None else bg.path_owner_flow.detach().cpu()
+        sample_p_info: list[tuple[torch.Tensor | None, torch.Tensor | None]] = []
+        has_upgrade_cpu: list[bool] = []
+        scat_p_idx_parts: list[torch.Tensor] = []
+        scat_bw_parts: list[torch.Tensor] = []
+        for i in range(n_sub):
+            gf = gf_list[i]
+            pa, pb = p_slices[i]
+            bw_i = path_bw_list[i] if (path_bw_list is not None and i < len(path_bw_list)) else None
+            has_upgrade_cpu.append(
+                bool(bw_i is not None and bw_i.shape[0] > 0 and bool((bw_i[:, 3] > 1e-4).any()))
+            )
+            if pb <= pa:
+                sample_p_info.append((None, None))
+                continue
+            pm_cpu = owner_ref[pa:pb] == gf
+            if not bool(pm_cpu.any()):
+                sample_p_info.append((None, None))
+                continue
+            local_pos = torch.nonzero(pm_cpu, as_tuple=False).squeeze(-1)
+            global_p_idx = local_pos + pa
+            slots_src = (
+                path_action_slots_list[i]
+                if (path_action_slots_list is not None and path_action_slots_list[i] is not None)
+                else None
+            )
+            if slots_src is not None and slots_src.numel() == (pb - pa):
+                slots_sel = slots_src[local_pos]
+            else:
+                slots_sel = None
+            sample_p_info.append((global_p_idx, slots_sel))
+            if self.enable_path_bw_features and bw_i is not None and bw_i.shape[0] > 0 and slots_sel is not None:
+                route_start = 2 if bg.has_cancel[gf] else 1
+                rel_idx = (slots_sel - route_start).clamp(0, bw_i.shape[0] - 1)
+                scat_p_idx_parts.append(global_p_idx)
+                scat_bw_parts.append(bw_i[rel_idx].to(dtype=torch.float32))
+
         if bg.path_features.shape[0] > 0:
             pooled_e = _scatter_mean(h_edge[bg.pe_edge_idx], bg.pe_path_idx, bg.path_features.shape[0])
             if self.enable_path_bw_features:
-                # 仅在每个子图的目标流候选路径行填入自身异构带宽特征，其余辅助流路径行置零
                 all_p_bw = bg.path_features.new_zeros((bg.path_features.shape[0], GROUTING_PATH_BW_DIM))
-                if path_bw_list is not None:
-                    for i, f_local in enumerate(flow_indices):
-                        bw_i = path_bw_list[i]
-                        if bw_i is None or bw_i.shape[0] == 0:
-                            continue
-                        pa, pb = p_slices[i]
-                        if pb <= pa:
-                            continue
-                        gf = f_starts[i] + f_local
-                        pm = bg.path_owner_flow[pa:pb] == gf
-                        if not bool(pm.any()):
-                            continue
-                        bw_dev = bw_i.to(device=device, dtype=all_p_bw.dtype)
-                        route_start = 2 if bg.has_cancel[gf] else 1
-                        slots_i = (
-                            path_action_slots_list[i].to(device)
-                            if (path_action_slots_list is not None and path_action_slots_list[i] is not None)
-                            else bg.path_action_slot[pa:pb]
-                        )
-                        rel_idx = (slots_i[pm] - route_start).clamp(0, bw_dev.shape[0] - 1)
-                        p_idx = torch.nonzero(pm, as_tuple=False).squeeze(-1) + pa
-                        all_p_bw[p_idx] = bw_dev[rel_idx]
+                if scat_p_idx_parts:
+                    scat_idx_dev = torch.cat(scat_p_idx_parts, dim=0).to(device=device, dtype=torch.long)
+                    scat_bw_dev = torch.cat(scat_bw_parts, dim=0).to(device=device, dtype=all_p_bw.dtype)
+                    all_p_bw[scat_idx_dev] = scat_bw_dev
                 p_in = torch.cat([bg.path_features, all_p_bw, pooled_e], dim=-1)
             else:
                 p_in = torch.cat([bg.path_features, pooled_e], dim=-1)
@@ -497,49 +614,45 @@ class GRoutingQNetwork(nn.Module):
         else:
             q_route_all = h_flow_all.new_zeros((0,))
 
-        if self.enable_path_bw_features:
-            if flow_bw_batch is None:
-                f_bw_all = h_flow_all.new_zeros((n_sub, GROUTING_FLOW_BW_DIM))
-            else:
-                f_bw_all = flow_bw_batch.to(device=device, dtype=h_flow_all.dtype)
+        # 向量化计算全批样本的 5 态自身流动作偏置
+        if self.enable_action_type_bias and self.q_route_type_bias is not None:
+            xf_sel = bg.flow_features[gf_tensor]
+            has_srv_t = xf_sel[:, 5] > 0.5
+            has_tar_t = xf_sel[:, 7] > 0.5
+            is_exp_t = (
+                (f_bw_all[:, 3] > 0.5)
+                if f_bw_all is not None
+                else torch.zeros((n_sub,), dtype=torch.bool, device=device)
+            )
+            has_up_t = torch.tensor(has_upgrade_cpu, dtype=torch.bool, device=device)
+            reg_t = torch.zeros((n_sub,), dtype=torch.long, device=device)
+            reg_t = torch.where(has_up_t & has_srv_t, torch.full_like(reg_t, 4), reg_t)
+            reg_t = torch.where(is_exp_t & has_srv_t, torch.full_like(reg_t, 1), reg_t)
+            reg_t = torch.where(~has_srv_t, torch.full_like(reg_t, 2), reg_t)
+            reg_t = torch.where(has_tar_t, torch.full_like(reg_t, 3), reg_t)
+            route_bias_all = self.q_route_type_bias[reg_t].to(dtype=q_keep_all.dtype)
         else:
-            f_bw_all = None
+            route_bias_all = None
 
         q_lists: list[torch.Tensor] = []
         max_qs: list[torch.Tensor] = []
-        for i, f_local in enumerate(flow_indices):
-            gf = f_starts[i] + f_local
-            if f_bw_all is not None:
-                base = torch.cat([h_flow_all[gf], edge_ctx_all[i], f_bw_all[i]], dim=-1)
-            else:
-                base = torch.cat([h_flow_all[gf], edge_ctx_all[i]], dim=-1)
-            q_keep = self.q_keep_head(base)
-            has_cancel = bool(bg.has_cancel[gf])
-            q_cancel = self.q_cancel_head(base) if has_cancel else None
-            pa, pb = p_slices[i]
+        for i in range(n_sub):
+            gf = gf_list[i]
+            q_keep = q_keep_all[i]
+            q_cancel = q_cancel_all[i] if bg.has_cancel[gf] else None
+            global_p_idx, slots_sel = sample_p_info[i]
             n_actions = int(masks_dev[i].shape[0])
-            if pb > pa:
-                pm = bg.path_owner_flow[pa:pb] == gf
-                if bool(pm.any()):
-                    slots_i = (
-                        path_action_slots_list[i].to(device)
-                        if (path_action_slots_list is not None and path_action_slots_list[i] is not None)
-                        else bg.path_action_slot[pa:pb]
-                    )
-                    q_vec = self._align_route_q_vec(
-                        q_keep,
-                        q_cancel,
-                        q_route_all[pa:pb][pm],
-                        slots_i[pm] if slots_i.numel() == (pb - pa) else None,
-                        n_actions,
-                    )
-                else:
-                    q_vec = self._align_route_q_vec(q_keep, q_cancel, None, None, n_actions)
+            if global_p_idx is not None:
+                p_idx_dev = global_p_idx.to(device=device, dtype=torch.long)
+                q_r = q_route_all[p_idx_dev]
+                if route_bias_all is not None:
+                    q_r = q_r + route_bias_all[i]
+                slots_dev = None if slots_sel is None else slots_sel.to(device=device, dtype=torch.long)
+                q_vec = self._align_route_q_vec(q_keep, q_cancel, q_r, slots_dev, n_actions)
             else:
                 q_vec = self._align_route_q_vec(q_keep, q_cancel, None, None, n_actions)
             q_lists.append(q_vec)
-            masked_q = q_vec.masked_fill(~masks_dev[i], -1e9)
-            max_qs.append(masked_q.max())
+            max_qs.append(q_vec.masked_fill(~masks_dev[i], -1e9).max())
         return q_lists, torch.stack(max_qs)
 
 
@@ -633,6 +746,7 @@ def _collect_dqn_transitions(
     use_local_graph: bool = False,
     skip_forced_transitions: bool = False,
     max_transitions_per_worker: int | None = None,
+    stable_epsilon_scale: float = 1.0,
 ) -> tuple[list[DQNTransition], dict]:
     """在 CPU 环境上按物理掩码执行 ε-greedy 逐流采样并构造连续折扣转移。
 
@@ -783,7 +897,7 @@ def _collect_dqn_transitions(
                 mask = torch.tensor(valid_flags, dtype=torch.bool)
                 if enable_path_bw_features:
                     path_bw, flow_bw = compute_grouting_own_bw_features(
-                        env, work_snap, fid, options, valid_flags
+                        env, work_snap, fid, options, valid_flags, use_lookahead=use_lookahead
                     )
                 else:
                     path_bw, flow_bw = None, None
@@ -826,19 +940,34 @@ def _collect_dqn_transitions(
                 is_forced = len(valid_indices) <= 1
                 if is_forced:
                     act_idx = valid_indices[0]
-                elif exp_rng.random() < epsilon:
-                    act_idx = exp_rng.choice(valid_indices)
                 else:
-                    if enable_path_bw_features:
-                        q_vec = q_net.q_values_single(
-                            graph,
-                            f_idx,
-                            path_bw_feats=path_bw,
-                            flow_bw_ctx=flow_bw,
+                    if stable_epsilon_scale < 1.0:
+                        flow_cur = work_snap.flows[fid]
+                        has_srv_cur = flow_cur.service_path is not None
+                        has_tar_cur = flow_cur.target_path is not None
+                        is_exp_cur = bool(flow_bw is not None and float(flow_bw[3]) > 0.5)
+                        has_up_cur = bool(
+                            path_bw is not None
+                            and path_bw.shape[0] > 0
+                            and bool((path_bw[:, 3] > 1e-4).any())
                         )
+                        reg_cur = _own_flow_regime(has_srv_cur, has_tar_cur, is_exp_cur, has_up_cur)
+                        eff_eps = epsilon * float(stable_epsilon_scale) if reg_cur in (0, 3) else epsilon
                     else:
-                        q_vec = q_net.q_values_single(graph, f_idx)
-                    act_idx = int(q_vec.masked_fill(~mask, -1e9).argmax())
+                        eff_eps = epsilon
+                    if exp_rng.random() < eff_eps:
+                        act_idx = exp_rng.choice(valid_indices)
+                    else:
+                        if enable_path_bw_features:
+                            q_vec = q_net.q_values_single(
+                                graph,
+                                f_idx,
+                                path_bw_feats=path_bw,
+                                flow_bw_ctx=flow_bw,
+                            )
+                        else:
+                            q_vec = q_net.q_values_single(graph, f_idx)
+                        act_idx = int(q_vec.masked_fill(~mask, -1e9).argmax())
 
                 if not (skip_forced_transitions and is_forced):
                     round_records[fid] = (graph, f_idx, mask, act_idx, path_bw, flow_bw)
@@ -1049,6 +1178,9 @@ def _dqn_worker_collect(args: tuple) -> tuple[list[DQNTransition], dict]:
         hidden_dim=cfg.hidden_dim,
         num_layers=cfg.num_gnn_layers,
         enable_path_bw_features=cfg.enable_path_bw_features,
+        enable_action_type_bias=cfg.enable_action_type_bias,
+        route_type_bias_init=cfg.route_type_bias_init,
+        cancel_bias_init=cfg.cancel_bias_init,
     ).to("cpu")
     net.load_state_dict(state_cpu)
     net.eval()
@@ -1068,6 +1200,7 @@ def _dqn_worker_collect(args: tuple) -> tuple[list[DQNTransition], dict]:
         use_local_graph=cfg.use_local_graph,
         skip_forced_transitions=cfg.skip_forced_transitions,
         max_transitions_per_worker=cfg.max_transitions_per_worker,
+        stable_epsilon_scale=cfg.stable_epsilon_scale,
     )
 
 
@@ -1206,6 +1339,9 @@ def _dqn_persistent_worker(
             hidden_dim=cfg.hidden_dim,
             num_layers=cfg.num_gnn_layers,
             enable_path_bw_features=cfg.enable_path_bw_features,
+            enable_action_type_bias=cfg.enable_action_type_bias,
+            route_type_bias_init=cfg.route_type_bias_init,
+            cancel_bias_init=cfg.cancel_bias_init,
         ).to("cpu")
         net.eval()
         order_rng = random.Random(base_order_seed)
@@ -1267,6 +1403,7 @@ def _dqn_persistent_worker(
                 use_local_graph=cfg.use_local_graph,
                 skip_forced_transitions=cfg.skip_forced_transitions,
                 max_transitions_per_worker=cfg.max_transitions_per_worker,
+                stable_epsilon_scale=cfg.stable_epsilon_scale,
             )
             conn.send(("ok", _transitions_to_ipc(trans), stats))
     except BaseException as exc:  # pragma: no cover
@@ -1318,6 +1455,7 @@ def _update_double_dqn(
             path_bw_list=pbw_list,
             flow_bw_batch=fbw_batch,
             path_action_slots_list=slots_list,
+            p_owner_cpu=bg_raw.path_owner_flow,
         )
     q_taken = torch.stack([q_lists[i][t.action_index] for i, t in enumerate(batch)]).float()
 
@@ -1364,6 +1502,7 @@ def _update_double_dqn(
                     path_bw_list=npbw_list,
                     flow_bw_batch=nfbw_batch,
                     path_action_slots_list=n_slots_list,
+                    p_owner_cpu=nbg_raw.path_owner_flow,
                 )
                 nq_target, _ = target_net.q_values_batch(
                     nbg,
@@ -1375,11 +1514,13 @@ def _update_double_dqn(
                     path_bw_list=npbw_list,
                     flow_bw_batch=nfbw_batch,
                     path_action_slots_list=n_slots_list,
+                    p_owner_cpu=nbg_raw.path_owner_flow,
                 )
-            next_vals = []
-            for k in range(len(n_sub)):
-                best_a = int(nq_online[k].float().masked_fill(~n_masks[k], -1e9).argmax())
-                next_vals.append(nq_target[k][best_a].float())
+            # 保持 argmax 为 0 维 CUDA 张量，彻底消除 256×32 次 GPU→CPU 同步阻塞
+            next_vals = [
+                nq_target[k][nq_online[k].float().masked_fill(~n_masks[k], -1e9).argmax()].float()
+                for k in range(len(n_sub))
+            ]
             next_val_t = torch.stack(next_vals)
             idx_t = torch.tensor(non_term_indices, dtype=torch.long, device=device)
             targets[idx_t] = rewards[idx_t] + gammas[idx_t] * next_val_t
@@ -1411,10 +1552,10 @@ def _calibrate_q_steady_state_bias(
     reward_rate = float(total_reward_sum) / float(total_physical_s)
     target_q = reward_rate / float(discount_rate)
     heads = (q_net.q_keep_head[-1], q_net.q_cancel_head[-1], q_net.q_route_head[-1])
-    biases = [float(h.bias.detach().mean().item()) for h in heads if getattr(h, "bias", None) is not None]
-    if not biases:
+    if getattr(q_net.q_keep_head[-1], "bias", None) is None:
         return None
-    cur_mean = sum(biases) / len(biases)
+    # 以 q_keep_head 偏置为锚点整体平移三头，完整保留 q_cancel_head 的相对安全裕度
+    cur_mean = float(q_net.q_keep_head[-1].bias.detach().mean().item())
     shift = target_q - cur_mean
     with torch.no_grad():
         for h in heads:
@@ -1478,11 +1619,17 @@ def train_grouting(
         hidden_dim=config.hidden_dim,
         num_layers=config.num_gnn_layers,
         enable_path_bw_features=config.enable_path_bw_features,
+        enable_action_type_bias=config.enable_action_type_bias,
+        route_type_bias_init=config.route_type_bias_init,
+        cancel_bias_init=config.cancel_bias_init,
     ).to(device)
     target_net = GRoutingQNetwork(
         hidden_dim=config.hidden_dim,
         num_layers=config.num_gnn_layers,
         enable_path_bw_features=config.enable_path_bw_features,
+        enable_action_type_bias=config.enable_action_type_bias,
+        route_type_bias_init=config.route_type_bias_init,
+        cancel_bias_init=config.cancel_bias_init,
     ).to(device)
     target_net.load_state_dict(q_net.state_dict())
     target_net.eval()
@@ -1512,6 +1659,9 @@ def train_grouting(
             hidden_dim=config.hidden_dim,
             num_layers=config.num_gnn_layers,
             enable_path_bw_features=config.enable_path_bw_features,
+            enable_action_type_bias=config.enable_action_type_bias,
+            route_type_bias_init=config.route_type_bias_init,
+            cancel_bias_init=config.cancel_bias_init,
         ).to("cpu")
         single_cpu_net.eval()
         single_order_rng = random.Random(config.order_seed)
@@ -1638,6 +1788,7 @@ def train_grouting(
                         use_local_graph=config.use_local_graph,
                         skip_forced_transitions=config.skip_forced_transitions,
                         max_transitions_per_worker=config.max_transitions_per_worker,
+                        stable_epsilon_scale=config.stable_epsilon_scale,
                     )
                     replay.extend(trans)
                     worker_stats.append(st)
@@ -1996,6 +2147,9 @@ def load_grouting_policy(
         hidden_dim=cfg.hidden_dim,
         num_layers=cfg.num_gnn_layers,
         enable_path_bw_features=cfg.enable_path_bw_features,
+        enable_action_type_bias=cfg.enable_action_type_bias,
+        route_type_bias_init=cfg.route_type_bias_init,
+        cancel_bias_init=cfg.cancel_bias_init,
     ).to(target_dev)
     net.load_state_dict(saved["model_state"])
     return LoadedGRoutingPolicy(

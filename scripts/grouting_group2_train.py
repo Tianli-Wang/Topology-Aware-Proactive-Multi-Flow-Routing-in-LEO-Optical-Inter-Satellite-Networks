@@ -50,8 +50,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--updates-per-collect", type=int, default=32)
     parser.add_argument("--max-transitions-per-worker", type=int, default=128)
     parser.add_argument("--lr", type=float, default=5e-4)
-    parser.add_argument("--epsilon-start", type=float, default=0.25)
+    parser.add_argument("--epsilon-start", type=float, default=0.20)
     parser.add_argument("--epsilon-end", type=float, default=0.02)
+    parser.add_argument("--stable-epsilon-scale", type=float, default=0.05)
     parser.add_argument("--target-sync-interval", type=int, default=2)
     parser.add_argument("--hidden-dim", type=int, default=64)
     parser.add_argument("--num-gnn-layers", type=int, default=2)
@@ -111,6 +112,10 @@ def main() -> None:
         lr_min_ratio=0.1,
         use_amp_bf16=True,
         checkpoint_updates=tuple(int(u) for u in args.checkpoint_updates),
+        enable_action_type_bias=True,
+        route_type_bias_init=(-3.5, 3.0, 2.0, -2.5, 0.5),
+        cancel_bias_init=-2.5,
+        stable_epsilon_scale=float(args.stable_epsilon_scale),
     )
 
     print(

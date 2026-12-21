@@ -154,10 +154,19 @@ def test_grouting_own_bw_features_exact_and_peer_invariant() -> None:
     assert torch.equal(p_bw_1, p_bw_2)
     assert torch.equal(f_bw_1, f_bw_2)
 
-    # 核对 flow_bw_ctx：[has_srv=1.0, srv_sat=0.4, log1p(8e6/4e5)=log1p(20)]
+    # 核对 flow_bw_ctx：[has_srv=1.0, srv_sat=0.4, log1p(8e6/4e5)=log1p(20), is_expiring=0.0]
     assert math.isclose(float(f_bw_1[0]), 1.0, rel_tol=1e-6)
     assert math.isclose(float(f_bw_1[1]), 0.4, rel_tol=1e-6)
     assert math.isclose(float(f_bw_1[2]), math.log1p(20.0), rel_tol=1e-6)
+    assert math.isclose(float(f_bw_1[3]), 0.0, abs_tol=1e-6)
+
+    # 临期场景（剩余寿命 5s <= 10s 且剩余传输时长 20s > 5s）：is_expiring 须置 1.0，且仍零同伴泄漏
+    snap_exp_with_peer = replace(snap_with_peer, future_lifetime={e: 5.0 for e in bw_map})
+    snap_exp_without_peer = replace(snap_without_peer, future_lifetime={e: 5.0 for e in bw_map})
+    _, f_bw_exp_1 = compute_grouting_own_bw_features(env, snap_exp_with_peer, 1, options, valid_flags)
+    _, f_bw_exp_2 = compute_grouting_own_bw_features(env, snap_exp_without_peer, 1, options, valid_flags)
+    assert math.isclose(float(f_bw_exp_1[3]), 1.0, rel_tol=1e-6)
+    assert torch.equal(f_bw_exp_1, f_bw_exp_2)
 
     # 窄路（当前在服）：sat=0.4, tx_delta=log1p(20-8), over_prov=0, up_gain=0
     assert math.isclose(float(p_bw_1[0, 0]), 0.4, rel_tol=1e-6)
@@ -212,6 +221,10 @@ def test_grouting_group2_end_to_end_mini_train_and_eval(tmp_path: Path) -> None:
         lr_schedule="cosine",
         lr_min_ratio=0.1,
         checkpoint_updates=(1,),
+        enable_action_type_bias=True,
+        route_type_bias_init=(-3.5, 3.0, 2.0, -2.5, 0.5),
+        cancel_bias_init=-2.5,
+        stable_epsilon_scale=0.05,
     )
     summary = train_grouting(raw_cfg, cfg, out_dir, num_workers=2, phase_stride_s=15.0)
     assert (out_dir / "update-0001.pt").is_file()
@@ -231,9 +244,13 @@ def test_grouting_group2_end_to_end_mini_train_and_eval(tmp_path: Path) -> None:
         assert env_w["pat_start"] == 0.0
         assert saved["environment_config"]["switch_shaping_exempt_proactive_s"] is None
         assert saved["environment_config"]["pat_shaping_exempt_proactive"] is False
+        assert "q_route_type_bias" in saved["model_state"]
+        assert saved["model_state"]["q_route_type_bias"].shape == (5,)
+        assert torch.isfinite(saved["model_state"]["q_route_type_bias"]).all()
         pol = load_any_policy(out_dir / ckpt_name, deterministic=True, device="cpu")
         assert pol.enable_path_bw_features is True
         assert pol.use_local_graph is True
+        assert pol.q_net.enable_action_type_bias is True
 
     # 校验统一评估器可正常加载并零违例完赛
     eval_rep = evaluate_methods_parallel(
