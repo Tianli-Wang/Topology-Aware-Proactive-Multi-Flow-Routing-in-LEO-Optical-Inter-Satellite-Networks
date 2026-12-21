@@ -3840,6 +3840,8 @@ def _eval_single_seed_with_env(
             bw_greedy=bool(policy_spec.get("bw_greedy", False)),
             # 只有第一组补充实验显式传入秒数。未指定时沿用原有五秒临期规则。
             upgrade_min_saving_s=policy_spec.get("upgrade_min_saving_s"),
+            # 可选同伴等待代价权重。默认 None 完全保持原行为。
+            peer_wait_weight=policy_spec.get("peer_wait_weight"),
         )
     elif kind == "checkpoint":
         policy = load_any_policy(

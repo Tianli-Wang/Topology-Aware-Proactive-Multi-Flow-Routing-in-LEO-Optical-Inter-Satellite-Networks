@@ -59,6 +59,10 @@ class BTRDRRandPolicy:
     # 默认 None 完全保留原有 BTRDR-BW。显式给出零表示只接受严格正收益，
     # 因此不能用布尔真假判断是否开启。每次独立评测都会新建策略实例。
     upgrade_min_saving_s: float | None = None
+    # 可选同伴等待代价权重 λ（单位：自身等效秒 / 同伴等待秒）。
+    # 默认 None 完全保持原行为；非负数值开启后在提前升级净收益与选路评分中
+    # 计入 Theorem 1 对应的同伴预计额外等待 sum_j d_j(p)。
+    peer_wait_weight: float | None = None
     early_upgrade_requests: int = field(init=False, default=0)
     early_upgrade_gain_sum_s: float = field(init=False, default=0.0)
     _order_rng: random.Random = field(init=False, repr=False)
@@ -84,21 +88,82 @@ class BTRDRRandPolicy:
             if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
                     or not math.isfinite(threshold) or threshold < 0):
                 raise ValueError("提前升级门槛须为非负有限秒数")
+        pw_weight = self.peer_wait_weight
+        if pw_weight is not None:
+            if not self.bw_greedy or not self.use_lookahead:
+                raise ValueError("同伴等待代价罚项只适用于具备前瞻的 BTRDR-BW")
+            if (isinstance(pw_weight, bool) or not isinstance(pw_weight, (int, float))
+                    or not math.isfinite(pw_weight) or pw_weight < 0):
+                raise ValueError("同伴等待代价权重须为非负有限实数")
         self._order_rng = random.Random(int(self.order_seed))
 
-    def _early_upgrade(self, env, snap, flow, valid, serving_rate, lifetime, cache):
+    def _candidate_peer_delays_s(
+        self,
+        env,
+        snap: Snapshot,
+        fid: int,
+        valid_cands: list[tuple],
+        peer_readiness_cache: dict,
+    ) -> list[float]:
+        """复用学习策略的因果同伴机会成本提取器，返回各合法候选引起的同伴总等待秒数 sum_j d_j(p)。
+
+        延迟导入以避免在未启用 peer_wait_weight 时引入 torch 开销。
+        """
+        from leo_routing.learning.peer_opp import PEER_OPP_DIM, compute_peer_opp_features
+
+        if not valid_cands:
+            return []
+        options = [Action.keep(), *(Action.route(path) for path, _ in valid_cands)]
+        valid_flags = [True] * len(options)
+        feats = compute_peer_opp_features(
+            env,
+            snap,
+            fid,
+            options,
+            valid_flags,
+            readiness_cache=peer_readiness_cache,
+            use_lookahead=self.use_lookahead,
+            proactive_trigger_s=self.proactive_trigger_s,
+            out_dim=PEER_OPP_DIM,
+        )
+        # 第 1 列存的是 log1p(sum_j d_j(p))，用 expm1 精确还原为秒
+        return [max(0.0, math.expm1(float(feats[idx + 1, 1].item()))) for idx in range(len(valid_cands))]
+
+    def _drop_decided_flow(self, snap: Snapshot, fid: int) -> Snapshot:
+        """在启用同伴等待代价时，将已做决策（含 KEEP）的流移出未决候选池以对齐顺序因果口径。"""
+        if self.peer_wait_weight is None or fid not in snap.candidates:
+            return snap
+        return replace(
+            snap,
+            candidates={k: v for k, v in snap.candidates.items() if k != fid},
+        )
+
+    def _early_upgrade(
+        self,
+        env,
+        snap,
+        fid,
+        flow,
+        valid,
+        serving_rate,
+        lifetime,
+        cache,
+        peer_readiness_cache,
+    ):
         """仅在原规则会保持时比较更快的可行路径，返回对应的预留预演。
 
         依次使用原候选顺序，收益相等时保留先出现者。先检查速率可减少
         就绪分布计算。成功概率为零时就绪特征可能回退到窗口长度，须拒绝。
+        若启用正的同伴等待代价权重且至少存在一条原始收益过门槛的候选，
+        则改为比较扣减 λ * sum_j d_j(p) 后的净节省秒数。
         计数仅表示下发提前升级指令，不能混同于实际启动的物理链路数量。
         """
         threshold = self.upgrade_min_saving_s
         if threshold is None:
             return None
-        best = None
-        best_gain = threshold
-        for path, preview in valid:
+        eligible: list[tuple[int, object, object, float]] = []
+        has_positive_raw = False
+        for cand_idx, (path, preview) in enumerate(valid):
             rate = env.path_effective_rate(flow, path)
             if rate <= 1.01 * serving_rate:
                 continue
@@ -111,8 +176,25 @@ class BTRDRRandPolicy:
             gain = upgrade_saving_seconds(
                 flow.remaining_data, serving_rate, rate, lifetime, ready
             )
-            if gain > best_gain:
-                best_gain = gain
+            eligible.append((cand_idx, path, preview, gain))
+            if gain > threshold:
+                has_positive_raw = True
+        # 短路优化：无任何候选的原始收益超过门槛时，非负同伴罚项只可能更低，无需计算同伴特征
+        if not eligible or not has_positive_raw:
+            return None
+        peer_delays: list[float] | None = None
+        pw_weight = self.peer_wait_weight
+        if pw_weight is not None and pw_weight > 0.0:
+            peer_delays = self._candidate_peer_delays_s(
+                env, snap, fid, valid, peer_readiness_cache
+            )
+        best = None
+        best_gain = threshold
+        for cand_idx, path, preview, raw_gain in eligible:
+            penalty = float(pw_weight) * peer_delays[cand_idx] if peer_delays is not None else 0.0
+            net_gain = raw_gain - penalty
+            if net_gain > best_gain:
+                best_gain = net_gain
                 best = path, preview
         if best is not None:
             self.early_upgrade_requests += 1
@@ -143,6 +225,8 @@ class BTRDRRandPolicy:
         only_kc_cnt = 0
         seq_sum = 0
         edge_cdf_cache: dict = {}
+        # 与 edge_cdf_cache 键格式不同，专门供 compute_peer_opp_features 复用轮内路径就绪计算
+        peer_readiness_cache: dict = {}
 
         for fid in order:
             flow = work_snap.flows[fid]
@@ -173,12 +257,14 @@ class BTRDRRandPolicy:
             # 已存在在建目标，或在服路径几何寿命充足时，保持当前安排避免不必要重配
             if flow.target_path is not None:
                 actions[fid] = Action.keep()
+                work_snap = self._drop_decided_flow(work_snap, fid)
                 continue
             upgrade = None
             if flow.service_path is not None:
                 if not self.use_lookahead:
                     # 无星历前瞻反应式基线：在服路径未断开前严守当前路径，不访问 future_lifetime，避免每秒无意义乱切
                     actions[fid] = Action.keep()
+                    work_snap = self._drop_decided_flow(work_snap, fid)
                     continue
                 min_life = min(
                     (work_snap.future_lifetime.get(e, 0.0) for e in flow.service_path),
@@ -194,10 +280,19 @@ class BTRDRRandPolicy:
                     # 未接入、已有目标、原临期预切三个分支均保持不变。升级
                     # 同样写回下方的预留前缀，后手流不能重复占用最后一个槽位。
                     upgrade = self._early_upgrade(
-                        env, work_snap, flow, valid_cands, eff_rate_srv, min_life, edge_cdf_cache
+                        env,
+                        work_snap,
+                        fid,
+                        flow,
+                        valid_cands,
+                        eff_rate_srv,
+                        min_life,
+                        edge_cdf_cache,
+                        peer_readiness_cache,
                     )
                     if upgrade is None:
                         actions[fid] = Action.keep()
+                        work_snap = self._drop_decided_flow(work_snap, fid)
                         continue
 
             if valid_cands:
@@ -205,7 +300,14 @@ class BTRDRRandPolicy:
                     chosen_path, next_snap = upgrade
                 elif self.bw_greedy and len(valid_cands) > 1:
                     # 带宽感知贪心基线：在满足物理可行性的 BTRDR 候选中，选择
-                    # E[ready_s] + remaining_data / r_eff(p) 最小的路径（同分保留 BTRDR 原排序）
+                    # E[ready_s] + remaining_data / r_eff(p) (+ λ * sum_j d_j(p)) 最小的路径
+                    # （同分保留 BTRDR 原排序）
+                    peer_delays: list[float] | None = None
+                    pw_weight = self.peer_wait_weight
+                    if pw_weight is not None and pw_weight > 0.0:
+                        peer_delays = self._candidate_peer_delays_s(
+                            env, work_snap, fid, valid_cands, peer_readiness_cache
+                        )
                     best_idx = 0
                     best_score = math.inf
                     for cand_idx, (cand_path, _) in enumerate(valid_cands):
@@ -220,9 +322,14 @@ class BTRDRRandPolicy:
                             if hasattr(env, "path_effective_rate")
                             else float(flow.rate)
                         )
+                        penalty = (
+                            float(pw_weight) * peer_delays[cand_idx]
+                            if peer_delays is not None
+                            else 0.0
+                        )
                         score = float(readiness["expected_ready_s"]) + (
                             flow.remaining_data / max(eff_r, 1e-6)
-                        )
+                        ) + penalty
                         if score < best_score - 1e-9:
                             best_score = score
                             best_idx = cand_idx
@@ -238,6 +345,7 @@ class BTRDRRandPolicy:
                 )
             else:
                 actions[fid] = Action.keep()
+                work_snap = self._drop_decided_flow(work_snap, fid)
 
         self.last_round_stats = {
             "k_flows": len(order),
