@@ -25,7 +25,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from leo_routing.core.candidates import btrdr_candidate_snapshot, path_node_sequence
-from leo_routing.core.models import Action, ActionKind, Snapshot
+from leo_routing.core.models import Action, ActionKind, LinkStatus, Snapshot
 from leo_routing.core.progress import make_progress
 from .batching import _merge_disjoint_graphs, _to_device_graph
 from .graph import (
@@ -246,10 +246,20 @@ class GRoutingTrainConfig:
     # 独立 RL 奖励口径与 Dueling 价值-优势解耦（消除全局团队回报终止悬崖与大基线回归干扰）
     reward_mode: str = "team"
     enable_dueling: bool = False
+    # 连续时间多步 N-step 回报窗口与逐流 CANCEL/PAT 塑形对齐（严格零同伴信息）
+    n_step_physical_s: float = 0.0
+    per_flow_cancel_penalty: float | None = None
+    per_flow_pat_shaping: bool = False
 
     def __post_init__(self) -> None:
         if self.reward_mode not in ("team", "per_flow"):
             raise ValueError("reward_mode 须为 team 或 per_flow")
+        if not math.isfinite(self.n_step_physical_s) or self.n_step_physical_s < 0.0:
+            raise ValueError("n_step_physical_s 必须是非负有限数")
+        if self.per_flow_cancel_penalty is not None and (
+            not math.isfinite(self.per_flow_cancel_penalty) or self.per_flow_cancel_penalty < 0.0
+        ):
+            raise ValueError("per_flow_cancel_penalty 必须是非负有限数或 None")
         if not isinstance(self.checkpoint_updates, tuple):
             object.__setattr__(
                 self, "checkpoint_updates", tuple(int(x) for x in self.checkpoint_updates)
@@ -794,6 +804,9 @@ def _collect_dqn_transitions(
     max_transitions_per_worker: int | None = None,
     stable_epsilon_scale: float = 1.0,
     reward_mode: str = "team",
+    n_step_physical_s: float = 0.0,
+    per_flow_cancel_penalty: float | None = None,
+    per_flow_pat_shaping: bool = False,
 ) -> tuple[list[DQNTransition], dict]:
     """在 CPU 环境上按物理掩码执行 ε-greedy 逐流采样并构造连续折扣转移。
 
@@ -821,55 +834,46 @@ def _collect_dqn_transitions(
     raw_cost_sum = 0.0
     non_exempt_switch_penalty_sum = 0.0
     t0_env = float(env.time)
-    pending: dict[
-        int,
-        tuple[
-            HeteroGraphInput,
-            int,
-            torch.Tensor,
-            int,
-            float,
-            float,
-            torch.Tensor | None,
-            torch.Tensor | None,
-        ],
-    ] = {}
+    pending: dict[int, deque[list]] = {}
     last_result_snapshot: Snapshot | None = None
+    n_step_target_s = max(0.0, float(n_step_physical_s))
     max_events = (
         rollout_steps
         if rollout_physical_seconds is None
         else max(1, int(rollout_event_cap))
     )
 
+    def _emit_entry(
+        ent: list,
+        next_graph: HeteroGraphInput | None,
+        next_flow_index: int,
+        next_mask: torch.Tensor | None,
+        next_path_bw: torch.Tensor | None,
+        next_flow_bw: torch.Tensor | None,
+    ) -> None:
+        g_cur, f_idx_cur, m_cur, a_idx_cur, rew_cur, dur_cur, pbw_cur, fbw_cur = ent
+        transitions.append(
+            DQNTransition(
+                graph=g_cur,
+                flow_index=f_idx_cur,
+                mask=m_cur,
+                action_index=a_idx_cur,
+                reward=float(rew_cur),
+                duration_s=float(dur_cur),
+                next_graph=next_graph,
+                next_flow_index=next_flow_index,
+                next_mask=next_mask,
+                path_bw_feats=pbw_cur,
+                flow_bw_ctx=fbw_cur,
+                next_path_bw_feats=next_path_bw,
+                next_flow_bw_ctx=next_flow_bw,
+            )
+        )
+
     def _close_exited_flows(active_fids: set[int] | frozenset[int]) -> None:
         for fid_done in [k for k in pending if k not in active_fids]:
-            (
-                g_cur,
-                f_idx_cur,
-                m_cur,
-                a_idx_cur,
-                rew_cur,
-                dur_cur,
-                pbw_cur,
-                fbw_cur,
-            ) = pending.pop(fid_done)
-            transitions.append(
-                DQNTransition(
-                    graph=g_cur,
-                    flow_index=f_idx_cur,
-                    mask=m_cur,
-                    action_index=a_idx_cur,
-                    reward=rew_cur,
-                    duration_s=dur_cur,
-                    next_graph=None,
-                    next_flow_index=-1,
-                    next_mask=None,
-                    path_bw_feats=pbw_cur,
-                    flow_bw_ctx=fbw_cur,
-                    next_path_bw_feats=None,
-                    next_flow_bw_ctx=None,
-                )
-            )
+            for ent in pending.pop(fid_done):
+                _emit_entry(ent, None, -1, None, None, None)
 
     with torch.no_grad():
         for _ in range(max_events):
@@ -901,6 +905,7 @@ def _collect_dqn_transitions(
                     torch.Tensor | None,
                 ],
             ] = {}
+            step_extra_shaping: dict[int, float] = {}
             actions = {}
             work_snap = snapshot
             use_compact = compact or len(work_snap.links) > 500
@@ -952,34 +957,12 @@ def _collect_dqn_transitions(
                     path_bw, flow_bw = None, None
 
                 if fid in pending:
-                    # 用本轮包含前序流实际占用后的图、掩码及自身带宽特征闭合上一轮样本
-                    (
-                        g_prev,
-                        f_idx_prev,
-                        m_prev,
-                        a_prev,
-                        rew_prev,
-                        dur_prev,
-                        pbw_prev,
-                        fbw_prev,
-                    ) = pending.pop(fid)
-                    transitions.append(
-                        DQNTransition(
-                            graph=g_prev,
-                            flow_index=f_idx_prev,
-                            mask=m_prev,
-                            action_index=a_prev,
-                            reward=rew_prev,
-                            duration_s=dur_prev,
-                            next_graph=graph,
-                            next_flow_index=f_idx,
-                            next_mask=mask,
-                            path_bw_feats=pbw_prev,
-                            flow_bw_ctx=fbw_prev,
-                            next_path_bw_feats=path_bw,
-                            next_flow_bw_ctx=flow_bw,
-                        )
-                    )
+                    # 连续物理时间 N-step 闭合：将累计物理时长达到窗口阈值的开放转移全部以当前状态闭合
+                    q_open = pending[fid]
+                    while q_open and q_open[0][5] >= n_step_target_s - 1e-9:
+                        _emit_entry(q_open.popleft(), graph, f_idx, mask, path_bw, flow_bw)
+                    if not q_open:
+                        del pending[fid]
 
                 total_cand += sum(1 for o in options if o.kind == ActionKind.ROUTE)
                 masked_cand += sum(
@@ -1019,11 +1002,60 @@ def _collect_dqn_transitions(
                             q_vec = q_net.q_values_single(graph, f_idx)
                         act_idx = int(q_vec.masked_fill(~mask, -1e9).argmax())
 
+                chosen_act = options[act_idx]
+                if reward_mode == "per_flow":
+                    flow_sh = work_snap.flows[fid]
+                    extra_cost = 0.0
+                    if (
+                        per_flow_cancel_penalty is not None
+                        and chosen_act.kind == ActionKind.CANCEL
+                        and flow_sh.target_path is not None
+                    ):
+                        extra_cost += float(per_flow_cancel_penalty)
+                    if (
+                        per_flow_pat_shaping
+                        and chosen_act.kind == ActionKind.ROUTE
+                        and chosen_act.path
+                        and float(env.config.weights.pat_start) > 0.0
+                    ):
+                        # 严格对齐 Hetero-MAPPO 训练期建链惩罚与 10 秒临期豁免口径
+                        exempt_s = getattr(env.config, "switch_shaping_exempt_proactive_s", None)
+                        pat_exempt = bool(getattr(env.config, "pat_shaping_exempt_proactive", False))
+                        is_exempt = False
+                        if (
+                            pat_exempt
+                            and exempt_s is not None
+                            and flow_sh.service_path is not None
+                            and flow_sh.target_path is None
+                            and use_lookahead
+                        ):
+                            min_life_sh = min(
+                                (work_snap.future_lifetime.get(e, 0.0) for e in flow_sh.service_path),
+                                default=0.0,
+                            )
+                            eff_srv_sh = _own_effective_rate(env, flow_sh, flow_sh.service_path)
+                            rem_tx_sh = flow_sh.remaining_data / max(eff_srv_sh, 1e-6)
+                            if min_life_sh <= float(exempt_s) and rem_tx_sh > min_life_sh:
+                                is_exempt = True
+                        if not is_exempt:
+                            old_edges_sh = set(flow_sh.service_path or ()) | set(flow_sh.target_path or ())
+                            new_off_cnt = sum(
+                                1
+                                for e in chosen_act.path
+                                if e not in old_edges_sh
+                                and e in work_snap.links
+                                and work_snap.links[e].status == LinkStatus.OFF
+                            )
+                            if new_off_cnt > 0:
+                                extra_cost += float(env.config.weights.pat_start) * float(new_off_cnt)
+                    if extra_cost > 0.0:
+                        step_extra_shaping[fid] = extra_cost
+
                 if not (skip_forced_transitions and is_forced):
                     round_records[fid] = (graph, f_idx, mask, act_idx, path_bw, flow_bw)
-                actions[fid] = options[act_idx]
+                actions[fid] = chosen_act
                 next_snap = (
-                    env.preview_action(work_snap, fid, options[act_idx])
+                    env.preview_action(work_snap, fid, chosen_act)
                     if previews is None
                     else previews[act_idx]
                 )
@@ -1057,15 +1089,28 @@ def _collect_dqn_transitions(
                 if flow_rews is None:
                     f_costs = getattr(result, "flow_costs", None)
                     flow_rews = {k: -float(v) for k, v in f_costs.items()} if f_costs else None
+            # 1) 先向所有尚未闭合的 N-step 开放转移累加本区间连续折扣回报（含本步取消/建链塑形代价）
+            if n_step_target_s > 0.0 and pending:
+                for fid_open, q_open in pending.items():
+                    if reward_mode == "per_flow" and flow_rews is not None:
+                        rew_open = float(flow_rews.get(fid_open, 0.0)) - step_extra_shaping.get(fid_open, 0.0)
+                    else:
+                        rew_open = rew
+                    for ent in q_open:
+                        ent[4] += math.exp(-discount_rate * ent[5]) * rew_open
+                        ent[5] += dur
+            # 2) 再将本轮新采样（非强迫）动作压入开放队列
             for fid_cur, rec in round_records.items():
                 g_r, fi_r, m_r, ai_r, pbw_r, fbw_r = rec
                 if reward_mode == "per_flow" and flow_rews is not None:
-                    rew_use = float(flow_rews.get(fid_cur, 0.0))
+                    rew_use = float(flow_rews.get(fid_cur, 0.0)) - step_extra_shaping.get(fid_cur, 0.0)
                 else:
                     rew_use = rew
                 flow_reward_sum += rew_use
                 flow_reward_count += 1
-                pending[fid_cur] = (g_r, fi_r, m_r, ai_r, rew_use, dur, pbw_r, fbw_r)
+                pending.setdefault(fid_cur, deque()).append(
+                    [g_r, fi_r, m_r, ai_r, rew_use, dur, pbw_r, fbw_r]
+                )
 
         if pending and last_result_snapshot is not None:
             _close_exited_flows(last_result_snapshot.flows.keys())
@@ -1130,33 +1175,8 @@ def _collect_dqn_transitions(
                     else:
                         path_bw, flow_bw = None, None
                     if fid in pending:
-                        (
-                            g_prev,
-                            f_idx_prev,
-                            m_prev,
-                            a_prev,
-                            rew_prev,
-                            dur_prev,
-                            pbw_prev,
-                            fbw_prev,
-                        ) = pending.pop(fid)
-                        transitions.append(
-                            DQNTransition(
-                                graph=g_prev,
-                                flow_index=f_idx_prev,
-                                mask=m_prev,
-                                action_index=a_prev,
-                                reward=rew_prev,
-                                duration_s=dur_prev,
-                                next_graph=graph,
-                                next_flow_index=f_idx,
-                                next_mask=mask,
-                                path_bw_feats=pbw_prev,
-                                flow_bw_ctx=fbw_prev,
-                                next_path_bw_feats=path_bw,
-                                next_flow_bw_ctx=flow_bw,
-                            )
-                        )
+                        for ent in pending.pop(fid):
+                            _emit_entry(ent, graph, f_idx, mask, path_bw, flow_bw)
                     if not pending:
                         break
                     if enable_path_bw_features or getattr(q_net, "enable_dueling", False):
@@ -1268,6 +1288,9 @@ def _dqn_worker_collect(args: tuple) -> tuple[list[DQNTransition], dict]:
         max_transitions_per_worker=cfg.max_transitions_per_worker,
         stable_epsilon_scale=cfg.stable_epsilon_scale,
         reward_mode=cfg.reward_mode,
+        n_step_physical_s=cfg.n_step_physical_s,
+        per_flow_cancel_penalty=cfg.per_flow_cancel_penalty,
+        per_flow_pat_shaping=cfg.per_flow_pat_shaping,
     )
 
 
@@ -1473,6 +1496,9 @@ def _dqn_persistent_worker(
                 max_transitions_per_worker=cfg.max_transitions_per_worker,
                 stable_epsilon_scale=cfg.stable_epsilon_scale,
                 reward_mode=cfg.reward_mode,
+                n_step_physical_s=cfg.n_step_physical_s,
+                per_flow_cancel_penalty=cfg.per_flow_cancel_penalty,
+                per_flow_pat_shaping=cfg.per_flow_pat_shaping,
             )
             conn.send(("ok", _transitions_to_ipc(trans), stats))
     except BaseException as exc:  # pragma: no cover
@@ -1878,6 +1904,9 @@ def train_grouting(
                         max_transitions_per_worker=config.max_transitions_per_worker,
                         stable_epsilon_scale=config.stable_epsilon_scale,
                         reward_mode=config.reward_mode,
+                        n_step_physical_s=config.n_step_physical_s,
+                        per_flow_cancel_penalty=config.per_flow_cancel_penalty,
+                        per_flow_pat_shaping=config.per_flow_pat_shaping,
                     )
                     replay.extend(trans)
                     worker_stats.append(st)

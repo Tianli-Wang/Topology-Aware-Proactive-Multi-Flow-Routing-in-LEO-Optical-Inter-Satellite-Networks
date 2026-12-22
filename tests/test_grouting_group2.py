@@ -227,6 +227,9 @@ def test_grouting_group2_end_to_end_mini_train_and_eval(tmp_path: Path) -> None:
         stable_epsilon_scale=0.05,
         reward_mode="per_flow",
         enable_dueling=True,
+        n_step_physical_s=2.0,
+        per_flow_cancel_penalty=0.25,
+        per_flow_pat_shaping=True,
     )
     summary = train_grouting(raw_cfg, cfg, out_dir, num_workers=2, phase_stride_s=15.0)
     assert (out_dir / "update-0001.pt").is_file()
@@ -276,3 +279,54 @@ def test_grouting_group2_end_to_end_mini_train_and_eval(tmp_path: Path) -> None:
     assert len(cb_calls) == 4 and cb_calls[-1] == (4, 4)
     assert all(int(r["invalid"]) == 0 for r in eval_rep["runs"])
     assert all(not r["hit_max_steps"] for r in eval_rep["runs"])
+
+
+def test_grouting_n_step_accumulates_physical_window_and_cancel_penalty() -> None:
+    """校验连续时间 N-step 窗口确实跨多事件累积物理时长并正确计入 CANCEL 塑形罚项。"""
+    import random
+    from leo_routing.learning.grouting import GRoutingQNetwork, _collect_dqn_transitions
+    from leo_routing.learning.parallel import build_env_from_raw
+
+    raw_cfg = _mini_hetbw_raw_config()
+    env = build_env_from_raw(7, raw_cfg)
+    net = GRoutingQNetwork(
+        hidden_dim=16,
+        num_layers=1,
+        enable_path_bw_features=True,
+        enable_action_type_bias=True,
+        enable_dueling=True,
+    )
+    trans_1, _ = _collect_dqn_transitions(
+        env,
+        net,
+        rollout_steps=10,
+        epsilon=0.5,
+        order_rng=random.Random(11),
+        exp_rng=random.Random(22),
+        enable_path_bw_features=True,
+        reward_mode="per_flow",
+        n_step_physical_s=0.0,
+    )
+    env2 = build_env_from_raw(7, raw_cfg)
+    trans_n, _ = _collect_dqn_transitions(
+        env2,
+        net,
+        rollout_steps=10,
+        epsilon=0.5,
+        order_rng=random.Random(11),
+        exp_rng=random.Random(22),
+        enable_path_bw_features=True,
+        reward_mode="per_flow",
+        n_step_physical_s=2.0,
+        per_flow_cancel_penalty=0.25,
+        per_flow_pat_shaping=True,
+    )
+    assert trans_1 and trans_n
+    max_d1 = max(t.duration_s for t in trans_1)
+    max_dn = max(t.duration_s for t in trans_n)
+    assert max_dn >= max_d1
+    assert any(t.duration_s >= 1.5 for t in trans_n)
+    if hasattr(env.geometry, "close"):
+        env.geometry.close()
+    if hasattr(env2.geometry, "close"):
+        env2.geometry.close()

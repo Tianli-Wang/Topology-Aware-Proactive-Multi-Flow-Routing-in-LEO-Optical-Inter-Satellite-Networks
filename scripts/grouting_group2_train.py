@@ -55,6 +55,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--stable-epsilon-scale", type=float, default=0.05)
     parser.add_argument("--reward-mode", choices=("per_flow", "team"), default="per_flow")
     parser.add_argument("--disable-dueling", action="store_true", help="关闭 Dueling 状态价值与优势分解")
+    parser.add_argument("--n-step-physical-s", type=float, default=3.0, help="连续时间多步 N-step 回报窗口（秒）")
+    parser.add_argument("--per-flow-cancel-penalty", type=float, default=0.25, help="逐流主动 CANCEL 在建目标的塑形惩罚")
+    parser.add_argument("--disable-per-flow-pat-shaping", action="store_true", help="关闭逐流非豁免建链 PAT 塑形扣费")
     parser.add_argument("--target-sync-interval", type=int, default=2)
     parser.add_argument("--hidden-dim", type=int, default=64)
     parser.add_argument("--num-gnn-layers", type=int, default=2)
@@ -120,11 +123,20 @@ def main() -> None:
         stable_epsilon_scale=float(args.stable_epsilon_scale),
         reward_mode=str(args.reward_mode),
         enable_dueling=not bool(args.disable_dueling),
+        n_step_physical_s=float(args.n_step_physical_s),
+        per_flow_cancel_penalty=(
+            float(args.per_flow_cancel_penalty) if args.reward_mode == "per_flow" else None
+        ),
+        per_flow_pat_shaping=(
+            args.reward_mode == "per_flow" and not bool(args.disable_per_flow_pat_shaping)
+        ),
     )
 
     print(
         f"[grouting_group2_train] 启动 seed={cfg.seed}, workers={args.workers}, "
         f"updates={cfg.updates}, reward_mode={cfg.reward_mode}, dueling={cfg.enable_dueling}, "
+        f"n_step={cfg.n_step_physical_s}s, cancel_pen={cfg.per_flow_cancel_penalty}, "
+        f"pat_sh={cfg.per_flow_pat_shaping}, "
         f"phys_budget={cfg.updates * args.workers * cfg.rollout_physical_seconds:.0f}s, "
         f"out={args.output_dir}",
         flush=True,
